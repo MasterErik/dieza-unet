@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import json
 import pathlib
+import re
 import sys
 import tarfile
 from typing import Any
@@ -437,6 +438,7 @@ def _normalize_pdmx_columns(df: pd.DataFrame) -> pd.DataFrame:
             "subset:no_license_conflicts",
         ),
         "subset:all_valid": (
+            "subset:valid_mxl_pdf",
             "all_valid",
             "subset_all_valid",
             "is_valid",
@@ -444,7 +446,6 @@ def _normalize_pdmx_columns(df: pd.DataFrame) -> pd.DataFrame:
         "subset:rated_deduplicated": (
             "rated_deduplicated",
             "subset_rated_deduplicated",
-            "subset:deduplicated",
         ),
         "has_lyrics": (
             "metadata:has_lyrics",
@@ -469,6 +470,9 @@ def _normalize_pdmx_columns(df: pd.DataFrame) -> pd.DataFrame:
     }
     for canonical, aliases in alias_map.items():
         if canonical in out.columns:
+            continue
+        # Leave real PDMX.csv's subset:valid_mxl_pdf intact (pdmx_filter handles it directly)
+        if canonical == "subset:all_valid" and "subset:valid_mxl_pdf" in out.columns:
             continue
         for alias in aliases:
             if alias in out.columns:
@@ -513,12 +517,94 @@ def _render_score_worker(
         return score_id, split, [], f"{type(exc).__name__}: {exc}"
 
 
+def _sanitize_score_id(raw_sid: object, row_idx: int) -> str:
+    """Create a filesystem- and WebDataset-safe score key (no slashes or dots)."""
+    text = str(raw_sid).strip().replace("\\", "/")
+    if "/" in text:
+        text = text.rsplit("/", 1)[-1]
+    if "." in text:
+        text = text.rsplit(".", 1)[0]
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")
+    if not cleaned:
+        cleaned = f"row_{row_idx}"
+    return f"{cleaned}_{row_idx}"
+
+
+def _compute_split_quotas(avail: dict[str, int], max_scores: int | None) -> dict[str, int]:
+    """Allocate per-split score quotas proportionally when --max-scores caps the manifest.
+
+    Guarantees non-empty val and test splits receive meaningful representation
+    (e.g., at least ~5 scores each when max_scores=40 on an 85/8/7 manifest)
+    instead of letting sequential tar order starve smaller splits.
+    """
+    splits = ("train", "val", "test")
+    clean_avail = {s: int(max(0, avail.get(s, 0))) for s in splits}
+    total_avail = sum(clean_avail.values())
+    if max_scores is None or max_scores >= total_avail:
+        return clean_avail
+
+    cap = max(0, int(max_scores))
+    present = [s for s in splits if clean_avail[s] > 0]
+    if cap == 0 or not present:
+        return {s: 0 for s in splits}
+    if len(present) == 1:
+        s0 = present[0]
+        return {s: (min(cap, clean_avail[s]) if s == s0 else 0) for s in splits}
+
+    # Start with exact proportional targets
+    raw = {s: cap * (clean_avail[s] / total_avail) for s in present}
+    quotas = {s: int(np.floor(raw[s])) for s in present}
+    rem = cap - sum(quotas.values())
+    if rem > 0:
+        for s in sorted(present, key=lambda k: raw[k] - quotas[k], reverse=True)[:rem]:
+            quotas[s] += 1
+
+    # Ensure non-empty val and test splits get at least ~12.5% floor (5 each at max_scores=40)
+    # while leaving at least 1 score for train when present.
+    eval_splits = [s for s in ("val", "test") if s in present]
+    if eval_splits and cap >= len(present):
+        min_eval_target = max(1, round(cap * 0.125))
+        for s in eval_splits:
+            desired = min(clean_avail[s], min_eval_target)
+            if quotas[s] < desired:
+                need = desired - quotas[s]
+                # Borrow primarily from train, then from any split above its floor
+                donors = [d for d in ("train", "val", "test") if d in present and d != s]
+                for donor in donors:
+                    if need <= 0:
+                        break
+                    donor_floor = 1 if donor == "train" else min(clean_avail[donor], min_eval_target)
+                    spare = max(0, quotas[donor] - donor_floor)
+                    take = min(need, spare)
+                    quotas[donor] -= take
+                    quotas[s] += take
+                    need -= take
+
+    # Clamp to available counts and redistribute any overflow
+    overflow = 0
+    for s in present:
+        if quotas[s] > clean_avail[s]:
+            overflow += quotas[s] - clean_avail[s]
+            quotas[s] = clean_avail[s]
+    while overflow > 0:
+        room = [s for s in present if quotas[s] < clean_avail[s]]
+        if not room:
+            break
+        for s in room:
+            if overflow <= 0:
+                break
+            quotas[s] += 1
+            overflow -= 1
+
+    return {s: quotas.get(s, 0) for s in splits}
+
+
 def _load_manifest_dataframe(manifest_path: str | pathlib.Path) -> pd.DataFrame:
     src = pathlib.Path(manifest_path)
     if src.suffix.lower() == ".json":
         df = pd.read_json(src)
     else:
-        df = pd.read_csv(src)
+        df = pd.read_csv(src, low_memory=False)
     return _normalize_pdmx_columns(df)
 
 
@@ -546,6 +632,7 @@ def build_pdmx_shards(
     stripped_lookup: dict[str, dict[str, Any]] = {}
     basename_counts: dict[str, int] = {}
     basename_lookup: dict[str, dict[str, Any]] = {}
+    avail_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
 
     song_col = next((c for c in ("song_id", "id", "mxl", "path") if c in df.columns), None)
     has_split = "split" in df.columns
@@ -561,7 +648,7 @@ def build_pdmx_shards(
         raw_sid = row[song_col] if song_col is not None and pd.notna(row[song_col]) else f"row_{row_idx}"
         entry = {
             "row_idx": int(row_idx),
-            "score_id": f"{raw_sid}_{row_idx}",
+            "score_id": _sanitize_score_id(raw_sid, int(row_idx)),
             "mxl_path": canon,
             "split": split_val,
             "seed": int(seed) + int(row_idx) * 9973,
@@ -572,10 +659,14 @@ def build_pdmx_shards(
         base = canon.rsplit("/", 1)[-1]
         basename_counts[base] = basename_counts.get(base, 0) + 1
         basename_lookup[base] = entry
+        avail_by_split[split_val] += 1
 
     unique_basename_lookup = {
         base: entry for base, entry in basename_lookup.items() if basename_counts.get(base, 0) == 1
     }
+
+    split_limits = _compute_split_quotas(avail_by_split, max_scores=max_scores)
+    matched_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
 
     buffers: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
     shard_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
@@ -600,6 +691,7 @@ def build_pdmx_shards(
     succeeded_scores = 0
     failed_scores = 0
     skipped_unmatched = 0
+    skipped_quota_full = 0
     errors: list[dict[str, str]] = []
     max_error_log = 100
 
@@ -639,7 +731,6 @@ def build_pdmx_shards(
             return unique_basename_lookup[base]
         return None
 
-    target_limit = int(max_scores) if max_scores is not None else len(exact_lookup)
     use_pool = int(workers) > 1
     max_in_flight = max(int(workers) * 3, 4)
 
@@ -649,7 +740,7 @@ def build_pdmx_shards(
     try:
         with tarfile.open(mxl_tar_path, mode="r|*") as tf:
             for member in tf:
-                if matched_scores >= target_limit:
+                if all(matched_by_split[s] >= split_limits[s] for s in ("train", "val", "test")):
                     break
                 if not member.isfile():
                     continue
@@ -662,17 +753,23 @@ def build_pdmx_shards(
                     skipped_unmatched += 1
                     continue
 
+                sp_name = entry["split"]
+                if matched_by_split[sp_name] >= split_limits[sp_name]:
+                    skipped_quota_full += 1
+                    continue
+
                 fh = tf.extractfile(member)
                 if fh is None:
                     continue
                 mxl_bytes = fh.read()
                 matched_rows.add(entry["row_idx"])
+                matched_by_split[sp_name] += 1
                 matched_scores += 1
 
                 task = (
                     mxl_bytes,
                     entry["score_id"],
-                    entry["split"],
+                    sp_name,
                     entry["seed"],
                     float(cyrillic_prob),
                     int(max_pages_per_score),
@@ -708,10 +805,13 @@ def build_pdmx_shards(
         "mxl_tar": str(mxl_tar_path),
         "out_dir": str(out_root),
         "manifest_total": len(df),
+        "split_limits": split_limits,
+        "matched_by_split": matched_by_split,
         "matched_scores": int(matched_scores),
         "succeeded_scores": int(succeeded_scores),
         "failed_scores": int(failed_scores),
         "skipped_unmatched": int(skipped_unmatched),
+        "skipped_quota_full": int(skipped_quota_full),
         "total_pages": int(sum(pages_by_split.values())),
         "pages_by_split": pages_by_split,
         "shards_by_split": shards_by_split,
@@ -812,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.pdmx_csv:
         if not args.out_manifest:
             parser.error("--pdmx-csv requires --out-manifest")
-        df = _normalize_pdmx_columns(pd.read_csv(args.pdmx_csv))
+        df = _normalize_pdmx_columns(pd.read_csv(args.pdmx_csv, low_memory=False))
         curated = curate_pdmx(
             df,
             target_count=args.target_count,
@@ -828,7 +928,8 @@ def main(argv: list[str] | None = None) -> int:
             curated.to_csv(out_path, index=False)
         counts = curated["split"].value_counts().to_dict() if "split" in curated.columns else {}
         strata = curated["stratum"].value_counts().to_dict() if "stratum" in curated.columns else {}
-        print(f"Curated {len(curated)} PDMX scores -> {out_path} | splits={counts} | strata={strata}")
+        tiers = curated["quality_tier"].value_counts().to_dict() if "quality_tier" in curated.columns else {}
+        print(f"Curated {len(curated)} PDMX scores -> {out_path} | splits={counts} | strata={strata} | tiers={tiers}")
         return 0
 
     if args.inject_mxl:

@@ -643,32 +643,56 @@ def test_colab_notebook_is_valid_json_with_expected_cells():
 
     sources = ["".join(c.get("source", [])) for c in code_cells]
 
-    # Cell 1: GPU/precision detection + Google Drive mount
+    # Cell 1: GPU/precision/batch preset detection + Google Drive mount
     assert "torch.cuda.is_bf16_supported" in sources[0]
+    assert "A100" in sources[0] and "L4" in sources[0] and "T4" in sources[0]
+    assert "RECOMMENDED_BATCH_SIZE" in sources[0]
+    assert "RECOMMENDED_GRAD_ACCUM" in sources[0]
     assert "drive.mount" in sources[0]
 
-    # Cell 2: Clone/pull MasterErik/dieza-omr + pip install -e .[train,data]
-    assert "https://github.com/MasterErik/dieza-omr" in sources[1]
+    # Cell 2: Clone/pull MasterErik/dieza-omr.git + pip install -e .[train,data] + extras
+    assert "https://github.com/MasterErik/dieza-omr.git" in sources[1]
     assert ".[train,data]" in sources[1]
+    assert "onnxconverter-common" in sources[1]
+    assert "requests" in sources[1]
 
-    # Cell 3: Copy .tar shards to /content/data OR --smoke-synthetic
-    assert "/content/data" in sources[2]
-    assert "USE_SMOKE_SYNTHETIC" in sources[2]
+    # Cell 3: Data acquisition with 3 selectable DATA_MODE options
+    assert "DATA_MODE" in sources[2]
+    assert "drive_shards" in sources[2]
+    assert "build_pdmx_in_colab" in sources[2]
+    assert "smoke_synthetic" in sources[2]
+    assert "/content/data/shards" in sources[2]
+    assert "https://zenodo.org/api/records/14648209/files" in sources[2]
+    assert "scripts/prepare_pdmx.py" in sources[2]
+    assert "--pdmx-csv" in sources[2]
+    assert "--build-shards" in sources[2]
+    assert "MAX_SCORES" in sources[2]
+    assert "MAX_PAGES_PER_SCORE" in sources[2]
+    assert "CYRILLIC_PROB" in sources[2]
+    assert "BACKUP_SHARDS_TO_DRIVE" in sources[2]
 
-    # Cell 4: Select config + run scripts/train.py with auto-resume
+    # Cell 4: Select any of all 4 phase configs + run scripts/train.py with auto-resume
     assert "v7_0_base_dropin.yaml" in sources[3]
     assert "v7_5_multilabel_base.yaml" in sources[3]
     assert "v7_8_multitask_large.yaml" in sources[3]
+    assert "v8_0_realscan_large.yaml" in sources[3]
     assert "scripts/train.py" in sources[3]
     assert "--resume" in sources[3]
+    assert "last.pt" in sources[3]
 
-    # Cell 5: Export EMA best.pt -> ONNX opset 17 + ORT parity < 1e-4 + Drive copy
+    # Cell 5: Production ONNX export via scripts/export_model.py + FP16/INT8 + ORT parity < 1e-4 + Drive copy
+    assert "scripts/export_model.py" in sources[4]
     assert "best.pt" in sources[4]
-    assert "onnxruntime" in sources[4]
-    assert "1e-4" in sources[4] or "ort_parity_tol" in sources[4]
+    assert "--fp16" in sources[4]
+    assert "--int8" in sources[4]
+    assert "--benchmark" in sources[4]
+    assert "--atol" in sources[4]
+    assert "1e-4" in sources[4]
+    assert "export_report.json" in sources[4]
     assert "DRIVE_EXPORT_DIR" in sources[4]
 
-    # Cell 6: Visual overlay sanity check
+    # Cell 6: Visual overlay sanity check + metrics history from history.jsonl
+    assert "history.jsonl" in sources[5]
     assert "val_epoch_" in sources[5]
     assert "Image.open" in sources[5]
 

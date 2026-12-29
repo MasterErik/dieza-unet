@@ -3,15 +3,17 @@
 Implements the dataset curation protocol from DIEZA_UNET_V7_PLAN.md:
 1. Hard quality & license filters:
    - subset:no_license_conflict == True
-   - subset:all_valid == True
-   - subset:rated_deduplicated == True
+   - subset:all_valid == True (or real PDMX.csv column subset:valid_mxl_pdf == True)
+   - non-null mxl path (when 'mxl' column is present)
+   - Priority tiering: subset:rated_deduplicated == True first, with optional backfill
+     from subset:deduplicated == True when a stratum's quota exceeds rated_deduplicated
 2. Stratified sampling:
    - 60% choral / vocal scores (has_lyrics == True)
    - 25% polyphonic keyboard / organ scores
-   - 15% complex time-signature / multi-voice scores
-3. Leak-free train/val/test split grouped by BOTH song_id AND normalized composer_name
-   (via connected components), with an explicit holdout blocklist for reference scores
-   so benchmark compositions never enter train or val.
+   - 15% complex time-signature / multi-voice / high-complexity scores
+3. Leak-free train/val/test split grouped by BOTH song/arrangement ID AND normalized
+   composer_name (via connected components), with an explicit holdout blocklist for
+   reference scores so benchmark compositions never enter train or val.
 """
 
 from __future__ import annotations
@@ -30,6 +32,11 @@ HARD_FILTER_COLUMNS: tuple[str, ...] = (
     "subset:rated_deduplicated",
 )
 
+# Column aliases allowing seamless support for both synthetic schemas and real PDMX.csv
+_FILTER_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "subset:all_valid": ("subset:valid_mxl_pdf",),
+}
+
 # Reference composers and titles that MUST NEVER enter train/val (forced to test holdout)
 HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
     # Sergei Taneyev — "Сосна"
@@ -43,6 +50,10 @@ HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
     "chesnokov",
     "tchesnokov",
     "tchesnokoff",
+    "tschesnokov",
+    "tschesnokoff",
+    "tsjesnokov",
+    "tjesnokov",
     "чесноков",
     "ныне отпущаеши",
     "nyne otpushchaeshi",
@@ -79,8 +90,13 @@ _GENERIC_COMPOSERS: frozenset[str] = frozenset(
         "anon",
         "traditional",
         "trad",
+        "tradicional",
+        "traditionnel",
         "folk",
         "various",
+        "composer",
+        "arranger",
+        "misc tunes",
         "n a",
         "na",
         "none",
@@ -89,6 +105,10 @@ _GENERIC_COMPOSERS: frozenset[str] = frozenset(
         "public domain",
     }
 )
+
+# General MIDI program numbers (0-indexed) for keyboard/organ instruments in real PDMX `tracks`
+_GM_PIANO_PROGRAMS: frozenset[int] = frozenset(range(8))
+_GM_ORGAN_HARPSICHORD_PROGRAMS: frozenset[int] = frozenset({6, 7, 16, 17, 18, 19, 20, 21, 22, 23})
 
 
 def _to_bool_series(series: pd.Series) -> pd.Series:
@@ -148,23 +168,71 @@ def is_blocklisted_row(
     return False
 
 
+def _resolve_filter_column(df: pd.DataFrame, col: str) -> str | None:
+    if col in df.columns:
+        return col
+    for alias in _FILTER_COLUMN_ALIASES.get(col, ()):
+        if alias in df.columns:
+            return alias
+    return None
+
+
 def filter_pdmx_dataframe(
     df: pd.DataFrame,
     required_columns: Iterable[str] = HARD_FILTER_COLUMNS,
+    *,
+    allow_dedup_backfill: bool = False,
+    require_mxl: bool = True,
 ) -> pd.DataFrame:
     """Apply hard PDMX quality and license filters.
 
-    Raises KeyError if any required filter column is missing.
+    Seamlessly supports both synthetic schemas (``subset:all_valid``) and real
+    ``PDMX.csv`` (``subset:valid_mxl_pdf``). When ``allow_dedup_backfill=True`` and
+    ``subset:deduplicated`` is present alongside ``subset:rated_deduplicated``,
+    keeps both tiers and tags each row with ``quality_tier``
+    (``'rated_deduplicated'`` vs ``'deduplicated'``) so stratified sampling can
+    prioritize rated scores first and backfill any shortfall from deduplicated.
+
+    Raises KeyError if any required filter column (and its schema alias) is missing.
     """
-    missing = [col for col in required_columns if col not in df.columns]
+    req_list = list(required_columns)
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for col in req_list:
+        actual = _resolve_filter_column(df, col)
+        if actual is None:
+            missing.append(col)
+        else:
+            resolved[col] = actual
     if missing:
         raise KeyError(f"PDMX DataFrame missing required filter columns: {missing}")
 
-    mask = pd.Series(True, index=df.index, dtype=bool)
-    for col in required_columns:
-        mask &= _to_bool_series(df[col])
+    use_backfill = (
+        allow_dedup_backfill
+        and "subset:rated_deduplicated" in resolved
+        and "subset:deduplicated" in df.columns
+    )
 
-    return df.loc[mask].copy()
+    mask = pd.Series(True, index=df.index, dtype=bool)
+    for col in req_list:
+        actual = resolved[col]
+        if use_backfill and col == "subset:rated_deduplicated":
+            rated_mask = _to_bool_series(df[actual])
+            dedup_mask = _to_bool_series(df["subset:deduplicated"])
+            mask &= rated_mask | dedup_mask
+        else:
+            mask &= _to_bool_series(df[actual])
+
+    if require_mxl and "mxl" in df.columns:
+        mxl_ok = df["mxl"].notna() & (df["mxl"].astype(str).str.strip() != "")
+        mask &= mxl_ok
+
+    filtered = df.loc[mask].copy()
+    if use_backfill:
+        rated_col = resolved["subset:rated_deduplicated"]
+        is_rated = _to_bool_series(filtered[rated_col])
+        filtered["quality_tier"] = np.where(is_rated, "rated_deduplicated", "deduplicated")
+    return filtered
 
 
 def _detect_choral_mask(df: pd.DataFrame) -> pd.Series:
@@ -176,17 +244,45 @@ def _detect_choral_mask(df: pd.DataFrame) -> pd.Series:
     return pd.Series(False, index=df.index, dtype=bool)
 
 
+def _is_midi_keyboard_tracks(value: object) -> bool:
+    """Detect keyboard/organ ensembles from real PDMX hyphenated GM program strings (e.g. '0-0', '19')."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return False
+    parts = [p for p in str(value).strip().split("-") if p.isdigit()]
+    if not parts:
+        return False
+    progs = [int(p) for p in parts]
+    # Pure organ / harpsichord / clavinet / accordion scores (even single-track)
+    if all(p in _GM_ORGAN_HARPSICHORD_PROGRAMS for p in progs):
+        return True
+    # Multi-track piano / keyboard scores (excludes single '0' which MuseScore assigns to generic melodies)
+    return len(progs) >= 2 and all(p in _GM_PIANO_PROGRAMS for p in progs)
+
+
 def _detect_keyboard_mask(df: pd.DataFrame) -> pd.Series:
     mask = pd.Series(False, index=df.index, dtype=bool)
     for col in ("is_keyboard", "has_piano", "is_piano"):
         if col in df.columns:
             mask |= _to_bool_series(df[col])
 
-    for col in ("instruments", "instrument_names", "instrumentation", "genres", "tags", "title", "song_name"):
+    pattern = "|".join(_KEYBOARD_KEYWORDS)
+    for col in (
+        "instruments",
+        "instrument_names",
+        "instrumentation",
+        "groups",
+        "genres",
+        "tags",
+        "title",
+        "song_name",
+    ):
         if col in df.columns:
             text = df[col].fillna("").astype(str).str.lower()
-            pattern = "|".join(_KEYBOARD_KEYWORDS)
             mask |= text.str.contains(pattern, regex=True)
+
+    # In real PDMX.csv, 'tracks' holds hyphen-delimited GM MIDI program IDs (alongside integer 'n_tracks')
+    if "tracks" in df.columns and "n_tracks" in df.columns:
+        mask |= df["tracks"].map(_is_midi_keyboard_tracks).astype(bool)
 
     return mask
 
@@ -202,12 +298,13 @@ def _detect_complex_mask(df: pd.DataFrame) -> pd.Series:
             text = df[col].fillna("").astype(str)
             mask |= text.str.contains(_COMPLEX_TIME_RE)
 
-    for col in ("n_time_signatures", "n_key_signatures"):
+    for col in ("n_time_signatures", "n_key_signatures", "complexity"):
         if col in df.columns:
             vals = pd.to_numeric(df[col], errors="coerce").fillna(0)
             mask |= vals >= 2
 
-    for col in ("n_voices", "n_tracks", "tracks"):
+    track_count_cols: tuple[str, ...] = ("n_voices", "n_tracks") if "n_tracks" in df.columns else ("n_voices", "tracks")
+    for col in track_count_cols:
         if col in df.columns:
             vals = pd.to_numeric(df[col], errors="coerce").fillna(0)
             mask |= vals >= 3
@@ -292,24 +389,67 @@ def stratified_sample_pdmx(
     chosen_set: set = set()
     shortfall = 0
 
+    has_tiers = "quality_tier" in work.columns
+    is_tier1 = (work["quality_tier"] == "rated_deduplicated") if has_tiers else None
+
     for name in names:
         pool = pools[name]
-        take = min(quotas[name], len(pool))
-        shortfall += quotas[name] - take
-        if take > 0:
-            picked = rng.choice(pool, size=take, replace=False)
-            chosen_indices.extend(picked.tolist())
-            chosen_set.update(picked.tolist())
+        quota = quotas[name]
+        if has_tiers and is_tier1 is not None and len(pool) > 0:
+            tier1_mask = is_tier1.loc[pool].to_numpy(dtype=bool)
+            tier1_pool = pool[tier1_mask]
+            tier2_pool = pool[~tier1_mask]
 
-    # If any stratum had fewer items than its quota, top up from remaining eligible rows
+            take1 = min(quota, len(tier1_pool))
+            if take1 > 0:
+                picked1 = rng.choice(tier1_pool, size=take1, replace=False)
+                chosen_indices.extend(picked1.tolist())
+                chosen_set.update(picked1.tolist())
+
+            rem = quota - take1
+            take2 = min(rem, len(tier2_pool))
+            if take2 > 0:
+                picked2 = rng.choice(tier2_pool, size=take2, replace=False)
+                chosen_indices.extend(picked2.tolist())
+                chosen_set.update(picked2.tolist())
+
+            shortfall += quota - (take1 + take2)
+        else:
+            take = min(quota, len(pool))
+            shortfall += quota - take
+            if take > 0:
+                picked = rng.choice(pool, size=take, replace=False)
+                chosen_indices.extend(picked.tolist())
+                chosen_set.update(picked.tolist())
+
+    # If any stratum had fewer items than its quota, top up from remaining eligible rows (Tier 1 first)
     if shortfall > 0:
-        remaining = [idx for idx in work.index if idx not in chosen_set and work.at[idx, "stratum"] in norm_ratios]
-        if not remaining:
-            remaining = [idx for idx in work.index if idx not in chosen_set]
-        if remaining:
-            extra_take = min(shortfall, len(remaining))
-            extra = rng.choice(np.asarray(remaining), size=extra_take, replace=False)
-            chosen_indices.extend(extra.tolist())
+        if has_tiers and is_tier1 is not None:
+            cand_groups = [
+                [idx for idx in work.index if idx not in chosen_set and bool(is_tier1.at[idx]) and work.at[idx, "stratum"] in norm_ratios],
+                [idx for idx in work.index if idx not in chosen_set and not bool(is_tier1.at[idx]) and work.at[idx, "stratum"] in norm_ratios],
+                [idx for idx in work.index if idx not in chosen_set and bool(is_tier1.at[idx])],
+                [idx for idx in work.index if idx not in chosen_set and not bool(is_tier1.at[idx])],
+            ]
+            for cands in cand_groups:
+                if shortfall <= 0:
+                    break
+                cands = [idx for idx in cands if idx not in chosen_set]
+                if not cands:
+                    continue
+                extra_take = min(shortfall, len(cands))
+                extra = rng.choice(np.asarray(cands), size=extra_take, replace=False)
+                chosen_indices.extend(extra.tolist())
+                chosen_set.update(extra.tolist())
+                shortfall -= extra_take
+        else:
+            remaining = [idx for idx in work.index if idx not in chosen_set and work.at[idx, "stratum"] in norm_ratios]
+            if not remaining:
+                remaining = [idx for idx in work.index if idx not in chosen_set]
+            if remaining:
+                extra_take = min(shortfall, len(remaining))
+                extra = rng.choice(np.asarray(remaining), size=extra_take, replace=False)
+                chosen_indices.extend(extra.tolist())
 
     result = work.loc[chosen_indices].copy()
     return result
@@ -357,10 +497,14 @@ def split_train_val_test(
         out["split"] = pd.Series(dtype=object)
         return out
 
-    song_col = next((c for c in ("song_id", "path", "mxl", "id") if c in out.columns), None)
+    song_col = next(
+        (c for c in ("song_id", "best_arrangement", "best_path", "path", "mxl", "id") if c in out.columns),
+        None,
+    )
     composer_col = next((c for c in ("composer_name", "composer", "metadata:composer") if c in out.columns), None)
-    title_col = next((c for c in ("title", "song_name", "metadata:title", "name") if c in out.columns), None)
-    path_col = next((c for c in ("mxl", "path", "file_path", "filename") if c in out.columns), None)
+    blocklist_comp_cols = [c for c in ("composer_name", "composer", "metadata:composer", "artist_name") if c in out.columns]
+    blocklist_title_cols = [c for c in ("title", "song_name", "metadata:title", "name", "subtitle") if c in out.columns]
+    blocklist_path_cols = [c for c in ("mxl", "path", "file_path", "filename") if c in out.columns]
 
     uf = _UnionFind(n)
     song_first: dict[str, int] = {}
@@ -386,9 +530,10 @@ def split_train_val_test(
             else:
                 composer_first[comp_key] = pos
 
-        title_raw = row[title_col] if title_col is not None else None
-        path_raw = row[path_col] if path_col is not None else None
-        if is_blocklisted_row(comp_raw, title_raw, path_raw, extra_patterns=extra_blocklist):
+        comp_joined = " ".join(str(row[c]) for c in blocklist_comp_cols if pd.notna(row[c]))
+        title_joined = " ".join(str(row[c]) for c in blocklist_title_cols if pd.notna(row[c]))
+        path_joined = " ".join(str(row[c]) for c in blocklist_path_cols if pd.notna(row[c]))
+        if is_blocklisted_row(comp_joined, title_joined, path_joined, extra_patterns=extra_blocklist):
             row_blocklisted[pos] = True
 
     # Collect connected components
@@ -450,8 +595,12 @@ def curate_pdmx(
     val_frac: float = 0.08,
     test_frac: float = 0.07,
     seed: int = 42,
+    allow_dedup_backfill: bool = True,
 ) -> pd.DataFrame:
-    """Run full PDMX curation: hard filters -> stratified sampling -> leak-free split."""
-    filtered = filter_pdmx_dataframe(df)
+    """Run full PDMX curation: hard filters -> tiered stratified sampling -> leak-free split."""
+    filtered = filter_pdmx_dataframe(
+        df,
+        allow_dedup_backfill=allow_dedup_backfill and (target_count is not None),
+    )
     sampled = stratified_sample_pdmx(filtered, target_count=target_count, seed=seed)
     return split_train_val_test(sampled, val_frac=val_frac, test_frac=test_frac, seed=seed)

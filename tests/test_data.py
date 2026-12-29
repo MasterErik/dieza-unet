@@ -247,6 +247,203 @@ def test_pdmx_leak_free_split_and_blocklist():
     assert "split" in curated.columns and "stratum" in curated.columns
 
 
+def test_pdmx_real_schema_and_dedup_backfill():
+    """Verify real PDMX.csv schema (subset:valid_mxl_pdf, path/song_name, tracks/n_tracks/complexity)
+    and priority tiering from subset:rated_deduplicated -> subset:deduplicated backfill."""
+    rows = []
+
+    # 10 rated_deduplicated choral rows (short of 60% of 50 = 30 -> forces 20 backfill from deduplicated)
+    for i in range(10):
+        rows.append(
+            {
+                "path": f"./data/1/10/QmRatedChoral{i}.json",
+                "best_arrangement": f"./data/1/10/QmRatedChoral{i // 2}.json",
+                "mxl": f"./mxl/1/10/QmRatedChoral{i}.mxl",
+                "song_name": f"Choral Rated {i}",
+                "title": f"Choral Rated {i}",
+                "composer_name": f"Rated Choral Composer {i}",
+                "has_lyrics": True,
+                "tracks": "52-52-52-52",
+                "n_tracks": 4,
+                "complexity": 1,
+                "groups": "choirmusic",
+                "subset:no_license_conflict": True,
+                "subset:valid_mxl_pdf": True,
+                "subset:rated_deduplicated": True,
+                "subset:deduplicated": True,
+            }
+        )
+
+    # 30 deduplicated-only choral rows (backfill pool)
+    for i in range(30):
+        rows.append(
+            {
+                "path": f"./data/2/20/QmDedupChoral{i}.json",
+                "best_arrangement": f"./data/2/20/QmDedupChoral{i}.json",
+                "mxl": f"./mxl/2/20/QmDedupChoral{i}.mxl",
+                "song_name": f"Choral Dedup {i}",
+                "title": f"Choral Dedup {i}",
+                "composer_name": f"Dedup Choral Composer {i}",
+                "has_lyrics": True,
+                "tracks": "52-52-52-52",
+                "n_tracks": 4,
+                "complexity": 0,
+                "groups": None,
+                "subset:no_license_conflict": True,
+                "subset:valid_mxl_pdf": True,
+                "subset:rated_deduplicated": False,
+                "subset:deduplicated": True,
+            }
+        )
+
+    # 20 rated_deduplicated keyboard rows (detected via MIDI '0-0' / '19' and groups) -> satisfies 25% of 50 = 12..13
+    for i in range(20):
+        rows.append(
+            {
+                "path": f"./data/3/30/QmRatedKb{i}.json",
+                "best_arrangement": f"./data/3/30/QmRatedKb{i}.json",
+                "mxl": f"./mxl/3/30/QmRatedKb{i}.mxl",
+                "song_name": f"Keyboard Work {i}",
+                "title": f"Keyboard Work {i}",
+                "composer_name": f"Keyboard Composer {i}",
+                "has_lyrics": False,
+                "tracks": "0-0" if i % 2 == 0 else "19",
+                "n_tracks": 2 if i % 2 == 0 else 1,
+                "complexity": 1,
+                "groups": None,
+                "subset:no_license_conflict": True,
+                "subset:valid_mxl_pdf": True,
+                "subset:rated_deduplicated": True,
+                "subset:deduplicated": True,
+            }
+        )
+
+    # 15 rated_deduplicated complex rows (n_tracks >= 3 or complexity >= 2) -> satisfies 15% of 50 = 7..8
+    for i in range(15):
+        rows.append(
+            {
+                "path": f"./data/4/40/QmRatedCx{i}.json",
+                "best_arrangement": f"./data/4/40/QmRatedCx{i}.json",
+                "mxl": f"./mxl/4/40/QmRatedCx{i}.mxl",
+                "song_name": f"Quartet {i}",
+                "title": f"Quartet {i}",
+                "composer_name": f"Complex Composer {i}",
+                "has_lyrics": False,
+                "tracks": "40-40-41-42",
+                "n_tracks": 4,
+                "complexity": 2,
+                "groups": None,
+                "subset:no_license_conflict": True,
+                "subset:valid_mxl_pdf": True,
+                "subset:rated_deduplicated": True,
+                "subset:deduplicated": True,
+            }
+        )
+
+    # Real-world Chesnokov transliteration hit (must be forced to test if sampled)
+    rows.append(
+        {
+            "path": "./data/5/50/QmChesnokov.json",
+            "best_arrangement": "./data/5/50/QmChesnokov.json",
+            "mxl": "./mxl/5/50/QmChesnokov.mxl",
+            "song_name": "Spasenie sodelal",
+            "title": "Spasenie sodelal (Tjesnokov)",
+            "composer_name": "Pavel Tsjesnokov",
+            "has_lyrics": True,
+            "tracks": "52-52-52-52",
+            "n_tracks": 4,
+            "complexity": 1,
+            "groups": "choirmusic",
+            "subset:no_license_conflict": True,
+            "subset:valid_mxl_pdf": True,
+            "subset:rated_deduplicated": True,
+            "subset:deduplicated": True,
+        }
+    )
+
+    # Invalid rows that MUST be dropped (license conflict, invalid mxl/pdf, null mxl, neither rated nor dedup)
+    for bad_idx, overrides in enumerate(
+        [
+            {"subset:no_license_conflict": False},
+            {"subset:valid_mxl_pdf": False},
+            {"mxl": None},
+            {"subset:rated_deduplicated": False, "subset:deduplicated": False},
+        ]
+    ):
+        bad = {
+            "path": f"./data/bad/{bad_idx}.json",
+            "best_arrangement": f"./data/bad/{bad_idx}.json",
+            "mxl": f"./mxl/bad/{bad_idx}.mxl",
+            "song_name": f"Bad {bad_idx}",
+            "title": f"Bad {bad_idx}",
+            "composer_name": "Bad Composer",
+            "has_lyrics": True,
+            "tracks": "52",
+            "n_tracks": 1,
+            "complexity": 0,
+            "groups": None,
+            "subset:no_license_conflict": True,
+            "subset:valid_mxl_pdf": True,
+            "subset:rated_deduplicated": True,
+            "subset:deduplicated": True,
+        }
+        bad.update(overrides)
+        rows.append(bad)
+
+    real_df = pd.DataFrame(rows)
+    assert "subset:all_valid" not in real_df.columns
+    assert "song_id" not in real_df.columns
+
+    # Strict mode (no backfill) keeps only rated_deduplicated & valid_mxl_pdf & non-null mxl
+    strict_filtered = filter_pdmx_dataframe(real_df)
+    assert len(strict_filtered) == 10 + 20 + 15 + 1
+
+    # Curate 50 scores with priority tiering: 30 choral (11 rated + 19 dedup backfill), 13/12 keyboard (all rated), 7/8 complex (all rated)
+    curated = curate_pdmx(real_df, target_count=50, val_frac=0.10, test_frac=0.10, seed=42)
+    assert len(curated) == 50
+    assert not curated["path"].str.contains("/bad/").any()
+    assert curated["mxl"].notna().all()
+
+    strata_counts = curated["stratum"].value_counts().to_dict()
+    assert strata_counts["choral"] == 30
+    assert strata_counts["keyboard"] in (12, 13)
+    assert strata_counts["complex"] in (7, 8)
+    assert strata_counts["keyboard"] + strata_counts["complex"] == 20
+
+    # Priority tiering verification: ALL 11 rated_deduplicated choral rows must be chosen before backfill!
+    choral_rows = curated[curated["stratum"] == "choral"]
+    assert (choral_rows["quality_tier"] == "rated_deduplicated").sum() == 11
+    assert (choral_rows["quality_tier"] == "deduplicated").sum() == 19
+    # Keyboard and complex had ample rated_deduplicated rows, so zero backfill needed
+    non_choral = curated[curated["stratum"] != "choral"]
+    assert (non_choral["quality_tier"] == "rated_deduplicated").all()
+
+    # Chesnokov transliteration must be strictly forced into 'test'
+    ches_rows = curated[curated["path"] == "./data/5/50/QmChesnokov.json"]
+    assert len(ches_rows) == 1
+    assert (ches_rows["split"] == "test").all()
+
+    # Zero best_arrangement leakage across splits
+    for arr, grp in curated.groupby("best_arrangement"):
+        assert grp["split"].nunique() == 1, f"best_arrangement {arr} leaked across splits!"
+
+
+def test_prepare_pdmx_proportional_split_quotas():
+    scripts_dir = _REPO_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import prepare_pdmx
+
+    q = prepare_pdmx._compute_split_quotas({"train": 6800, "val": 640, "test": 560}, max_scores=40)
+    assert sum(q.values()) == 40
+    assert q["val"] >= 4
+    assert q["test"] >= 4
+    assert q["train"] >= 20
+
+    q_all = prepare_pdmx._compute_split_quotas({"train": 10, "val": 2, "test": 2}, max_scores=None)
+    assert q_all == {"train": 10, "val": 2, "test": 2}
+
+
 # ---------------------------------------------------------------------------
 # 2. MusicXML Cyrillic / Church Slavonic / European Diacritics injection
 # ---------------------------------------------------------------------------
