@@ -1,0 +1,55 @@
+# Phase 3: GPU-first Large model + Built-in Text Recognition Head (RoIAlign F4 -> CTC/PARSeq)
+experiment: dieza_unet_v7_8_multitask_large
+phase: 3
+profile: large
+
+model:
+  in_channels: 1
+  num_classes: 32
+  activation: sigmoid
+  encoder_channels: [64, 128, 256, 512]
+  use_strip_conv: true
+  strip_kernel: 15
+  use_rep_blocks: true
+  use_coord_att: true
+  bottleneck_attention_layers: 4
+  upsample: bilinear
+  deep_supervision: true
+  geom_head: true
+  geom_channels: 6
+  text_head: true
+  text_feature_stride: 4
+  text_roi_size: [16, 160]
+  text_decoder: transformer_ctc # upgradeable to parseq
+  text_decoder_layers: 3
+  text_top_pad_il: 0.45
+
+data:
+  tile_size: 1024
+  overlap: 128
+  rare_crop_prob: 0.65
+  overlap_pixel_weight: 3.0
+  target_interline: 20.0
+  verovio_fonts: [Leipzig, Bravura, Leland, Gootville, Petaluma]
+  cyrillic_injection_prob: 0.55
+
+train:
+  precision: bf16
+  epochs: 60
+  batch_size: 8
+  grad_accum: 2
+  optimizer: adamw
+  lr: 2.0e-4
+  weight_decay: 1.0e-2
+  ema_decay: 0.999
+  loss: focal_bce_plus_tversky
+  geom_loss_weight: 0.5
+  text_loss_weight: 0.8
+  text_label_smoothing: 0.0
+
+export:
+  opset: 17
+  split_text_onnx: true # dieza-v7-vision.onnx + dieza-v7-text.onnx
+  fuse_rep_blocks: true
+  strip_deep_supervision: true
+  ort_parity_tol: 1.0e-4

@@ -1,0 +1,15 @@
+{
+  "fixtures": [
+    {
+      "file": "А. Висков - Херувимская песнь.pdf",
+      "source": "real_scan",
+      "pages": 4,
+      "systems_per_page": 3,
+      "language": ["ru", "chu", "en", "it"],
+      "voices": 4,
+      "voice_labels": ["S", "A", "T", "B"],
+      "verses": 1,
+      "notes": "А. Висков — «Херувимская песнь» (12 B, Cherubic Hymn). Четырёхголосная хоровая партитура SATB с кириллической (церковнославянской/русской) лирикой с дефисами и распевами, англоязычным подзаголовком, итальянскими ремарками темпа/динамики (Lento, poco rit., a tempo, Più mosso, poco marcato, leggiero, Meno mosso, rit.) и пометками Bar./Tutti на стр. 3–4."
+    }
+  ]
+}

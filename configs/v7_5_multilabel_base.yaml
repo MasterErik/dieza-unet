@@ -1,0 +1,47 @@
+# Phase 2: Multi-Label Sigmoid (32 classes) + Geometry Head (slur endpoints, offsets, stem dir)
+experiment: dieza_unet_v7_5_multilabel_base
+phase: 2
+profile: base
+
+model:
+  in_channels: 1
+  num_classes: 32
+  activation: sigmoid
+  encoder_channels: [48, 96, 192, 384]
+  use_strip_conv: true
+  strip_kernel: 15
+  use_rep_blocks: true
+  use_coord_att: true
+  bottleneck_attention_layers: 3
+  upsample: bilinear
+  deep_supervision: true
+  geom_head: true
+  geom_channels: 6
+  text_head: false
+
+data:
+  tile_size: 768
+  overlap: 128
+  rare_crop_prob: 0.65
+  overlap_pixel_weight: 3.0
+  target_interline: 20.0
+  verovio_fonts: [Leipzig, Bravura, Leland, Gootville, Petaluma]
+  cyrillic_injection_prob: 0.50
+
+train:
+  precision: bf16
+  epochs: 50
+  batch_size: 16
+  grad_accum: 1
+  optimizer: adamw
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  ema_decay: 0.999
+  loss: focal_bce_plus_tversky
+  geom_loss_weight: 0.5
+
+export:
+  opset: 17
+  fuse_rep_blocks: true
+  strip_deep_supervision: true
+  ort_parity_tol: 1.0e-4

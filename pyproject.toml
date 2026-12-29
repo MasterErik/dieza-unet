@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dieza-unet-v7"
+version = "0.1.0"
+description = "Next-gen Multi-Task OMR segmentation + built-in choral lyrics OCR (dieza-unet-v7+)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "onnx>=1.16",
+    "onnxruntime>=1.19",
+    "albumentations>=1.4",
+    "webdataset>=0.2",
+    "scipy>=1.13",
+    "tqdm>=4.66",
+]
+data = [
+    "pandas>=2.2",
+    "lxml>=5.2",
+    "pypdfium2>=4.30",
+    "webdataset>=0.2",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"

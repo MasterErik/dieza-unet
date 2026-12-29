@@ -1,0 +1,47 @@
+# Python & virtualenvs
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Datasets, weights, checkpoints & exports
+/data/
+.local-data/
+/checkpoints/
+/exports/
+/models/
+/runs/
+/wandb/
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
+*.bin
+*.npz
+*.tar
+*.tar.gz
+*.zip
+
+# Local test scores / copyrighted PDFs & renders (never push to public repo)
+tests/fixtures/*.pdf
+tests/fixtures/*.png
+tests/fixtures/*.jpg
+tests/fixtures/*.jpeg
+
+# Local artifacts & IDE
+tmp/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
