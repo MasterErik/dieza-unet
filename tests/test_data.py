@@ -1,0 +1,688 @@
+"""Comprehensive unit & integration tests for the dieza-unet-v7+ PDMX & Multi-Label data pipeline."""
+
+from __future__ import annotations
+
+import io
+import pathlib
+import sys
+import zipfile
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from lxml import etree
+from torch.utils.data import DataLoader
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from dieza_unet_v7.constants import (
+    CHAR_TO_ID,
+    CHORAL_ALPHABET,
+    CTC_BLANK,
+    RARE_TRACKED_CLASSES,
+    TEXT_UNK,
+    V6_CLASSES,
+    V7_CLASSES,
+)
+from dieza_unet_v7.data import (
+    CHORAL_REMARKS,
+    CHURCH_SLAVONIC_WORDS,
+    EUROPEAN_LATIN_WORDS,
+    RUSSIAN_MODERN_WORDS,
+    ChoralOmrDataset,
+    ScanAugmentor,
+    build_geom_targets,
+    choral_collate_fn,
+    compress_u32_mask,
+    compute_overlap_weights,
+    curate_pdmx,
+    decode_multilabel_u32,
+    decode_text_ctc,
+    decompress_u32_mask,
+    encode_multilabel_u32,
+    encode_text_ctc,
+    filter_pdmx_dataframe,
+    inject_lyrics_into_musicxml,
+    normalize_composer_name,
+    project_u32_to_v6_u8,
+    read_webdataset_shard,
+    split_train_val_test,
+    stratified_sample_pdmx,
+    validate_choral_text,
+    write_webdataset_shard,
+)
+
+# ---------------------------------------------------------------------------
+# 1. PDMX filtering, stratification & leak-free splitting
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_pdmx_df(n_choral: int = 120, n_keyboard: int = 60, n_complex: int = 40) -> pd.DataFrame:
+    rows = []
+    idx = 0
+
+    for i in range(n_choral):
+        rows.append(
+            {
+                "song_id": f"song_choral_{i // 2}",  # 2 arrangements per song_id
+                "composer_name": f"Composer Choral {i // 4}",
+                "title": f"Choral Work {i}",
+                "mxl": f"choral/{i}.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": True,
+                "instruments": "Soprano, Alto, Tenor, Bass",
+                "time_signatures": "4/4",
+                "n_voices": 4,
+            }
+        )
+        idx += 1
+
+    for i in range(n_keyboard):
+        rows.append(
+            {
+                "song_id": f"song_kb_{i}",
+                "composer_name": f"Composer Keyboard {i // 2}",
+                "title": f"Piano Fugue {i}",
+                "mxl": f"kb/{i}.mxl",
+                "subset:no_license_conflict": "True",
+                "subset:all_valid": 1,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": False,
+                "instruments": "Piano, Organ",
+                "time_signatures": "4/4",
+                "n_voices": 2,
+            }
+        )
+        idx += 1
+
+    for i in range(n_complex):
+        rows.append(
+            {
+                "song_id": f"song_cx_{i}",
+                "composer_name": f"Composer Complex {i}",
+                "title": f"Polyphonic Piece {i}",
+                "mxl": f"cx/{i}.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": False,
+                "instruments": "Strings",
+                "time_signatures": "6/8, 3/2",
+                "n_voices": 4,
+            }
+        )
+        idx += 1
+
+    # Invalid rows that MUST be dropped by hard filters
+    for bad_col in ("subset:no_license_conflict", "subset:all_valid", "subset:rated_deduplicated"):
+        bad = {
+            "song_id": f"bad_{bad_col}",
+            "composer_name": "Bad Composer",
+            "title": "Bad Score",
+            "mxl": "bad.mxl",
+            "subset:no_license_conflict": True,
+            "subset:all_valid": True,
+            "subset:rated_deduplicated": True,
+            "has_lyrics": True,
+            "instruments": "Choir",
+            "time_signatures": "4/4",
+            "n_voices": 4,
+        }
+        bad[bad_col] = False
+        rows.append(bad)
+
+    # Reference holdout blocklist scores (must NEVER enter train or val!)
+    blocklist_cases = [
+        ("s_tan1", "Sergei Taneyev", "Сосна"),
+        ("s_tan2", "Танеев С. И.", "Другое сочинение"),
+        ("s_ches1", "Павел Чесноков", "Ныне отпущаеши"),
+        ("s_ches2", "Chesnokov, Pavel", "Op. 40"),
+        ("s_vis1", "Антон Висков", "Херувимская песнь"),
+        ("s_vis2", "Unknown", "Kheruvimskaya"),
+        ("s_sos1", "Anonymous", "Sosna"),
+    ]
+    for sid, comp, title in blocklist_cases:
+        rows.append(
+            {
+                "song_id": sid,
+                "composer_name": comp,
+                "title": title,
+                "mxl": f"ref/{sid}.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": True,
+                "instruments": "Choir",
+                "time_signatures": "4/4",
+                "n_voices": 4,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def test_pdmx_hard_filters_and_stratification():
+    df = _make_synthetic_pdmx_df()
+    filtered = filter_pdmx_dataframe(df)
+    assert len(filtered) == len(df) - 3
+    assert not filtered["song_id"].str.startswith("bad_").any()
+
+    sampled = stratified_sample_pdmx(filtered, target_count=100, seed=42)
+    assert len(sampled) == 100
+    counts = sampled["stratum"].value_counts().to_dict()
+    assert counts["choral"] == 60
+    assert counts["keyboard"] == 25
+    assert counts["complex"] == 15
+
+
+def test_pdmx_leak_free_split_and_blocklist():
+    df = filter_pdmx_dataframe(_make_synthetic_pdmx_df())
+    # Add composer name formatting variants to verify normalized grouping
+    extra = pd.DataFrame(
+        [
+            {
+                "song_id": "variant_song_1",
+                "composer_name": "Rachmaninoff, Sergei",
+                "title": "Vespers 1",
+                "mxl": "r1.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": True,
+                "instruments": "Choir",
+                "time_signatures": "4/4",
+                "n_voices": 4,
+            },
+            {
+                "song_id": "variant_song_2",
+                "composer_name": "Sergei Rachmaninoff",
+                "title": "Vespers 2",
+                "mxl": "r2.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": True,
+                "instruments": "Choir",
+                "time_signatures": "4/4",
+                "n_voices": 4,
+            },
+        ]
+    )
+    df = pd.concat([df, extra], ignore_index=True)
+
+    split_df = split_train_val_test(df, val_frac=0.10, test_frac=0.10, seed=42)
+    assert set(split_df["split"].unique()).issubset({"train", "val", "test"})
+    assert (split_df["split"] == "train").any()
+    assert (split_df["split"] == "val").any()
+    assert (split_df["split"] == "test").any()
+
+    # 1. Zero song_id overlap across splits
+    for sid, grp in split_df.groupby("song_id"):
+        assert grp["split"].nunique() == 1, f"song_id {sid} leaked across splits!"
+
+    # 2. Zero normalized composer_name overlap across splits
+    split_df["_norm_comp"] = split_df["composer_name"].map(normalize_composer_name)
+    non_empty = split_df[split_df["_norm_comp"] != ""]
+    for comp, grp in non_empty.groupby("_norm_comp"):
+        assert grp["split"].nunique() == 1, f"composer {comp!r} leaked across splits!"
+
+    # 3. Variant formatting of Rachmaninoff must land in the exact same split
+    rach_splits = split_df.loc[split_df["song_id"].isin(["variant_song_1", "variant_song_2"]), "split"]
+    assert rach_splits.nunique() == 1
+
+    # 4. ALL holdout blocklist rows must be in 'test' (strictly out of train and val)
+    ref_rows = split_df[split_df["song_id"].isin(["s_tan1", "s_tan2", "s_ches1", "s_ches2", "s_vis1", "s_vis2", "s_sos1"])]
+    assert len(ref_rows) == 7
+    assert (ref_rows["split"] == "test").all(), f"Blocklist leaked: {ref_rows[['song_id', 'split']]}"
+
+    # Full curate_pdmx helper
+    curated = curate_pdmx(_make_synthetic_pdmx_df(), target_count=100, seed=7)
+    assert len(curated) == 100
+    assert "split" in curated.columns and "stratum" in curated.columns
+
+
+# ---------------------------------------------------------------------------
+# 2. MusicXML Cyrillic / Church Slavonic / European Diacritics injection
+# ---------------------------------------------------------------------------
+
+
+_SAMPLE_MUSICXML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Soprano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <direction placement="above">
+        <direction-type><words>Andante</words></direction-type>
+      </direction>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice>
+        <lyric number="1"><syllabic>single</syllabic><text>La</text></lyric>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice>
+        <lyric number="1"><syllabic>begin</syllabic><text>A</text></lyric>
+      </note>
+      <note>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice>
+        <lyric number="1"><syllabic>middle</syllabic><text>le</text></lyric>
+      </note>
+      <note>
+        <pitch><step>F</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice>
+        <lyric number="1"><syllabic>end</syllabic><text>lu</text><extend/></lyric>
+      </note>
+    </measure>
+    <measure number="2">
+      <note>
+        <pitch><step>G</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice>
+        <lyric number="1"><syllabic>begin</syllabic><text>Do</text></lyric>
+      </note>
+      <note>
+        <pitch><step>A</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice>
+        <lyric number="1"><syllabic>end</syllabic><text>mi</text><extend type="start"/></lyric>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+
+
+def _make_mxl_bytes(xml_bytes: bytes) -> bytes:
+    container = b"""<?xml version="1.0" encoding="UTF-8"?>
+<container>
+  <rootfiles>
+    <rootfile full-path="score.xml"/>
+  </rootfiles>
+</container>
+"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("META-INF/container.xml", container)
+        zf.writestr("score.xml", xml_bytes)
+    return buf.getvalue()
+
+
+def test_xml_banks_coverage_and_zero_unk():
+    # Verify required script characters exist across the curated banks
+    ru_text = "".join("".join(w) for w in RUSSIAN_MODERN_WORDS)
+    for ch in "ёйъь":
+        assert ch in ru_text, f"Missing modern Russian char {ch!r}"
+
+    cs_text = "".join("".join(w) for w in CHURCH_SLAVONIC_WORDS)
+    for ch in "ѣѢіІѳѲѵѴъ":
+        assert ch in cs_text, f"Missing Church Slavonic char {ch!r}"
+
+    eu_text = "".join("".join(w) for w in EUROPEAN_LATIN_WORDS)
+    for ch in "éèùłščžżóöüäñß":
+        assert ch in eu_text, f"Missing European diacritic char {ch!r}"
+
+    # Verify EVERY character in every bank and remark is in CHORAL_ALPHABET (zero <unk> leaks)
+    for bank in (RUSSIAN_MODERN_WORDS, CHURCH_SLAVONIC_WORDS, EUROPEAN_LATIN_WORDS):
+        for word in bank:
+            for syl in word:
+                assert validate_choral_text(syl), f"Invalid char in {syl!r}"
+                ids = encode_text_ctc(syl)
+                assert CHAR_TO_ID[TEXT_UNK] not in ids
+                assert CHAR_TO_ID[CTC_BLANK] not in ids
+
+    for rem in CHORAL_REMARKS:
+        assert validate_choral_text(rem)
+        assert CHAR_TO_ID[TEXT_UNK] not in encode_text_ctc(rem)
+
+
+def test_xml_and_mxl_injection_preserves_syllabic_and_extend():
+    for mode in ("russian", "slavonic", "european", "mixed"):
+        out_xml, records = inject_lyrics_into_musicxml(_SAMPLE_MUSICXML, mode=mode, seed=123)
+        assert len(records) == 7  # 6 lyrics + 1 direction remark
+        for rec in records:
+            assert validate_choral_text(rec["text"])
+            assert CHAR_TO_ID[TEXT_UNK] not in encode_text_ctc(rec["text"])
+
+        root = etree.fromstring(out_xml)
+        lyrics = root.xpath("//lyric")
+        assert len(lyrics) == 6
+
+        syllabics = [el.findtext("syllabic") for el in lyrics]
+        assert syllabics == ["single", "begin", "middle", "end", "begin", "end"]
+
+        extends = [el.find("extend") is not None for el in lyrics]
+        assert extends == [False, False, False, True, False, True]
+
+    # Zipped .mxl roundtrip
+    mxl_in = _make_mxl_bytes(_SAMPLE_MUSICXML)
+    mxl_out, mxl_records = inject_lyrics_into_musicxml(mxl_in, mode="slavonic", seed=99)
+    assert zipfile.is_zipfile(io.BytesIO(mxl_out))
+    assert len(mxl_records) == 7
+    with zipfile.ZipFile(io.BytesIO(mxl_out), "r") as zf:
+        assert "META-INF/container.xml" in zf.namelist()
+        assert "score.xml" in zf.namelist()
+        root = etree.fromstring(zf.read("score.xml"))
+        texts = [el.findtext("text") for el in root.xpath("//lyric")]
+        assert texts != ["La", "A", "le", "lu", "Do", "mi"]
+        for t in texts:
+            assert validate_choral_text(t)
+
+
+# ---------------------------------------------------------------------------
+# 3. Multi-label uint32 masks, V6 projection, overlap weights & geom targets
+# ---------------------------------------------------------------------------
+
+
+def test_masks_u32_roundtrip_compression_and_v6_projection():
+    h, w = 64, 80
+    layers = {}
+    for cid in (0, 1, 3, 6, 9, 18, 22, 24, 27, 31):
+        arr = np.zeros((h, w), dtype=np.uint8)
+        arr[cid : cid + 4, cid : cid + 6] = 1
+        layers[cid] = arr
+
+    # Explicit multi-class overlap region (Staff=1 + HeadBlack=3 + Dot=18 + Slur=24 + TextDiacritic=31)
+    layers[1][40:46, 50:60] = 1
+    layers[3][40:46, 50:60] = 1
+    layers[18][42:44, 52:54] = 1
+    layers[24][40:46, 50:60] = 1
+    layers[31][40:46, 50:60] = 1
+
+    u32 = encode_multilabel_u32(layers)
+    assert u32.dtype == np.uint32
+    assert u32.shape == (h, w)
+
+    # Bit-exact decode roundtrip across all 32 channels (including bit 31)
+    decoded = decode_multilabel_u32(u32, num_classes=32)
+    assert decoded.dtype == np.float32
+    assert decoded.shape == (32, h, w)
+    for cid in range(32):
+        expected = layers[cid].astype(np.float32) if cid in layers else np.zeros((h, w), dtype=np.float32)
+        np.testing.assert_array_equal(decoded[cid], expected)
+
+    # zlib roundtrip
+    comp = compress_u32_mask(u32)
+    decomp = decompress_u32_mask(comp, shape=(h, w))
+    assert decomp.dtype == np.uint32
+    np.testing.assert_array_equal(decomp, u32)
+
+    # V6 priority projection (0..23)
+    v6 = project_u32_to_v6_u8(u32)
+    assert v6.dtype == np.uint8
+    assert v6.max() < len(V6_CLASSES)
+    # Dot (18) wins over HeadBlack (3) and Staff (1)
+    assert int(v6[42, 52]) == 18
+    # HeadBlack (3) wins over Staff (1) where Dot is absent
+    assert int(v6[40, 50]) == 3
+    # Pure V7 extra class (TextDiacritic=31 only at (32, 32)) projects to BG (0)
+    assert int(v6[32, 32]) == 0
+    # And at (24, 24) where Text(22) + Slur(24) overlap, V6 projects to Text(22)
+    assert int(v6[24, 24]) == 22
+
+
+def test_masks_overlap_weights_and_geom_targets():
+    h, w = 64, 64
+    bg = np.ones((h, w), dtype=np.uint8)
+    staff = np.zeros((h, w), dtype=np.uint8)
+    slur = np.zeros((h, w), dtype=np.uint8)
+    dyn = np.zeros((h, w), dtype=np.uint8)
+
+    staff[20:22, :] = 1
+    slur[18:24, 10:30] = 1
+    dyn[19:23, 15:25] = 1
+
+    u32 = encode_multilabel_u32({0: bg, 1: staff, 24: slur, 27: dyn})
+    weights = compute_overlap_weights(u32, overlap_weight=3.0)
+    assert weights.dtype == np.float32
+    # Pure BG -> 1.0
+    assert float(weights[0, 0]) == 1.0
+    # Single foreground bit (BG + Staff only -> bit 0 is ignored) -> 1.0
+    assert float(weights[20, 2]) == 1.0
+    # Overlap of Staff + Slur -> 3.0
+    assert float(weights[20, 12]) == 3.0
+    # Overlap of Staff + Slur + Dynamic -> 3.0
+    assert float(weights[20, 20]) == 3.0
+
+    # CenterNet geometry targets
+    stem_up = np.zeros((h, w), dtype=np.uint8)
+    stem_down = np.zeros((h, w), dtype=np.uint8)
+    stem_up[10:25, 10] = 1
+    stem_down[30:45, 40] = 1
+    slurs = [
+        {
+            "start": [12.0, 20.0],
+            "end": [44.0, 24.0],
+            "start_note": [12.0, 28.0],
+            "end_note": [44.0, 32.0],
+        }
+    ]
+    geom, valid = build_geom_targets(h, w, slurs, stem_up_mask=stem_up, stem_down_mask=stem_down, sigma=3.0)
+    assert geom.shape == (6, h, w) and geom.dtype == np.float32
+    assert valid.shape == (h, w) and valid.dtype == np.float32
+    # Gaussian peaks at start & end endpoints
+    assert pytest.approx(float(geom[0, 20, 12]), abs=1e-5) == 1.0
+    assert pytest.approx(float(geom[1, 24, 44]), abs=1e-5) == 1.0
+    # Normalized offset at start point: dx=0, dy=(28-20)/64 = 0.125
+    assert float(valid[20, 12]) == 1.0
+    assert pytest.approx(float(geom[2, 20, 12]), abs=1e-5) == 0.0
+    assert pytest.approx(float(geom[3, 20, 12]), abs=1e-5) == 8.0 / 64.0
+    # Stem direction channels
+    np.testing.assert_array_equal(geom[4], stem_up.astype(np.float32))
+    np.testing.assert_array_equal(geom[5], stem_down.astype(np.float32))
+
+
+# ---------------------------------------------------------------------------
+# 4. ScanAugmentor strict nearest-neighbor uint32 bitmask preservation
+# ---------------------------------------------------------------------------
+
+
+def test_scan_augmentor_preserves_exact_u32_bits():
+    h, w = 256, 256
+    img = np.full((h, w), 255, dtype=np.uint8)
+    img[60:64, 20:230] = 20
+    img[120:160, 80:160] = 30
+
+    # Include high bits (24, 27, 31) and multi-bit overlap combinations
+    val_staff = np.uint32(1 << 1)
+    val_overlap = np.uint32((1 << 1) | (1 << 6) | (1 << 24) | (1 << 27) | (1 << 31))
+    val_diac = np.uint32(1 << 31)
+
+    mask = np.zeros((h, w), dtype=np.uint32)
+    mask[60:64, 20:230] = val_staff
+    mask[100:150, 80:150] = val_overlap
+    mask[170:195, 90:140] = val_diac
+
+    orig_allowed = {0, int(val_staff), int(val_overlap), int(val_diac)}
+    boxes = [[80.0, 165.0, 150.0, 195.0]]
+    slurs = [{"start": [85.0, 105.0], "end": [145.0, 110.0], "start_note": [85.0, 120.0], "end_note": [145.0, 125.0]}]
+
+    aug = ScanAugmentor(
+        max_rotate_deg=2.5,
+        p_rotate=1.0,
+        p_wave=1.0,
+        p_perspective=1.0,
+        p_morph=1.0,
+        p_blur=1.0,
+        p_jpeg=1.0,
+        p_vignette=1.0,
+        p_bleed=1.0,
+        seed=77,
+    )
+    out = aug(image=img, mask_u32=mask, text_boxes=boxes, slurs=slurs)
+
+    assert out["image"].shape == (h, w) and out["image"].dtype == np.uint8
+    assert out["mask_u32"].shape == (h, w) and out["mask_u32"].dtype == np.uint32
+
+    # STRICT nearest-neighbor check: ZERO fabricated bit patterns!
+    observed = {int(v) for v in np.unique(out["mask_u32"])}
+    assert observed.issubset(orig_allowed), f"Bit corruption detected! Unexpected values: {observed - orig_allowed}"
+    assert int(val_overlap) in observed
+    assert int(val_diac) in observed
+
+    # Boxes & slurs preserved and bounded
+    assert out["text_boxes"].shape == (1, 4)
+    x1, y1, x2, y2 = out["text_boxes"][0]
+    assert 0.0 <= x1 < x2 <= w
+    assert 0.0 <= y1 < y2 <= h
+    assert len(out["slurs"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. WebDataset .tar write/read + ChoralOmrDataset + choral_collate_fn + CLI
+# ---------------------------------------------------------------------------
+
+
+def test_webdataset_dataset_and_collate_end_to_end(tmp_path: pathlib.Path):
+    # Import synthetic generator from scripts/prepare_pdmx.py
+    scripts_dir = _REPO_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import prepare_pdmx
+
+    # 1. Generate synthetic WebDataset shard via CLI
+    smoke_dir = tmp_path / "smoke_out"
+    rc = prepare_pdmx.main(["--smoke-synthetic", "--out-dir", str(smoke_dir), "--num-samples", "4", "--tile-size", "832", "--seed", "11"])
+    assert rc == 0
+    tar_path = smoke_dir / "smoke-000000.tar"
+    assert tar_path.exists()
+
+    # 2. Verify WebDataset read roundtrip
+    raw_samples = read_webdataset_shard(tar_path)
+    assert len(raw_samples) == 4
+    for s in raw_samples:
+        assert s["image"].shape == (832, 832) and s["image"].dtype == np.uint8
+        assert s["mask_u32"].shape == (832, 832) and s["mask_u32"].dtype == np.uint32
+        assert len(s["meta"]["text_boxes"]) == len(s["meta"]["text_strings"])
+        assert len(s["meta"]["text_strings"]) > 0
+        assert len(s["meta"]["slurs"]) > 0
+        # Verify synthetic page actually contains overlapping pixels (weight == 3.0)
+        wmap = compute_overlap_weights(s["mask_u32"], overlap_weight=3.0)
+        assert float(wmap.max()) == 3.0
+
+    # 3. Phase 2/3 Multi-Label Dataset + DataLoader + choral_collate_fn + CTCLoss compatibility
+    ds_ml = ChoralOmrDataset(tar_path, tile_size=512, rare_crop_prob=0.65, multilabel=True, augment=True, seed=42)
+    assert len(ds_ml) == 4
+
+    loader = DataLoader(ds_ml, batch_size=2, shuffle=False, collate_fn=choral_collate_fn)
+    batch = next(iter(loader))
+
+    assert batch["image"].shape == (2, 1, 512, 512) and batch["image"].dtype == torch.float32
+    assert 0.0 <= float(batch["image"].min()) and float(batch["image"].max()) <= 1.0
+    assert batch["mask"].shape == (2, 32, 512, 512) and batch["mask"].dtype == torch.float32
+    assert batch["overlap_weight"].shape == (2, 512, 512) and batch["overlap_weight"].dtype == torch.float32
+    assert batch["geom"].shape == (2, 6, 512, 512) and batch["geom"].dtype == torch.float32
+    assert batch["geom_mask"].shape == (2, 512, 512) and batch["geom_mask"].dtype == torch.float32
+
+    n_boxes = batch["text_boxes"].shape[0]
+    assert n_boxes > 0
+    assert batch["text_boxes"].shape == (n_boxes, 5) and batch["text_boxes"].dtype == torch.float32
+    assert set(batch["text_boxes"][:, 0].tolist()).issubset({0.0, 1.0})
+    assert len(batch["text_strings"]) == n_boxes
+    assert batch["text_target_lengths"].shape == (n_boxes,)
+    assert int(batch["text_target_lengths"].sum().item()) == int(batch["text_targets"].shape[0])
+
+    # Verify CTC targets pass cleanly through torch.nn.CTCLoss (zero <unk>, zero blank in targets)
+    assert (batch["text_targets"] > 0).all()
+    assert (batch["text_targets"] != CHAR_TO_ID[TEXT_UNK]).all()
+    T = 40
+    dummy_logits = torch.randn(T, n_boxes, len(CHORAL_ALPHABET), requires_grad=True)
+    log_probs = torch.log_softmax(dummy_logits, dim=-1)
+    input_lengths = torch.full((n_boxes,), T, dtype=torch.long)
+    ctc_loss = torch.nn.CTCLoss(blank=0, zero_infinity=True)(
+        log_probs, batch["text_targets"], input_lengths, batch["text_target_lengths"]
+    )
+    assert torch.isfinite(ctc_loss)
+
+    # Verify encode/decode CTC roundtrip
+    sample_str = "хлѣбъ"
+    assert decode_text_ctc(encode_text_ctc(sample_str)) == sample_str
+
+    # 4. Phase 1 Drop-in mode (multilabel=False -> [H, W] int64 in 0..23)
+    ds_v6 = ChoralOmrDataset(tar_path, tile_size=512, multilabel=False, augment=False, seed=42)
+    item_v6 = ds_v6[0]
+    assert item_v6["mask"].shape == (512, 512) and item_v6["mask"].dtype == torch.int64
+    assert 0 <= int(item_v6["mask"].min()) and int(item_v6["mask"].max()) < len(V6_CLASSES)
+
+
+def test_dataset_padding_small_pages_and_rare_crop(tmp_path: pathlib.Path):
+    # A) Smaller page (200x240) padded cleanly to tile_size=384 + top pad +0.45*IL
+    small_img = np.full((200, 240), 240, dtype=np.uint8)
+    small_mask = np.zeros((200, 240), dtype=np.uint32)
+    small_mask[50:60, 50:100] = np.uint32(1 << V7_CLASSES.index("Sharp"))
+
+    small_tar = tmp_path / "small.tar"
+    write_webdataset_shard(
+        small_tar,
+        [
+            {
+                "key": "tiny0",
+                "image": small_img,
+                "mask_u32": small_mask,
+                "interline": 20.0,
+                "text_boxes": [[40.0, 100.0, 120.0, 124.0]],
+                "text_strings": ["слёзы"],
+                "slurs": [],
+            }
+        ],
+    )
+    ds = ChoralOmrDataset(small_tar, tile_size=384, multilabel=True, augment=False, text_top_pad_il=0.45)
+    item = ds[0]
+    assert item["image"].shape == (1, 384, 384)
+    assert item["mask"].shape == (32, 384, 384)
+    # Padded bottom-right region should be white (1.0)
+    assert float(item["image"][0, 350, 350]) == 1.0
+    # Top padding of 0.45 * 20 = 9.0 px shifts y1 from 100.0 -> 91.0
+    assert pytest.approx(float(item["text_boxes"][0, 1]), abs=1e-4) == 91.0
+
+    # B) Large page with a single isolated rare-class cluster in bottom-right corner
+    big_img = np.full((1024, 1024), 255, dtype=np.uint8)
+    big_mask = np.zeros((1024, 1024), dtype=np.uint32)
+    rare_bit = np.uint32(1 << V7_CLASSES.index(RARE_TRACKED_CLASSES[0]))
+    big_mask[900:920, 900:920] = rare_bit
+
+    big_tar = tmp_path / "big.tar"
+    write_webdataset_shard(
+        big_tar,
+        [{"key": "big0", "image": big_img, "mask_u32": big_mask, "text_boxes": [], "text_strings": [], "slurs": []}],
+    )
+    ds_rare = ChoralOmrDataset(big_tar, tile_size=256, rare_crop_prob=1.0, multilabel=True, augment=False, seed=5)
+    rare_idx = V7_CLASSES.index(RARE_TRACKED_CLASSES[0])
+    # With rare_crop_prob=1.0, cropped tile MUST contain the rare cluster
+    assert float(ds_rare[0]["mask"][rare_idx].sum()) > 0.0
+
+
+def test_prepare_pdmx_cli_csv_and_mxl_modes(tmp_path: pathlib.Path):
+    scripts_dir = _REPO_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import prepare_pdmx
+
+    # --pdmx-csv mode
+    csv_in = tmp_path / "PDMX.csv"
+    manifest_out = tmp_path / "manifest.csv"
+    _make_synthetic_pdmx_df().to_csv(csv_in, index=False)
+    rc = prepare_pdmx.main(
+        ["--pdmx-csv", str(csv_in), "--out-manifest", str(manifest_out), "--target-count", "80", "--seed", "42"]
+    )
+    assert rc == 0
+    assert manifest_out.exists()
+    out_df = pd.read_csv(manifest_out)
+    assert len(out_df) == 80
+    assert set(out_df["split"].unique()).issubset({"train", "val", "test"})
+
+    # --inject-mxl mode
+    mxl_in = tmp_path / "in.mxl"
+    mxl_out = tmp_path / "out.mxl"
+    mxl_in.write_bytes(_make_mxl_bytes(_SAMPLE_MUSICXML))
+    rc2 = prepare_pdmx.main(["--inject-mxl", str(mxl_in), "--out-mxl", str(mxl_out), "--mode", "mixed", "--seed", "42"])
+    assert rc2 == 0
+    assert mxl_out.exists()
+    assert zipfile.is_zipfile(mxl_out)

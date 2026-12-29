@@ -1,0 +1,358 @@
+"""Pure NumPy/SciPy/PIL realistic scan & photo augmentations for OMR multi-label masks.
+
+Guarantees STRICT nearest-neighbor resampling for uint32 bitmasks via direct integer
+coordinate indexing (never casts bitmasks through float interpolation, preventing any
+bit corruption across all 32 channels).
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+from collections.abc import Mapping, Sequence
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+def _transform_points_affine(
+    pts: np.ndarray,
+    angle_rad: float,
+    cx: float,
+    cy: float,
+) -> np.ndarray:
+    """Forward rotate 2D points [N, 2] around (cx, cy) by +angle_rad (CCW in image coords)."""
+    cos_a = np.cos(angle_rad)
+    sin_a = np.sin(angle_rad)
+    dx = pts[:, 0] - cx
+    dy = pts[:, 1] - cy
+    out = np.empty_like(pts, dtype=np.float64)
+    out[:, 0] = cx + cos_a * dx - sin_a * dy
+    out[:, 1] = cy + sin_a * dx + cos_a * dy
+    return out
+
+
+def _solve_homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Solve 3x3 projective homography H such that dst ~ H @ src (4 point pairs)."""
+    A = np.zeros((8, 8), dtype=np.float64)
+    b = np.zeros((8,), dtype=np.float64)
+    for i in range(4):
+        x, y = src[i, 0], src[i, 1]
+        u, v = dst[i, 0], dst[i, 1]
+        A[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y]
+        b[2 * i] = u
+        A[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y]
+        b[2 * i + 1] = v
+    h = np.linalg.solve(A, b)
+    return np.array(
+        [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1.0]],
+        dtype=np.float64,
+    )
+
+
+def _apply_homography(H: np.ndarray, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    denom = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+    denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+    nx = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / denom
+    ny = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / denom
+    return nx, ny
+
+
+def _warp_image_bilinear(image: np.ndarray, src_y: np.ndarray, src_x: np.ndarray, cval: float = 255.0) -> np.ndarray:
+    coords = np.stack([src_y, src_x], axis=0)
+    warped = ndimage.map_coordinates(
+        image.astype(np.float32),
+        coords,
+        order=1,
+        mode="constant",
+        cval=float(cval),
+    )
+    return np.clip(warped, 0.0, 255.0).astype(np.float32)
+
+
+def _warp_mask_nearest_exact(mask: np.ndarray, src_y: np.ndarray, src_x: np.ndarray, fill: int = 0) -> np.ndarray:
+    """Bit-exact nearest-neighbor warp via direct integer lookup (zero float cast of mask values)."""
+    h, w = mask.shape
+    iy = np.rint(src_y).astype(np.intp)
+    ix = np.rint(src_x).astype(np.intp)
+    valid = (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+    out = np.full((h, w), fill, dtype=mask.dtype)
+    out[valid] = mask[iy[valid], ix[valid]]
+    return out
+
+
+class ScanAugmentor:
+    """Realistic choral score scan/photo augmentor in pure NumPy/SciPy/PIL.
+
+    Applies synchronized geometric warps (bilinear on grayscale image, exact integer
+    nearest-neighbor on uint32 bitmask, consistent forward transform on text_boxes and
+    slur endpoints) followed by scan/photo photometric degradations.
+    """
+
+    def __init__(
+        self,
+        max_rotate_deg: float = 2.5,
+        p_rotate: float = 0.7,
+        p_wave: float = 0.5,
+        wave_amp_range: tuple[float, float] = (0.5, 2.2),
+        p_perspective: float = 0.4,
+        perspective_scale: float = 0.018,
+        p_morph: float = 0.5,
+        p_blur: float = 0.4,
+        blur_sigma_range: tuple[float, float] = (0.3, 1.1),
+        p_jpeg: float = 0.5,
+        jpeg_quality_range: tuple[int, int] = (38, 85),
+        p_vignette: float = 0.6,
+        p_bleed: float = 0.4,
+        seed: int | None = None,
+    ) -> None:
+        self.max_rotate_deg = float(max_rotate_deg)
+        self.p_rotate = float(p_rotate)
+        self.p_wave = float(p_wave)
+        self.wave_amp_range = wave_amp_range
+        self.p_perspective = float(p_perspective)
+        self.perspective_scale = float(perspective_scale)
+        self.p_morph = float(p_morph)
+        self.p_blur = float(p_blur)
+        self.blur_sigma_range = blur_sigma_range
+        self.p_jpeg = float(p_jpeg)
+        self.jpeg_quality_range = jpeg_quality_range
+        self.p_vignette = float(p_vignette)
+        self.p_bleed = float(p_bleed)
+        self._rng = np.random.default_rng(seed)
+
+    def _apply_geometric(
+        self,
+        img: np.ndarray,
+        mask_u32: np.ndarray | None,
+        aux_masks: Sequence[np.ndarray | None],
+        text_boxes: np.ndarray,
+        slurs: list[dict],
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray | None, list[np.ndarray | None], np.ndarray, list[int], list[dict]]:
+        h, w = img.shape
+        cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+
+        do_rot = rng.random() < self.p_rotate and self.max_rotate_deg > 0.0
+        do_persp = rng.random() < self.p_perspective and self.perspective_scale > 0.0
+        do_wave = rng.random() < self.p_wave and self.wave_amp_range[1] > 0.0
+
+        if not (do_rot or do_persp or do_wave):
+            kept_idx = list(range(len(text_boxes)))
+            return img, mask_u32, list(aux_masks), text_boxes.copy(), kept_idx, copy.deepcopy(slurs)
+
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+        src_x = xx.copy()
+        src_y = yy.copy()
+
+        # Compose inverse mapping (output -> input) and corresponding forward point mapping
+        # Order of forward operations: rotation -> perspective -> wave
+        # Therefore inverse mapping order: inv_wave -> inv_perspective -> inv_rotation
+
+        wave_params = None
+        if do_wave:
+            amp_x = float(rng.uniform(*self.wave_amp_range))
+            amp_y = float(rng.uniform(*self.wave_amp_range))
+            freq_x = float(rng.uniform(0.5, 1.8)) * 2.0 * np.pi / max(h, 1)
+            freq_y = float(rng.uniform(0.5, 1.8)) * 2.0 * np.pi / max(w, 1)
+            phase_x = float(rng.uniform(0.0, 2.0 * np.pi))
+            phase_y = float(rng.uniform(0.0, 2.0 * np.pi))
+            wave_params = (amp_x, amp_y, freq_x, freq_y, phase_x, phase_y)
+            # Inverse wave: output (x, y) reads from (x - dx, y - dy)
+            dx_w = amp_x * np.sin(freq_x * src_y + phase_x)
+            dy_w = amp_y * np.sin(freq_y * src_x + phase_y)
+            src_x = src_x - dx_w
+            src_y = src_y - dy_w
+
+        H_fwd = None
+        if do_persp:
+            corners = np.array(
+                [[0.0, 0.0], [w - 1.0, 0.0], [w - 1.0, h - 1.0], [0.0, h - 1.0]],
+                dtype=np.float64,
+            )
+            jitter = rng.uniform(-self.perspective_scale, self.perspective_scale, size=(4, 2))
+            dst_corners = corners.copy()
+            dst_corners[:, 0] += jitter[:, 0] * w
+            dst_corners[:, 1] += jitter[:, 1] * h
+            H_fwd = _solve_homography(corners, dst_corners)
+            H_inv = np.linalg.inv(H_fwd)
+            src_x, src_y = _apply_homography(H_inv, src_x, src_y)
+
+        angle_rad = 0.0
+        if do_rot:
+            angle_deg = float(rng.uniform(-self.max_rotate_deg, self.max_rotate_deg))
+            angle_rad = np.deg2rad(angle_deg)
+            # Inverse rotation by -angle_rad
+            cos_a = np.cos(-angle_rad)
+            sin_a = np.sin(-angle_rad)
+            rx = src_x - cx
+            ry = src_y - cy
+            src_x = cx + cos_a * rx - sin_a * ry
+            src_y = cy + sin_a * rx + cos_a * ry
+
+        # Warp image (bilinear) and masks (strict integer nearest-neighbor)
+        warped_img = _warp_image_bilinear(img, src_y, src_x, cval=255.0)
+        warped_mask = _warp_mask_nearest_exact(mask_u32, src_y, src_x, fill=0) if mask_u32 is not None else None
+        warped_aux = [
+            _warp_mask_nearest_exact(m, src_y, src_x, fill=0) if m is not None else None
+            for m in aux_masks
+        ]
+
+        def _map_forward_points(pts: np.ndarray) -> np.ndarray:
+            p = pts.astype(np.float64, copy=True)
+            if do_rot:
+                p = _transform_points_affine(p, angle_rad, cx, cy)
+            if H_fwd is not None:
+                nx, ny = _apply_homography(H_fwd, p[:, 0], p[:, 1])
+                p[:, 0] = nx
+                p[:, 1] = ny
+            if wave_params is not None:
+                amp_x, amp_y, freq_x, freq_y, phase_x, phase_y = wave_params
+                p[:, 0] = p[:, 0] + amp_x * np.sin(freq_x * p[:, 1] + phase_x)
+                p[:, 1] = p[:, 1] + amp_y * np.sin(freq_y * p[:, 0] + phase_y)
+            return p
+
+        # Forward-transform text_boxes (via 4 corners -> clipped AABB)
+        new_boxes: list[list[float]] = []
+        kept_indices: list[int] = []
+        for idx in range(len(text_boxes)):
+            x1, y1, x2, y2 = [float(v) for v in text_boxes[idx]]
+            corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float64)
+            mapped = _map_forward_points(corners)
+            nx1 = float(np.clip(np.min(mapped[:, 0]), 0.0, w))
+            ny1 = float(np.clip(np.min(mapped[:, 1]), 0.0, h))
+            nx2 = float(np.clip(np.max(mapped[:, 0]), 0.0, w))
+            ny2 = float(np.clip(np.max(mapped[:, 1]), 0.0, h))
+            if (nx2 - nx1) >= 2.0 and (ny2 - ny1) >= 2.0:
+                new_boxes.append([nx1, ny1, nx2, ny2])
+                kept_indices.append(idx)
+
+        boxes_arr = (
+            np.asarray(new_boxes, dtype=np.float32)
+            if new_boxes
+            else np.zeros((0, 4), dtype=np.float32)
+        )
+
+        # Forward-transform slur endpoints & note targets
+        new_slurs: list[dict] = []
+        for slur in slurs:
+            sc = copy.deepcopy(slur)
+            for key in ("start", "end", "start_note", "end_note", "start_target", "end_target"):
+                if key in sc and sc[key] is not None:
+                    pt = np.array([[float(sc[key][0]), float(sc[key][1])]], dtype=np.float64)
+                    mp = _map_forward_points(pt)[0]
+                    sc[key] = [float(mp[0]), float(mp[1])]
+            new_slurs.append(sc)
+
+        return warped_img, warped_mask, warped_aux, boxes_arr, kept_indices, new_slurs
+
+    def _apply_photometric(self, img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        out = img.astype(np.float32, copy=True)
+        h, w = out.shape
+
+        # 1. Morphological ink thicken (grey_erosion) or thin (grey_dilation)
+        if rng.random() < self.p_morph:
+            alpha = float(rng.uniform(0.35, 0.90))
+            if rng.random() < 0.5:
+                # Thicken dark ink on white paper
+                morphed = ndimage.grey_erosion(out, size=(2, 2))
+            else:
+                # Thin dark ink on white paper
+                morphed = ndimage.grey_dilation(out, size=(2, 2))
+            out = (1.0 - alpha) * out + alpha * morphed
+
+        # 2. Faint reverse-side bleed-through
+        if rng.random() < self.p_bleed:
+            bleed_src = np.fliplr(out)
+            shift_y = int(rng.integers(-8, 9))
+            shift_x = int(rng.integers(-8, 9))
+            bleed_src = ndimage.shift(bleed_src, shift=(shift_y, shift_x), order=1, mode="constant", cval=255.0)
+            bleed_src = ndimage.gaussian_filter(bleed_src, sigma=float(rng.uniform(0.8, 1.8)))
+            opacity = float(rng.uniform(0.03, 0.11))
+            ink_strength = np.clip(255.0 - bleed_src, 0.0, 255.0)
+            out = np.clip(out - opacity * ink_strength, 0.0, 255.0)
+
+        # 3. Gaussian blur
+        if rng.random() < self.p_blur:
+            sigma = float(rng.uniform(*self.blur_sigma_range))
+            out = ndimage.gaussian_filter(out, sigma=sigma)
+
+        # 4. Uneven illumination vignette / paper shading
+        if rng.random() < self.p_vignette:
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            cx = float(rng.uniform(0.25, 0.75)) * w
+            cy = float(rng.uniform(0.25, 0.75)) * h
+            dist2 = ((xx - cx) / max(w, 1)) ** 2 + ((yy - cy) / max(h, 1)) ** 2
+            strength = float(rng.uniform(0.08, 0.28))
+            grad_x = float(rng.uniform(-0.08, 0.08)) * (xx / max(w, 1) - 0.5)
+            grad_y = float(rng.uniform(-0.08, 0.08)) * (yy / max(h, 1) - 0.5)
+            illum = np.clip(1.0 - strength * dist2 + grad_x + grad_y, 0.65, 1.08)
+            out = np.clip(out * illum, 0.0, 255.0)
+
+        # 5. JPEG compression artifacts via PIL
+        if rng.random() < self.p_jpeg:
+            quality = int(rng.integers(self.jpeg_quality_range[0], self.jpeg_quality_range[1] + 1))
+            pil_img = Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode="L")
+            buf = io.BytesIO()
+            pil_img.save(buf, format="JPEG", quality=quality)
+            buf.seek(0)
+            out = np.asarray(Image.open(buf).convert("L"), dtype=np.float32)
+
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+    def __call__(
+        self,
+        image: np.ndarray,
+        mask_u32: np.ndarray | None = None,
+        text_boxes: Sequence[Sequence[float]] | np.ndarray | None = None,
+        slurs: Sequence[Mapping] | None = None,
+        stem_up_mask: np.ndarray | None = None,
+        stem_down_mask: np.ndarray | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> dict:
+        """Apply synchronized geometric + scan degradations.
+
+        Returns a dict with keys:
+            image (uint8 [H, W]), mask_u32 (uint32 [H, W] or None),
+            text_boxes (float32 [K, 4]), kept_box_indices (list[int]),
+            slurs (list[dict]), stem_up_mask, stem_down_mask.
+        """
+        gen = rng if rng is not None else self._rng
+
+        img_arr = np.asarray(image)
+        if img_arr.ndim != 2:
+            raise ValueError(f"Expected 2D grayscale image [H, W], got shape {img_arr.shape}")
+
+        mask_arr = None
+        if mask_u32 is not None:
+            mask_arr = np.asarray(mask_u32, dtype=np.uint32)
+            if mask_arr.shape != img_arr.shape:
+                raise ValueError(f"mask_u32 shape {mask_arr.shape} != image shape {img_arr.shape}")
+
+        if text_boxes is None or len(text_boxes) == 0:
+            boxes_arr = np.zeros((0, 4), dtype=np.float32)
+        else:
+            boxes_arr = np.asarray(text_boxes, dtype=np.float32).reshape(-1, 4)
+
+        slur_list = [dict(s) for s in slurs] if slurs else []
+
+        w_img, w_mask, w_aux, w_boxes, kept_idx, w_slurs = self._apply_geometric(
+            img=img_arr.astype(np.float32),
+            mask_u32=mask_arr,
+            aux_masks=[stem_up_mask, stem_down_mask],
+            text_boxes=boxes_arr,
+            slurs=slur_list,
+            rng=gen,
+        )
+
+        final_img = self._apply_photometric(w_img, gen)
+        return {
+            "image": final_img,
+            "mask_u32": w_mask,
+            "text_boxes": w_boxes,
+            "kept_box_indices": kept_idx,
+            "slurs": w_slurs,
+            "stem_up_mask": w_aux[0],
+            "stem_down_mask": w_aux[1],
+        }

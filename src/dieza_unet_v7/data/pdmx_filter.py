@@ -1,0 +1,457 @@
+"""PDMX metadata filtering, stratified sampling, and leak-free train/val/test splitting.
+
+Implements the dataset curation protocol from DIEZA_UNET_V7_PLAN.md:
+1. Hard quality & license filters:
+   - subset:no_license_conflict == True
+   - subset:all_valid == True
+   - subset:rated_deduplicated == True
+2. Stratified sampling:
+   - 60% choral / vocal scores (has_lyrics == True)
+   - 25% polyphonic keyboard / organ scores
+   - 15% complex time-signature / multi-voice scores
+3. Leak-free train/val/test split grouped by BOTH song_id AND normalized composer_name
+   (via connected components), with an explicit holdout blocklist for reference scores
+   so benchmark compositions never enter train or val.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable
+
+import numpy as np
+import pandas as pd
+
+# Required PDMX boolean quality/license gates
+HARD_FILTER_COLUMNS: tuple[str, ...] = (
+    "subset:no_license_conflict",
+    "subset:all_valid",
+    "subset:rated_deduplicated",
+)
+
+# Reference composers and titles that MUST NEVER enter train/val (forced to test holdout)
+HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
+    # Sergei Taneyev — "Сосна"
+    "taneyev",
+    "taneiev",
+    "taneieff",
+    "танеев",
+    "сосна",
+    "sosna",
+    # Pavel Chesnokov — "Ныне отпущаеши"
+    "chesnokov",
+    "tchesnokov",
+    "tchesnokoff",
+    "чесноков",
+    "ныне отпущаеши",
+    "nyne otpushchaeshi",
+    # Anton Viskov — "Херувимская песнь"
+    "viskov",
+    "висков",
+    "херувимская",
+    "kheruvimskaya",
+)
+
+_KEYBOARD_KEYWORDS: tuple[str, ...] = (
+    "piano",
+    "organ",
+    "harpsichord",
+    "keyboard",
+    "clavichord",
+    "celesta",
+    "accordion",
+    "klavier",
+    "orgel",
+    "fortepiano",
+    "cembalo",
+)
+
+_COMPLEX_TIME_RE = re.compile(
+    r"(?:^|[^0-9])(?:5/4|5/8|6/4|6/8|7/4|7/8|9/8|12/8|3/2|2/2|3/8|11/8|15/8)(?:$|[^0-9])"
+)
+
+_GENERIC_COMPOSERS: frozenset[str] = frozenset(
+    {
+        "",
+        "unknown",
+        "anonymous",
+        "anon",
+        "traditional",
+        "trad",
+        "folk",
+        "various",
+        "n a",
+        "na",
+        "none",
+        "nan",
+        "null",
+        "public domain",
+    }
+)
+
+
+def _to_bool_series(series: pd.Series) -> pd.Series:
+    """Coerce boolean / numeric / string column to strict boolean Series."""
+    if pd.api.types.is_bool_dtype(series):
+        return series.fillna(False).astype(bool)
+    if pd.api.types.is_numeric_dtype(series):
+        return series.fillna(0).astype(float) != 0.0
+    lowered = series.fillna("").astype(str).str.strip().str.lower()
+    return lowered.isin({"true", "1", "1.0", "yes", "y", "t"})
+
+
+def normalize_text_key(value: object) -> str:
+    """Normalize composer or title string for leak-free grouping and blocklist matching."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    text = str(value).strip().lower()
+    text = text.replace("ё", "е")
+    # Decompose Latin diacritics while preserving Cyrillic letters (e.g. й -> и + combining)
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^\w\s]+", " ", stripped, flags=re.UNICODE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def normalize_composer_name(value: object) -> str:
+    """Normalize composer name; returns empty string for generic/unknown placeholders."""
+    norm = normalize_text_key(value)
+    if norm in _GENERIC_COMPOSERS:
+        return ""
+    # Canonicalize "Last, First" -> sorted token form? Wait: keep order-insensitive token set
+    # for multi-token names so "Sergei Taneyev" and "Taneyev, Sergei" group together.
+    tokens = [tok for tok in norm.split() if len(tok) > 1]
+    if not tokens:
+        return norm
+    return " ".join(sorted(tokens))
+
+
+def is_blocklisted_row(
+    composer: object = None,
+    title: object = None,
+    path: object = None,
+    extra_patterns: Iterable[str] = (),
+) -> bool:
+    """Return True if any metadata field matches the reference holdout blocklist."""
+    haystack = " ".join(
+        normalize_text_key(v) for v in (composer, title, path) if v is not None
+    )
+    if not haystack:
+        return False
+    patterns = tuple(HOLDOUT_BLOCKLIST_PATTERNS) + tuple(extra_patterns)
+    for pat in patterns:
+        norm_pat = normalize_text_key(pat)
+        if norm_pat and norm_pat in haystack:
+            return True
+    return False
+
+
+def filter_pdmx_dataframe(
+    df: pd.DataFrame,
+    required_columns: Iterable[str] = HARD_FILTER_COLUMNS,
+) -> pd.DataFrame:
+    """Apply hard PDMX quality and license filters.
+
+    Raises KeyError if any required filter column is missing.
+    """
+    missing = [col for col in required_columns if col not in df.columns]
+    if missing:
+        raise KeyError(f"PDMX DataFrame missing required filter columns: {missing}")
+
+    mask = pd.Series(True, index=df.index, dtype=bool)
+    for col in required_columns:
+        mask &= _to_bool_series(df[col])
+
+    return df.loc[mask].copy()
+
+
+def _detect_choral_mask(df: pd.DataFrame) -> pd.Series:
+    if "has_lyrics" in df.columns:
+        return _to_bool_series(df["has_lyrics"])
+    for col in ("is_choral", "vocal"):
+        if col in df.columns:
+            return _to_bool_series(df[col])
+    return pd.Series(False, index=df.index, dtype=bool)
+
+
+def _detect_keyboard_mask(df: pd.DataFrame) -> pd.Series:
+    mask = pd.Series(False, index=df.index, dtype=bool)
+    for col in ("is_keyboard", "has_piano", "is_piano"):
+        if col in df.columns:
+            mask |= _to_bool_series(df[col])
+
+    for col in ("instruments", "instrument_names", "instrumentation", "genres", "tags", "title", "song_name"):
+        if col in df.columns:
+            text = df[col].fillna("").astype(str).str.lower()
+            pattern = "|".join(_KEYBOARD_KEYWORDS)
+            mask |= text.str.contains(pattern, regex=True)
+
+    return mask
+
+
+def _detect_complex_mask(df: pd.DataFrame) -> pd.Series:
+    mask = pd.Series(False, index=df.index, dtype=bool)
+    for col in ("has_complex_time", "is_complex"):
+        if col in df.columns:
+            mask |= _to_bool_series(df[col])
+
+    for col in ("time_signatures", "time_signature", "meters"):
+        if col in df.columns:
+            text = df[col].fillna("").astype(str)
+            mask |= text.str.contains(_COMPLEX_TIME_RE)
+
+    for col in ("n_time_signatures", "n_key_signatures"):
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce").fillna(0)
+            mask |= vals >= 2
+
+    for col in ("n_voices", "n_tracks", "tracks"):
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce").fillna(0)
+            mask |= vals >= 3
+
+    return mask
+
+
+def assign_pdmx_strata(df: pd.DataFrame) -> pd.Series:
+    """Assign each row to one of: 'choral', 'keyboard', 'complex', or 'other'.
+
+    Priority:
+      1. 'choral' if has_lyrics == True
+      2. 'keyboard' if polyphonic keyboard/organ
+      3. 'complex' if complex time signatures / key changes / multi-voice (>=3)
+      4. 'other' otherwise
+    """
+    choral = _detect_choral_mask(df)
+    keyboard = _detect_keyboard_mask(df) & ~choral
+    complex_m = _detect_complex_mask(df) & ~choral & ~keyboard
+
+    strata = pd.Series("other", index=df.index, dtype=object)
+    strata.loc[complex_m] = "complex"
+    strata.loc[keyboard] = "keyboard"
+    strata.loc[choral] = "choral"
+    return strata
+
+
+def stratified_sample_pdmx(
+    df: pd.DataFrame,
+    target_count: int | None = None,
+    ratios: dict[str, float] | None = None,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Sample PDMX scores using 60% choral / 25% keyboard / 15% complex stratification.
+
+    Adds a 'stratum' column to the returned DataFrame.
+    If ``target_count`` is None, selects the maximum balanced total achievable under
+    the target ratios (bounded by the tightest non-empty stratum).
+    """
+    if ratios is None:
+        ratios = {"choral": 0.60, "keyboard": 0.25, "complex": 0.15}
+
+    ratio_sum = sum(ratios.values())
+    if ratio_sum <= 0:
+        raise ValueError("Stratification ratios must sum to a positive number.")
+    norm_ratios = {k: v / ratio_sum for k, v in ratios.items()}
+
+    work = df.copy()
+    if "stratum" not in work.columns:
+        work["stratum"] = assign_pdmx_strata(work)
+
+    rng = np.random.default_rng(seed)
+    pools: dict[str, np.ndarray] = {
+        name: work.index[work["stratum"] == name].to_numpy()
+        for name in norm_ratios
+    }
+
+    if target_count is None:
+        # Largest balanced total supported by all non-empty strata
+        limits = [
+            int(len(pools[name]) / frac)
+            for name, frac in norm_ratios.items()
+            if frac > 0 and len(pools[name]) > 0
+        ]
+        if not limits:
+            return work.iloc[0:0].copy()
+        target_count = min(limits)
+        if target_count <= 0:
+            target_count = sum(len(v) for v in pools.values())
+
+    # Compute exact integer quotas summing to target_count
+    names = list(norm_ratios.keys())
+    raw_quotas = {name: target_count * norm_ratios[name] for name in names}
+    quotas = {name: int(np.floor(raw_quotas[name])) for name in names}
+    remainder = target_count - sum(quotas.values())
+    if remainder > 0:
+        order = sorted(names, key=lambda k: raw_quotas[k] - quotas[k], reverse=True)
+        for name in order[:remainder]:
+            quotas[name] += 1
+
+    chosen_indices: list = []
+    chosen_set: set = set()
+    shortfall = 0
+
+    for name in names:
+        pool = pools[name]
+        take = min(quotas[name], len(pool))
+        shortfall += quotas[name] - take
+        if take > 0:
+            picked = rng.choice(pool, size=take, replace=False)
+            chosen_indices.extend(picked.tolist())
+            chosen_set.update(picked.tolist())
+
+    # If any stratum had fewer items than its quota, top up from remaining eligible rows
+    if shortfall > 0:
+        remaining = [idx for idx in work.index if idx not in chosen_set and work.at[idx, "stratum"] in norm_ratios]
+        if not remaining:
+            remaining = [idx for idx in work.index if idx not in chosen_set]
+        if remaining:
+            extra_take = min(shortfall, len(remaining))
+            extra = rng.choice(np.asarray(remaining), size=extra_take, replace=False)
+            chosen_indices.extend(extra.tolist())
+
+    result = work.loc[chosen_indices].copy()
+    return result
+
+
+class _UnionFind:
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+def split_train_val_test(
+    df: pd.DataFrame,
+    val_frac: float = 0.08,
+    test_frac: float = 0.07,
+    seed: int = 42,
+    extra_blocklist: Iterable[str] = (),
+) -> pd.DataFrame:
+    """Leak-free train/val/test split grouped by BOTH song_id AND normalized composer_name.
+
+    Guarantees:
+    - No song_id ever appears in more than one split.
+    - No non-generic normalized composer_name ever appears in more than one split.
+    - Any row matching HOLDOUT_BLOCKLIST_PATTERNS (and its entire connected group)
+      is forced into 'test' and strictly excluded from 'train' and 'val'.
+
+    Returns a copy of ``df`` with a 'split' column ('train' | 'val' | 'test').
+    """
+    if not (0.0 <= val_frac < 1.0 and 0.0 <= test_frac < 1.0 and val_frac + test_frac < 1.0):
+        raise ValueError(f"Invalid split fractions: val_frac={val_frac}, test_frac={test_frac}")
+
+    out = df.copy()
+    n = len(out)
+    if n == 0:
+        out["split"] = pd.Series(dtype=object)
+        return out
+
+    song_col = next((c for c in ("song_id", "path", "mxl", "id") if c in out.columns), None)
+    composer_col = next((c for c in ("composer_name", "composer", "metadata:composer") if c in out.columns), None)
+    title_col = next((c for c in ("title", "song_name", "metadata:title", "name") if c in out.columns), None)
+    path_col = next((c for c in ("mxl", "path", "file_path", "filename") if c in out.columns), None)
+
+    uf = _UnionFind(n)
+    song_first: dict[str, int] = {}
+    composer_first: dict[str, int] = {}
+    row_blocklisted = np.zeros(n, dtype=bool)
+
+    for pos in range(n):
+        row = out.iloc[pos]
+
+        song_val = row[song_col] if song_col is not None else pos
+        song_key = "" if (song_val is None or (isinstance(song_val, float) and np.isnan(song_val))) else str(song_val).strip()
+        if song_key:
+            if song_key in song_first:
+                uf.union(pos, song_first[song_key])
+            else:
+                song_first[song_key] = pos
+
+        comp_raw = row[composer_col] if composer_col is not None else None
+        comp_key = normalize_composer_name(comp_raw)
+        if comp_key:
+            if comp_key in composer_first:
+                uf.union(pos, composer_first[comp_key])
+            else:
+                composer_first[comp_key] = pos
+
+        title_raw = row[title_col] if title_col is not None else None
+        path_raw = row[path_col] if path_col is not None else None
+        if is_blocklisted_row(comp_raw, title_raw, path_raw, extra_patterns=extra_blocklist):
+            row_blocklisted[pos] = True
+
+    # Collect connected components
+    comp_members: dict[int, list[int]] = {}
+    comp_is_blocklisted: dict[int, bool] = {}
+    for pos in range(n):
+        root = uf.find(pos)
+        comp_members.setdefault(root, []).append(pos)
+        if row_blocklisted[pos]:
+            comp_is_blocklisted[root] = True
+
+    splits = np.full(n, "train", dtype=object)
+
+    # 1. Force all blocklisted components into 'test'
+    test_count = 0
+    free_roots: list[int] = []
+    for root, members in comp_members.items():
+        if comp_is_blocklisted.get(root, False):
+            for pos in members:
+                splits[pos] = "test"
+            test_count += len(members)
+        else:
+            free_roots.append(root)
+
+    # 2. Shuffle remaining independent groups and assign to test, val, train
+    rng = np.random.default_rng(seed)
+    free_roots_arr = np.asarray(free_roots, dtype=np.int64)
+    rng.shuffle(free_roots_arr)
+
+    target_test = round(n * test_frac)
+    target_val = round(n * val_frac)
+    val_count = 0
+    remaining_free = len(free_roots_arr)
+
+    for idx, root in enumerate(free_roots_arr):
+        members = comp_members[int(root)]
+        groups_left_after = remaining_free - idx - 1
+
+        # Always preserve at least one non-blocklisted group for train when possible
+        if test_count < target_test and groups_left_after >= 1:
+            for pos in members:
+                splits[pos] = "test"
+            test_count += len(members)
+        elif val_count < target_val and groups_left_after >= 1:
+            for pos in members:
+                splits[pos] = "val"
+            val_count += len(members)
+        else:
+            for pos in members:
+                splits[pos] = "train"
+
+    out["split"] = splits
+    return out
+
+
+def curate_pdmx(
+    df: pd.DataFrame,
+    target_count: int | None = None,
+    val_frac: float = 0.08,
+    test_frac: float = 0.07,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Run full PDMX curation: hard filters -> stratified sampling -> leak-free split."""
+    filtered = filter_pdmx_dataframe(df)
+    sampled = stratified_sample_pdmx(filtered, target_count=target_count, seed=seed)
+    return split_train_val_test(sampled, val_frac=val_frac, test_frac=test_frac, seed=seed)

@@ -26,7 +26,7 @@ def test_v6_classes_match_dieza_omr_go():
     go_const = pathlib.Path(r"C:\go\dieza-omr\go\internal\ml\constants.go")
     if go_const.exists():
         text = go_const.read_text(encoding="utf-8")
-        m = re.search(r"var ClassNames = \[\]string\{(.*?)\}", text, re.S)
+        m = re.search(r"var ClassNames = \[\]string\{(.*?)\}", text, re.DOTALL)
         assert m, "ClassNames slice not found in dieza-omr constants.go"
         go_names = tuple(re.findall(r'"([^"]+)"', m.group(1)))
         assert go_names == V6_CLASSES, f"Mismatch with Go ClassNames: {go_names} != {V6_CLASSES}"

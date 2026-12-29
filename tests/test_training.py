@@ -1,0 +1,679 @@
+"""Comprehensive unit tests for dieza_unet_v7.training, scripts/train.py, and Colab notebook."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+from typing import Any
+
+import pytest
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(REPO_ROOT))
+
+from dieza_unet_v7.constants import (
+    CHAR_TO_ID,
+    CHORAL_ALPHABET,
+    CTC_BLANK,
+    RARE_TRACKED_CLASSES,
+    V6_CLASSES,
+    V7_CLASSES,
+)
+from dieza_unet_v7.models import load_config
+from dieza_unet_v7.training import (
+    ChoralCTCLoss,
+    DiezaMultiTaskLoss,
+    DiezaTrainer,
+    FocalTverskyLoss,
+    GeometryHeadLoss,
+    ModelEMA,
+    composite_checkpoint_score,
+    compute_cer_wer,
+    compute_class_iou,
+    compute_rare_miou,
+    ctc_greedy_decode,
+    edit_distance,
+    encode_text_targets,
+)
+
+# ---------------------------------------------------------------------------
+# 1. FocalTverskyLoss tests
+# ---------------------------------------------------------------------------
+
+
+def test_focal_tversky_softmax_and_overlap_weight():
+    torch.manual_seed(0)
+    loss_fn = FocalTverskyLoss(mode="softmax", alpha=0.3, beta=0.7, gamma=2.0)
+
+    logits = torch.randn(2, 24, 16, 16, requires_grad=True)
+    targets = torch.randint(0, 24, (2, 16, 16), dtype=torch.long)
+    overlap_weight = torch.ones(2, 16, 16, dtype=torch.float32)
+    overlap_weight[:, 4:8, 4:8] = 3.0
+
+    loss_plain = loss_fn(logits, targets)
+    loss_weighted = loss_fn(logits, targets, overlap_weight=overlap_weight)
+
+    assert torch.isfinite(loss_plain) and loss_plain.item() > 0.0
+    assert torch.isfinite(loss_weighted) and loss_weighted.item() > 0.0
+    assert not torch.isclose(loss_plain, loss_weighted)
+
+    # 4D one-hot targets must match 3D class index targets closely
+    targets_oh = torch.nn.functional.one_hot(targets, num_classes=24).permute(0, 3, 1, 2).float()
+    loss_oh = loss_fn(logits, targets_oh, overlap_weight=overlap_weight)
+    assert torch.isclose(loss_weighted, loss_oh, atol=1e-5)
+
+    loss_weighted.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_focal_tversky_sigmoid_multilabel_and_amp_stability():
+    torch.manual_seed(1)
+    loss_fn = FocalTverskyLoss(mode="sigmoid", alpha=0.3, beta=0.7, gamma=2.0)
+
+    # Overlapping multi-label targets (e.g., Staff + Slur + Dynamic on same pixels)
+    targets = torch.zeros(2, 32, 16, 16, dtype=torch.float32)
+    targets[:, 1, 2:14, :] = 1.0   # Staff
+    targets[:, 24, 4:12, 4:12] = 1.0  # Slur
+    targets[:, 27, 6:10, 6:10] = 1.0  # Dynamic
+    overlap_weight = torch.where(targets[:, 1:].sum(dim=1) >= 2, 3.0, 1.0)
+
+    # Extreme FP16 logits to test AMP numerical stability
+    logits_fp16 = (torch.randn(2, 32, 16, 16) * 12.0).to(torch.float16).requires_grad_(True)
+    loss_fp16 = loss_fn(logits_fp16, targets, overlap_weight=overlap_weight)
+    assert torch.isfinite(loss_fp16) and loss_fp16.dtype == torch.float32
+    loss_fp16.backward()
+    assert logits_fp16.grad is not None and torch.isfinite(logits_fp16.grad).all()
+
+    # BF16 check
+    logits_bf16 = (torch.randn(2, 32, 16, 16) * 12.0).to(torch.bfloat16).requires_grad_(True)
+    loss_bf16 = loss_fn(logits_bf16, targets, overlap_weight=overlap_weight)
+    assert torch.isfinite(loss_bf16) and loss_bf16.dtype == torch.float32
+
+    # Perfect prediction yields lower loss than wrong prediction
+    good_logits = torch.where(targets > 0.5, torch.tensor(6.0), torch.tensor(-6.0))
+    bad_logits = -good_logits
+    assert loss_fn(good_logits, targets) < loss_fn(bad_logits, targets)
+
+    with pytest.raises(ValueError):
+        FocalTverskyLoss(mode="invalid")
+
+
+# ---------------------------------------------------------------------------
+# 2. GeometryHeadLoss tests
+# ---------------------------------------------------------------------------
+
+
+def test_geometry_head_loss_channels_and_masking():
+    torch.manual_seed(2)
+    loss_fn = GeometryHeadLoss()
+
+    geom_targets = torch.zeros(2, 6, 16, 16, dtype=torch.float32)
+    # Channel 0, 1: slur start/end peaks
+    geom_targets[0, 0, 4, 4] = 1.0
+    geom_targets[0, 1, 4, 12] = 1.0
+    geom_targets[1, 0, 8, 3] = 1.0
+    # Channel 2, 3: 2D offsets at active endpoints
+    geom_targets[0, 2, 4, 4] = 0.5
+    geom_targets[0, 3, 4, 4] = -0.25
+    # Channel 4, 5: stem_up / stem_down
+    geom_targets[:, 4, 2:10, 6] = 1.0
+    geom_targets[:, 5, 6:14, 10] = 1.0
+
+    geom_mask = torch.zeros(2, 16, 16, dtype=torch.float32)
+    geom_mask[0, 4, 4] = 1.0
+
+    geom_logits = torch.randn(2, 6, 16, 16, requires_grad=True)
+    loss_val = loss_fn(geom_logits, geom_targets, geom_mask=geom_mask)
+    assert torch.isfinite(loss_val) and loss_val.item() > 0.0
+    loss_val.backward()
+    assert geom_logits.grad is not None and torch.isfinite(geom_logits.grad).all()
+
+    # Modifying unmasked offset channels (2,3) MUST NOT affect the loss
+    with torch.no_grad():
+        perturbed = geom_logits.detach().clone()
+        perturbed[1, 2:4, :, :] += 50.0  # batch 1 has geom_mask == 0 everywhere
+        perturbed[0, 2:4, 0, 0] += 50.0  # (0, 0) is unmasked
+        loss_a = loss_fn(geom_logits.detach(), geom_targets, geom_mask=geom_mask)
+        loss_b = loss_fn(perturbed, geom_targets, geom_mask=geom_mask)
+        assert torch.isclose(loss_a, loss_b, atol=1e-6)
+
+    # Empty heatmaps & empty mask must still produce a finite loss without NaN
+    empty_targets = torch.zeros(1, 6, 8, 8)
+    empty_mask = torch.zeros(1, 8, 8)
+    empty_logits = torch.randn(1, 6, 8, 8, requires_grad=True)
+    loss_empty = loss_fn(empty_logits, empty_targets, geom_mask=empty_mask)
+    assert torch.isfinite(loss_empty)
+    loss_empty.backward()
+    assert empty_logits.grad is not None and torch.isfinite(empty_logits.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# 3. ChoralCTCLoss + greedy decode tests
+# ---------------------------------------------------------------------------
+
+
+def test_choral_ctc_loss_and_greedy_decode_roundtrip():
+    with pytest.raises(ValueError):
+        ChoralCTCLoss(label_smoothing=0.1)
+
+    ctc = ChoralCTCLoss(label_smoothing=0.0)
+    assert ctc.label_smoothing == 0.0
+
+    # Must preserve Cyrillic ё, Church-Slavonic ѣ/ѳ/ѵ, European diacritics ł/é, and repeated chars
+    choral_strings = [
+        "ёлка",
+        "вѣра",
+        "ѳеодоръ",
+        "мѵро",
+        "słońce",
+        "Più élan",
+        "Аллилуія",
+    ]
+    targets, target_lengths = encode_text_targets(choral_strings)
+    assert target_lengths.tolist() == [len(s) for s in choral_strings]
+    assert targets.numel() == sum(len(s) for s in choral_strings)
+
+    # Construct synthetic logits [N, T, V] with CTC blanks separating repeated letters
+    vocab_size = len(CHORAL_ALPHABET)
+    max_t = 32
+    n = len(choral_strings)
+    logits = torch.full((n, max_t, vocab_size), -10.0, dtype=torch.float32)
+    blank_id = CHAR_TO_ID[CTC_BLANK]
+    logits[:, :, blank_id] = 10.0  # default blank everywhere
+
+    for i, text in enumerate(choral_strings):
+        t_pos = 0
+        for ch in text:
+            cid = CHAR_TO_ID[ch]
+            # Emit character for 2 frames (testing collapse) followed by a blank frame
+            logits[i, t_pos : t_pos + 2, blank_id] = -10.0
+            logits[i, t_pos : t_pos + 2, cid] = 10.0
+            t_pos += 3
+
+    decoded = ctc_greedy_decode(logits)
+    assert decoded == choral_strings
+
+    # Loss & backward pass (both string targets and encoded targets, plus FP16 input)
+    logits_req = logits.clone().requires_grad_(True)
+    loss_from_str = ctc(logits_req, choral_strings)
+    loss_from_ids = ctc(logits_req, targets, target_lengths)
+    assert torch.isfinite(loss_from_str) and loss_from_str.item() >= 0.0
+    assert torch.isclose(loss_from_str, loss_from_ids, atol=1e-6)
+    loss_from_str.backward()
+    assert logits_req.grad is not None and torch.isfinite(logits_req.grad).all()
+
+    logits_fp16 = torch.randn(2, 24, vocab_size, dtype=torch.float16, requires_grad=True)
+    loss_fp16 = ctc(logits_fp16, ["ёжъ", "вѣра"])
+    assert torch.isfinite(loss_fp16) and loss_fp16.dtype == torch.float32
+
+
+# ---------------------------------------------------------------------------
+# 4. DiezaMultiTaskLoss tests
+# ---------------------------------------------------------------------------
+
+
+def test_multitask_loss_deep_supervision_geom_and_text():
+    cfg = load_config(REPO_ROOT / "configs" / "v7_8_multitask_large.yaml")
+    criterion = DiezaMultiTaskLoss(cfg)
+
+    b, c, h, w = 2, 32, 32, 32
+    logits = torch.randn(b, c, h, w, requires_grad=True)
+    ds_logits = [
+        torch.randn(b, c, h // 2, w // 2, requires_grad=True),
+        torch.randn(b, c, h // 4, w // 4, requires_grad=True),
+    ]
+    geom = torch.randn(b, 6, h, w, requires_grad=True)
+    char_logits = torch.randn(2, 24, len(CHORAL_ALPHABET), requires_grad=True)
+
+    mask = torch.zeros(b, c, h, w)
+    mask[:, 0] = 1.0
+    mask[:, 9, 4:10, 4:10] = 1.0   # Sharp
+    mask[:, 24, 4:10, 4:10] = 1.0  # Slur overlapping Sharp
+    geom_gt = torch.zeros(b, 6, h, w)
+    geom_gt[0, 0, 5, 5] = 1.0
+    geom_mask = torch.zeros(b, h, w)
+    geom_mask[0, 5, 5] = 1.0
+
+    outputs = {"logits": logits, "ds_logits": ds_logits, "geom": geom, "char_logits": char_logits}
+    batch = {
+        "mask": mask,
+        "geom": geom_gt,
+        "geom_mask": geom_mask,
+        "text_targets": ["ёлка", "вѣра"],
+    }
+
+    res = criterion(outputs, batch)
+    assert set(res.keys()) == {"loss", "loss_omr", "loss_ds", "loss_geom", "loss_text"}
+    for k, v in res.items():
+        assert torch.isfinite(v), f"{k} is not finite"
+        assert v.item() > 0.0, f"{k} expected > 0"
+
+    # Verify exact 0.4 geometric decay on deep supervision
+    expected_ds = (
+        0.4 * criterion.omr_loss(
+            ds_logits[0],
+            criterion._resize_mask_nearest(mask, (h // 2, w // 2)),
+            overlap_weight=criterion._resize_mask_nearest(
+                criterion._resolve_overlap_weight(batch, mask), (h // 2, w // 2)
+            ),
+        )
+        + 0.16 * criterion.omr_loss(
+            ds_logits[1],
+            criterion._resize_mask_nearest(mask, (h // 4, w // 4)),
+            overlap_weight=criterion._resize_mask_nearest(
+                criterion._resolve_overlap_weight(batch, mask), (h // 4, w // 4)
+            ),
+        )
+    )
+    assert torch.isclose(res["loss_ds"], expected_ds.detach(), atol=1e-5)
+
+    res["loss"].backward()
+    assert logits.grad is not None and geom.grad is not None and char_logits.grad is not None
+    assert all(d.grad is not None for d in ds_logits)
+
+
+# ---------------------------------------------------------------------------
+# 5. Metrics tests
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_iou_rare_excludes_bg_and_multilabel():
+    # Single-label 24 classes: BG (0), Staff (1), Sharp (9), Flat (10)
+    targets = torch.zeros(1, 4, 4, dtype=torch.long)
+    targets[0, 0, :] = 1   # Staff: 4 px
+    targets[0, 1, :2] = 9  # Sharp: 2 px
+    targets[0, 2, :2] = 10  # Flat: 2 px
+
+    preds = targets.clone()
+    preds[0, 1, 1] = 0  # Miss 1 of 2 Sharp px -> Sharp IoU = 1/2 = 0.5
+    # Flat exact -> Flat IoU = 1.0
+
+    ious = compute_class_iou(preds, targets, num_classes=len(V6_CLASSES), multilabel=False)
+    assert ious["Sharp"] == pytest.approx(0.5)
+    assert ious["Flat"] == pytest.approx(1.0)
+    assert "BG" in ious
+
+    # mIoU_rare averages strictly over present RARE_TRACKED_CLASSES (Sharp=0.5, Flat=1.0 -> 0.75)
+    rare_miou = compute_rare_miou(ious)
+    assert rare_miou == pytest.approx(0.75)
+
+    # Mutating BG IoU MUST NEVER affect compute_rare_miou
+    ious_bg_zero = {**ious, "BG": 0.0}
+    ious_bg_one = {**ious, "BG": 1.0}
+    assert compute_rare_miou(ious_bg_zero) == pytest.approx(rare_miou)
+    assert compute_rare_miou(ious_bg_one) == pytest.approx(rare_miou)
+    assert "BG" not in RARE_TRACKED_CLASSES
+
+    # Multi-label 32 classes with overlapping Slur (24) and Dynamic (27) on same pixel
+    ml_target = torch.zeros(1, len(V7_CLASSES), 4, 4, dtype=torch.float32)
+    ml_target[0, 24, 0, 0:2] = 1.0  # Slur
+    ml_target[0, 27, 0, 0:2] = 1.0  # Dynamic overlapping Slur
+    ml_pred = ml_target.clone()
+    ml_pred[0, 27, 0, 1] = 0.0  # Dynamic IoU = 1/2 = 0.5, Slur IoU = 1.0
+
+    ml_ious = compute_class_iou(ml_pred, ml_target, num_classes=len(V7_CLASSES), multilabel=True)
+    assert ml_ious["Slur"] == pytest.approx(1.0)
+    assert ml_ious["Dynamic"] == pytest.approx(0.5)
+    assert compute_rare_miou(ml_ious) == pytest.approx(0.75)
+
+
+def test_metrics_cer_wer_and_composite_score():
+    assert edit_distance("ёлка", "ёлка") == 0
+    assert edit_distance("вѣра", "вера") == 1
+    assert edit_distance("kitten", "sitting") == 3
+    assert edit_distance("", "abc") == 3
+
+    exact = compute_cer_wer(["Поётъ хоръ", "Słońce"], ["Поётъ хоръ", "Słońce"])
+    assert exact["cer"] == pytest.approx(0.0)
+    assert exact["wer"] == pytest.approx(0.0)
+
+    # 1 char substitution in "вѣра" (4 chars) + 0 in "хоръ" (4 chars) -> CER = 1/8 = 0.125
+    # 1 wrong word out of 2 words -> WER = 1/2 = 0.5
+    m = compute_cer_wer(["вера хоръ"], ["вѣра хоръ"])
+    assert m["cer"] == pytest.approx(1.0 / 9.0)
+    assert m["wer"] == pytest.approx(0.5)
+
+    # Composite checkpoint score
+    assert composite_checkpoint_score(0.82, cer_text=None) == pytest.approx(0.82)
+    assert composite_checkpoint_score(0.80, cer_text=0.10) == pytest.approx(0.6 * 0.80 + 0.4 * 0.90)
+
+
+# ---------------------------------------------------------------------------
+# 6. ModelEMA tests
+# ---------------------------------------------------------------------------
+
+
+def test_model_ema_update_and_state_dict_roundtrip():
+    torch.manual_seed(3)
+    model = nn.Sequential(nn.Conv2d(1, 4, 3, padding=1), nn.BatchNorm2d(4))
+    ema = ModelEMA(model, decay=0.9)
+
+    assert not ema.module.training
+    assert all(not p.requires_grad for p in ema.module.parameters())
+
+    orig_w = model[0].weight.detach().clone()
+    with torch.no_grad():
+        model[0].weight.add_(1.0)
+        # Run a forward pass in train mode to mutate BatchNorm running stats
+        model.train()
+        _ = model(torch.randn(2, 1, 8, 8))
+
+    ema.update(model)
+    expected_w = 0.9 * orig_w + 0.1 * (orig_w + 1.0)
+    assert torch.allclose(ema.module[0].weight, expected_w, atol=1e-6)
+    assert torch.allclose(ema.module[1].running_mean, model[1].running_mean)
+    assert ema.num_updates == 1
+    assert not ema.module.training
+
+    # Save & restore state_dict
+    sd = ema.state_dict()
+    ema2 = ModelEMA(nn.Sequential(nn.Conv2d(1, 4, 3, padding=1), nn.BatchNorm2d(4)), decay=0.5)
+    ema2.load_state_dict(sd)
+    assert ema2.decay == pytest.approx(0.9)
+    assert ema2.num_updates == 1
+    assert torch.allclose(ema2.module[0].weight, ema.module[0].weight)
+    assert not ema2.module.training
+
+
+# ---------------------------------------------------------------------------
+# 7. DiezaTrainer 2-step train + val + checkpoint resume tests
+# ---------------------------------------------------------------------------
+
+
+class _TinyDummyMultiTaskModel(nn.Module):
+    """Tiny fast dummy model matching the DiezaUNetV7 contract for trainer unit tests."""
+
+    def __init__(self, num_classes: int = 32, with_geom: bool = True, with_text: bool = True):
+        super().__init__()
+        self.with_geom = with_geom
+        self.with_text = with_text
+        self.stem = nn.Sequential(nn.Conv2d(1, 16, 3, padding=1), nn.ReLU())
+        self.omr_head = nn.Conv2d(16, num_classes, 1)
+        self.ds_head = nn.Conv2d(16, num_classes, 1)
+        self.geom_head = nn.Conv2d(16, 6, 1) if with_geom else None
+        self.text_proj = nn.Linear(16, len(CHORAL_ALPHABET)) if with_text else None
+
+    def forward(self, x: torch.Tensor, boxes: torch.Tensor | None = None) -> dict[str, Any]:
+        feat = self.stem(x)
+        out: dict[str, Any] = {"logits": self.omr_head(feat)}
+        if self.training:
+            half = nn.functional.avg_pool2d(feat, 2)
+            out["ds_logits"] = [self.ds_head(half)]
+        if self.geom_head is not None:
+            out["geom"] = self.geom_head(feat)
+        if self.text_proj is not None and boxes is not None and boxes.numel() > 0:
+            n = boxes.shape[0]
+            pooled = feat.mean(dim=(2, 3))  # [B, 16]
+            b_idx = boxes[:, 0].long().clamp(0, x.shape[0] - 1)
+            box_feats = pooled[b_idx].unsqueeze(1).expand(n, 16, 16)  # [N, T=16, 16]
+            out["char_logits"] = self.text_proj(box_feats)  # [N, T=16, V]
+        return out
+
+
+class _TinySynthDataset(Dataset):
+    def __init__(self, n: int = 4, num_classes: int = 32, multilabel: bool = True):
+        self.n = n
+        self.num_classes = num_classes
+        self.multilabel = multilabel
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        h, w = 16, 16
+        img = torch.rand(1, h, w)
+        if self.multilabel:
+            mask = torch.zeros(self.num_classes, h, w)
+            mask[0] = 1.0
+            mask[9, 2:6, 2:6] = 1.0   # Sharp
+            mask[24, 4:8, 4:8] = 1.0  # Slur overlapping Sharp
+        else:
+            mask = torch.zeros(h, w, dtype=torch.long)
+            mask[2:6, 2:6] = 9
+        geom = torch.zeros(6, h, w)
+        geom[0, 3, 3] = 1.0
+        geom[2, 3, 3] = 0.2
+        geom_mask = torch.zeros(h, w)
+        geom_mask[3, 3] = 1.0
+        return {
+            "image": img,
+            "mask": mask,
+            "geom": geom,
+            "geom_mask": geom_mask,
+            "boxes": torch.tensor([[0.0, 2.0, 2.0, 14.0, 12.0]], dtype=torch.float32),
+            "text_targets": ["ёлка" if idx % 2 == 0 else "вѣра"],
+        }
+
+
+def _tiny_collate(items: list[dict[str, Any]]) -> dict[str, Any]:
+    boxes = []
+    texts = []
+    for i, item in enumerate(items):
+        b = item["boxes"].clone()
+        b[:, 0] = float(i)
+        boxes.append(b)
+        texts.extend(item["text_targets"])
+    return {
+        "image": torch.stack([it["image"] for it in items]),
+        "mask": torch.stack([it["mask"] for it in items]),
+        "geom": torch.stack([it["geom"] for it in items]),
+        "geom_mask": torch.stack([it["geom_mask"] for it in items]),
+        "boxes": torch.cat(boxes, dim=0),
+        "text_targets": texts,
+    }
+
+
+def test_dieza_trainer_two_step_loop_and_resume_roundtrip(tmp_path: pathlib.Path):
+    torch.manual_seed(4)
+    cfg = {
+        "experiment": "unit_test_multitask",
+        "model": {
+            "num_classes": 32,
+            "activation": "sigmoid",
+            "geom_head": True,
+            "text_head": True,
+        },
+        "data": {"overlap_pixel_weight": 3.0},
+        "train": {
+            "precision": "fp32",
+            "epochs": 2,
+            "batch_size": 2,
+            "grad_accum": 1,
+            "lr": 1e-3,
+            "weight_decay": 1e-2,
+            "ema_decay": 0.9,
+            "geom_loss_weight": 0.5,
+            "text_loss_weight": 0.8,
+            "text_label_smoothing": 0.0,
+        },
+    }
+
+    ds = _TinySynthDataset(n=4, num_classes=32, multilabel=True)
+    train_loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=_tiny_collate)
+    val_loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=_tiny_collate)
+
+    visual_calls: list[int] = []
+
+    def _vis_cb(ema_mod, epoch, out_dir, val_metrics):
+        visual_calls.append(epoch)
+
+    out_dir = tmp_path / "run1"
+    model = _TinyDummyMultiTaskModel(num_classes=32, with_geom=True, with_text=True)
+    trainer = DiezaTrainer(
+        model=model,
+        cfg=cfg,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        out_dir=out_dir,
+        device="cpu",
+        visual_callback=_vis_cb,
+        visual_every=1,
+    )
+
+    summary = trainer.fit(epochs=1, max_train_steps=2, max_val_steps=2)
+    assert trainer.global_step == 2
+    assert visual_calls == [0]
+    assert (out_dir / "last.pt").exists()
+    assert (out_dir / "best.pt").exists()
+    assert (out_dir / "history.jsonl").exists()
+    assert summary["history"][0]["cer"] is not None
+    assert summary["history"][0]["wer"] is not None
+
+    # Resume into a brand new trainer instance for epoch 2
+    model_resumed = _TinyDummyMultiTaskModel(num_classes=32, with_geom=True, with_text=True)
+    trainer2 = DiezaTrainer(
+        model=model_resumed,
+        cfg=cfg,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        out_dir=out_dir,
+        device="cpu",
+    )
+    ckpt = trainer2.resume_from(out_dir / "last.pt")
+    assert ckpt["epoch"] == 0
+    assert trainer2.start_epoch == 1
+    assert trainer2.global_step == 2
+    assert trainer2.best_score == pytest.approx(trainer.best_score)
+
+    # Verify EMA weights restored identically
+    for p1, p2 in zip(trainer.ema.module.parameters(), trainer2.ema.module.parameters()):
+        assert torch.allclose(p1, p2)
+
+    summary2 = trainer2.fit(epochs=2, max_train_steps=2, max_val_steps=2)
+    assert trainer2.global_step == 4
+    assert len(summary2["history"]) == 1
+    assert summary2["history"][0]["epoch"] == 1
+
+
+def test_dieza_trainer_grad_accum_and_phase1_softmax_score(tmp_path: pathlib.Path):
+    torch.manual_seed(5)
+    cfg = {
+        "experiment": "unit_test_phase1",
+        "model": {
+            "num_classes": 24,
+            "activation": "softmax",
+            "geom_head": False,
+            "text_head": False,
+        },
+        "train": {
+            "precision": "fp32",
+            "epochs": 1,
+            "batch_size": 2,
+            "grad_accum": 2,
+            "lr": 1e-3,
+            "weight_decay": 1e-2,
+            "ema_decay": 0.9,
+        },
+    }
+    ds = _TinySynthDataset(n=4, num_classes=24, multilabel=False)
+    train_loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=_tiny_collate)
+    val_loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=_tiny_collate)
+
+    model = _TinyDummyMultiTaskModel(num_classes=24, with_geom=False, with_text=False)
+    trainer = DiezaTrainer(
+        model=model,
+        cfg=cfg,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        out_dir=tmp_path / "phase1",
+        device="cpu",
+    )
+    summary = trainer.fit(epochs=1, max_train_steps=2, max_val_steps=2)
+    # 2 micro-steps with grad_accum=2 => exactly 1 optimizer & EMA step
+    assert trainer.global_step == 1
+    assert trainer.ema.num_updates == 1
+    rec = summary["history"][0]
+    assert rec["cer"] is None
+    assert rec["score"] == pytest.approx(rec["miou_rare"])
+
+
+def test_train_cli_parser_accepts_required_flags():
+    from scripts.train import parse_args
+
+    args = parse_args(
+        [
+            "--config",
+            "configs/v7_0_base_dropin.yaml",
+            "--train-dir",
+            "data/train",
+            "--val-dir",
+            "data/val",
+            "--out-dir",
+            "runs/v7_0",
+            "--resume",
+            "runs/v7_0/last.pt",
+            "--epochs",
+            "5",
+            "--smoke-steps",
+            "2",
+            "--export-onnx",
+        ]
+    )
+    assert args.config == pathlib.Path("configs/v7_0_base_dropin.yaml")
+    assert args.train_dir == pathlib.Path("data/train")
+    assert args.val_dir == pathlib.Path("data/val")
+    assert args.out_dir == pathlib.Path("runs/v7_0")
+    assert args.resume == pathlib.Path("runs/v7_0/last.pt")
+    assert args.epochs == 5
+    assert args.smoke_steps == 2
+    assert args.export_onnx is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Colab notebook JSON structure validation
+# ---------------------------------------------------------------------------
+
+
+def test_colab_notebook_is_valid_json_with_expected_cells():
+    nb_path = REPO_ROOT / "notebooks" / "train_colab.ipynb"
+    assert nb_path.exists(), "notebooks/train_colab.ipynb is missing"
+
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert nb["nbformat_minor"] == 5
+    assert isinstance(nb["cells"], list)
+
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) == 6, f"Expected 6 code cells, got {len(code_cells)}"
+
+    sources = ["".join(c.get("source", [])) for c in code_cells]
+
+    # Cell 1: GPU/precision detection + Google Drive mount
+    assert "torch.cuda.is_bf16_supported" in sources[0]
+    assert "drive.mount" in sources[0]
+
+    # Cell 2: Clone/pull MasterErik/dieza-omr + pip install -e .[train,data]
+    assert "https://github.com/MasterErik/dieza-omr" in sources[1]
+    assert ".[train,data]" in sources[1]
+
+    # Cell 3: Copy .tar shards to /content/data OR --smoke-synthetic
+    assert "/content/data" in sources[2]
+    assert "USE_SMOKE_SYNTHETIC" in sources[2]
+
+    # Cell 4: Select config + run scripts/train.py with auto-resume
+    assert "v7_0_base_dropin.yaml" in sources[3]
+    assert "v7_5_multilabel_base.yaml" in sources[3]
+    assert "v7_8_multitask_large.yaml" in sources[3]
+    assert "scripts/train.py" in sources[3]
+    assert "--resume" in sources[3]
+
+    # Cell 5: Export EMA best.pt -> ONNX opset 17 + ORT parity < 1e-4 + Drive copy
+    assert "best.pt" in sources[4]
+    assert "onnxruntime" in sources[4]
+    assert "1e-4" in sources[4] or "ort_parity_tol" in sources[4]
+    assert "DRIVE_EXPORT_DIR" in sources[4]
+
+    # Cell 6: Visual overlay sanity check
+    assert "val_epoch_" in sources[5]
+    assert "Image.open" in sources[5]
+
+    # Every code cell must be syntactically valid Python
+    import ast
+
+    for idx, src in enumerate(sources):
+        ast.parse(src, filename=f"train_colab.ipynb#cell_{idx + 1}")
