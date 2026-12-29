@@ -226,6 +226,15 @@ class DiezaTrainer:
         num_batches = 0
         pending_accum = 0
 
+        try:
+            total_steps = len(self.train_loader)
+            if max_steps is not None:
+                total_steps = min(total_steps, max_steps)
+        except TypeError:
+            total_steps = max_steps or 0
+        log_every = max(1, min(25, total_steps // 4)) if total_steps > 0 else 25
+        t_epoch = time.perf_counter()
+
         for step_idx, raw_batch in enumerate(self.train_loader):
             if max_steps is not None and step_idx >= max_steps:
                 break
@@ -253,6 +262,15 @@ class DiezaTrainer:
             if pending_accum >= self.grad_accum:
                 self._optimizer_step()
                 pending_accum = 0
+
+            if num_batches % log_every == 0 or (total_steps > 0 and num_batches == total_steps):
+                avg_loss = running["loss"] / num_batches
+                step_label = f"{num_batches}/{total_steps}" if total_steps > 0 else str(num_batches)
+                print(
+                    f"  [epoch {epoch + 1:03d} | step {step_label}] "
+                    f"loss={avg_loss:.4f} ({time.perf_counter() - t_epoch:.1f}s)",
+                    flush=True,
+                )
 
         if pending_accum > 0:
             self._optimizer_step()
@@ -407,6 +425,16 @@ class DiezaTrainer:
 
             with history_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+            cer_part = f" cer={record['cer']:.4f}" if record["cer"] is not None else ""
+            best_mark = " *BEST*" if is_best else ""
+            print(
+                f"[epoch {epoch + 1:03d}/{total_epochs:03d}] lr={lr_now:.2e} "
+                f"train_loss={record['train_loss']:.4f} val_loss={record['val_loss']:.4f} "
+                f"miou_rare={record['miou_rare']:.4f}{cer_part} "
+                f"score={record['score']:.4f} ({elapsed:.1f}s){best_mark}",
+                flush=True,
+            )
 
             if self.visual_callback is not None and ((epoch + 1) % self.visual_every == 0):
                 self.visual_callback(self.ema.module, epoch, self.out_dir, val_metrics)
