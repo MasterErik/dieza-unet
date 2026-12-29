@@ -41,7 +41,9 @@ def _resolve_precision(device: torch.device, requested: str) -> tuple[torch.dtyp
         return torch.float32, False, False
 
     if req == "bf16":
-        if torch.cuda.is_bf16_supported():
+        # Only use bf16 on Ampere+ GPUs (compute capability >= 8.0); Turing (T4 cc 7.5) should use native fp16.
+        major, _minor = torch.cuda.get_device_capability(device)
+        if major >= 8 and torch.cuda.is_bf16_supported():
             return torch.bfloat16, True, False
         return torch.float16, True, True
     if req == "fp16":

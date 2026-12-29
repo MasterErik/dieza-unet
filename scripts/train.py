@@ -745,6 +745,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint path (.pt) to resume from")
     parser.add_argument("--epochs", type=int, default=None, help="Override epoch count from config")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch size from config")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Override gradient accumulation steps")
     parser.add_argument("--num-workers", type=int, default=0, help="DataLoader worker processes")
     parser.add_argument("--device", type=str, default=None, help="Target device (e.g., cuda, cpu)")
     parser.add_argument("--visual-every", type=int, default=5, help="Save visual overlays every N epochs")
@@ -779,6 +780,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.epochs is not None:
         cfg.setdefault("train", {})["epochs"] = int(args.epochs)
+    if args.grad_accum is not None:
+        cfg.setdefault("train", {})["grad_accum"] = max(1, int(args.grad_accum))
     batch_size = int(args.batch_size or cfg.get("train", {}).get("batch_size", 8))
 
     train_loader, val_loader = _build_dataloaders(

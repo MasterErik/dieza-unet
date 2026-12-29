@@ -156,24 +156,53 @@ class FocalTverskyLoss(nn.Module):
                 ce = F.nll_loss(log_probs, targets_idx, reduction="none")
                 pt = torch.exp(-ce).clamp(min=self.eps, max=1.0)
                 focal_map = ((1.0 - pt) ** self.gamma) * ce
-                targets_oh = F.one_hot(targets_idx, num_classes=c).permute(0, 3, 1, 2).float()
+
+                if w3 is not None:
+                    focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
+                    w_flat = w3.reshape(-1)
+                    wp_sum = (probs * w4).sum(dim=(0, 2, 3))
+                else:
+                    focal_loss = focal_map.mean()
+                    w_flat = None
+                    wp_sum = probs.sum(dim=(0, 2, 3))
+
+                # Memory-efficient exact Tversky without allocating [B, H, W, C] int64 one_hot
+                idx_flat = targets_idx.reshape(-1)
+                p_y = probs.gather(1, targets_idx.unsqueeze(1)).squeeze(1).reshape(-1)
+                tp = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                wy = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                if w_flat is not None:
+                    tp = tp.scatter_add(0, idx_flat, p_y * w_flat)
+                    wy = wy.scatter_add(0, idx_flat, w_flat)
+                else:
+                    tp = tp.scatter_add(0, idx_flat, p_y)
+                    wy = wy.scatter_add(0, idx_flat, torch.ones_like(p_y))
+                fp = (wp_sum - tp).clamp_min(0.0)
+                fn = (wy - tp).clamp_min(0.0)
             elif targets.ndim == 4:
                 targets_oh = targets.to(device=logits.device, dtype=torch.float32)
                 ce = -(targets_oh * log_probs).sum(dim=1)
                 pt = (targets_oh * probs).sum(dim=1).clamp(min=self.eps, max=1.0)
                 focal_map = ((1.0 - pt) ** self.gamma) * ce
+                if w3 is not None:
+                    focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
+                    wp = probs * w4
+                    tp = (wp * targets_oh).sum(dim=(0, 2, 3))
+                    fp = (wp.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                    fn = ((w4 * targets_oh).sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                else:
+                    focal_loss = focal_map.mean()
+                    tp = (probs * targets_oh).sum(dim=(0, 2, 3))
+                    fp = (probs.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                    fn = (targets_oh.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
             else:
                 raise ValueError(f"Expected softmax targets [B, H, W] or [B, C, H, W], got {tuple(targets.shape)}")
-
-            if w3 is not None:
-                focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
-            else:
-                focal_loss = focal_map.mean()
         else:
             probs = torch.sigmoid(logits_f32)
             if targets.ndim == 3:
                 targets_idx = targets.to(device=logits.device, dtype=torch.long)
-                targets_oh = F.one_hot(targets_idx, num_classes=c).permute(0, 3, 1, 2).float()
+                targets_oh = torch.zeros_like(probs)
+                targets_oh.scatter_(1, targets_idx.unsqueeze(1), 1.0)
             elif targets.ndim == 4:
                 targets_oh = targets.to(device=logits.device, dtype=torch.float32)
             else:
@@ -184,17 +213,15 @@ class FocalTverskyLoss(nn.Module):
             focal_map = ((1.0 - pt) ** self.gamma) * bce
             if w4 is not None:
                 focal_loss = (focal_map * w4).sum() / (w4.sum() * c).clamp_min(self.eps)
+                wp = probs * w4
+                tp = (wp * targets_oh).sum(dim=(0, 2, 3))
+                fp = (wp.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                fn = ((w4 * targets_oh).sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
             else:
                 focal_loss = focal_map.mean()
-
-        if w4 is not None:
-            tp = (w4 * probs * targets_oh).sum(dim=(0, 2, 3))
-            fp = (w4 * probs * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
-            fn = (w4 * (1.0 - probs) * targets_oh).sum(dim=(0, 2, 3))
-        else:
-            tp = (probs * targets_oh).sum(dim=(0, 2, 3))
-            fp = (probs * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
-            fn = ((1.0 - probs) * targets_oh).sum(dim=(0, 2, 3))
+                tp = (probs * targets_oh).sum(dim=(0, 2, 3))
+                fp = (probs.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                fn = (targets_oh.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
 
         tversky = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
         tversky_loss = (1.0 - tversky).mean()
