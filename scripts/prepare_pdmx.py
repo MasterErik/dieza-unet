@@ -1,4 +1,4 @@
-"""CLI for PDMX curation, MusicXML Cyrillic/Church Slavonic lyric injection, and synthetic WebDataset generation.
+"""CLI for PDMX curation, MusicXML Cyrillic/Church Slavonic lyric injection, Verovio shard building, and synthetic WebDataset generation.
 
 Modes:
   1. Synthetic multi-layer choral smoke shards (immediate end-to-end training & testing):
@@ -7,14 +7,19 @@ Modes:
        python scripts/prepare_pdmx.py --pdmx-csv PDMX.csv --out-manifest data/pdmx_manifest.csv
   3. MusicXML (.xml / .mxl) Cyrillic, Church Slavonic & European diacritics injection:
        python scripts/prepare_pdmx.py --inject-mxl score.mxl --out-mxl score_cyr.mxl
+  4. Build real Verovio + resvg_py Multi-Label WebDataset shards from PDMX mxl.tar.gz:
+       python scripts/prepare_pdmx.py --build-shards --manifest data/pdmx_manifest.csv --mxl-tar mxl.tar.gz --out-dir data/pdmx/shards
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import pathlib
 import sys
+import tarfile
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -30,6 +35,7 @@ from dieza_unet_v7.constants import TARGET_INTERLINE, V7_CLASSES
 from dieza_unet_v7.data.dataset import write_webdataset_shard
 from dieza_unet_v7.data.masks import encode_multilabel_u32
 from dieza_unet_v7.data.pdmx_filter import curate_pdmx
+from dieza_unet_v7.data.svg_renderer import render_mxl_bytes_to_samples
 from dieza_unet_v7.data.xml_cyrillic import (
     CHORAL_REMARKS,
     assert_valid_choral_text,
@@ -421,15 +427,317 @@ def run_smoke_synthetic(
     return shard_paths
 
 
+def _normalize_pdmx_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure tolerance to minor PDMX.csv column naming variations without altering canonical columns."""
+    out = df.copy()
+    alias_map: dict[str, tuple[str, ...]] = {
+        "subset:no_license_conflict": (
+            "no_license_conflict",
+            "subset_no_license_conflict",
+            "subset:no_license_conflicts",
+        ),
+        "subset:all_valid": (
+            "all_valid",
+            "subset_all_valid",
+            "is_valid",
+        ),
+        "subset:rated_deduplicated": (
+            "rated_deduplicated",
+            "subset_rated_deduplicated",
+            "subset:deduplicated",
+        ),
+        "has_lyrics": (
+            "metadata:has_lyrics",
+            "lyrics",
+        ),
+        "mxl": (
+            "mxl_path",
+            "musicxml",
+            "path",
+            "file_path",
+        ),
+        "composer_name": (
+            "composer",
+            "metadata:composer",
+            "metadata:composer_name",
+        ),
+        "title": (
+            "song_name",
+            "metadata:title",
+            "name",
+        ),
+    }
+    for canonical, aliases in alias_map.items():
+        if canonical in out.columns:
+            continue
+        for alias in aliases:
+            if alias in out.columns:
+                out[canonical] = out[alias]
+                break
+    return out
+
+
+def _canonical_mxl_relpath(raw_path: object) -> str:
+    """Normalize tar member / manifest mxl path (forward slashes, no leading './' or '/')."""
+    if raw_path is None or (isinstance(raw_path, float) and np.isnan(raw_path)):
+        return ""
+    p = str(raw_path).strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    return p
+
+
+def _strip_mxl_prefix(rel_path: str) -> str:
+    if rel_path.lower().startswith("mxl/"):
+        return rel_path[4:]
+    return rel_path
+
+
+def _render_score_worker(
+    args: tuple[bytes, str, str, int, float, int],
+) -> tuple[str, str, list[dict[str, Any]], str | None]:
+    """Top-level picklable worker for multiprocessing shard construction on Windows/Linux."""
+    mxl_bytes, score_id, split, seed, cyrillic_prob, max_pages = args
+    try:
+        samples = render_mxl_bytes_to_samples(
+            mxl_bytes=mxl_bytes,
+            score_id=score_id,
+            rng=np.random.default_rng(seed),
+            inject_cyrillic_prob=cyrillic_prob,
+            max_pages=max_pages,
+            normalize_interline=True,
+        )
+        return score_id, split, samples, None
+    except Exception as exc:  # noqa: BLE001
+        return score_id, split, [], f"{type(exc).__name__}: {exc}"
+
+
+def _load_manifest_dataframe(manifest_path: str | pathlib.Path) -> pd.DataFrame:
+    src = pathlib.Path(manifest_path)
+    if src.suffix.lower() == ".json":
+        df = pd.read_json(src)
+    else:
+        df = pd.read_csv(src)
+    return _normalize_pdmx_columns(df)
+
+
+def build_pdmx_shards(
+    manifest_path: str | pathlib.Path,
+    mxl_tar_path: str | pathlib.Path,
+    out_dir: str | pathlib.Path,
+    max_scores: int | None = None,
+    max_pages_per_score: int = 4,
+    shard_size: int = 100,
+    workers: int = 4,
+    cyrillic_prob: float = 0.5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Stream .mxl members from ``mxl.tar.gz``, render via Verovio+resvg_py, and write split WebDataset shards."""
+    df = _load_manifest_dataframe(manifest_path)
+    if "mxl" not in df.columns:
+        raise KeyError("Manifest must contain an 'mxl' (or 'path'/'mxl_path') column.")
+
+    out_root = pathlib.Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    # Build lookup indices from normalized mxl path -> manifest entry
+    exact_lookup: dict[str, dict[str, Any]] = {}
+    stripped_lookup: dict[str, dict[str, Any]] = {}
+    basename_counts: dict[str, int] = {}
+    basename_lookup: dict[str, dict[str, Any]] = {}
+
+    song_col = next((c for c in ("song_id", "id", "mxl", "path") if c in df.columns), None)
+    has_split = "split" in df.columns
+
+    for row_idx, row in df.iterrows():
+        raw_mxl = row["mxl"]
+        canon = _canonical_mxl_relpath(raw_mxl)
+        if not canon:
+            continue
+        split_val = str(row["split"]).strip().lower() if has_split and pd.notna(row["split"]) else "train"
+        if split_val not in ("train", "val", "test"):
+            split_val = "train"
+        raw_sid = row[song_col] if song_col is not None and pd.notna(row[song_col]) else f"row_{row_idx}"
+        entry = {
+            "row_idx": int(row_idx),
+            "score_id": f"{raw_sid}_{row_idx}",
+            "mxl_path": canon,
+            "split": split_val,
+            "seed": int(seed) + int(row_idx) * 9973,
+        }
+        exact_lookup[canon] = entry
+        stripped = _strip_mxl_prefix(canon)
+        stripped_lookup.setdefault(stripped, entry)
+        base = canon.rsplit("/", 1)[-1]
+        basename_counts[base] = basename_counts.get(base, 0) + 1
+        basename_lookup[base] = entry
+
+    unique_basename_lookup = {
+        base: entry for base, entry in basename_lookup.items() if basename_counts.get(base, 0) == 1
+    }
+
+    buffers: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    shard_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    pages_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    shards_by_split: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+
+    def _flush_split(split_name: str, force: bool = False) -> None:
+        buf = buffers[split_name]
+        while len(buf) >= shard_size or (force and len(buf) > 0):
+            chunk = buf[:shard_size] if len(buf) >= shard_size else buf[:]
+            del buf[: len(chunk)]
+            idx = shard_counts[split_name]
+            shard_counts[split_name] += 1
+            split_dir = out_root / split_name
+            split_dir.mkdir(parents=True, exist_ok=True)
+            tar_file = split_dir / f"{split_name}-{idx:06d}.tar"
+            write_webdataset_shard(tar_file, chunk)
+            shards_by_split[split_name].append(str(tar_file.relative_to(out_root)).replace("\\", "/"))
+
+    matched_rows: set[int] = set()
+    matched_scores = 0
+    succeeded_scores = 0
+    failed_scores = 0
+    skipped_unmatched = 0
+    errors: list[dict[str, str]] = []
+    max_error_log = 100
+
+    def _record_result(score_id: str, split_name: str, samples: list[dict[str, Any]], err: str | None) -> None:
+        nonlocal succeeded_scores, failed_scores
+        if err is not None:
+            failed_scores += 1
+            if len(errors) < max_error_log:
+                errors.append({"score_id": score_id, "split": split_name, "error": err})
+            return
+        if not samples:
+            failed_scores += 1
+            if len(errors) < max_error_log:
+                errors.append({"score_id": score_id, "split": split_name, "error": "Rendered 0 non-empty pages"})
+            return
+        succeeded_scores += 1
+        pages_by_split[split_name] += len(samples)
+        buffers[split_name].extend(samples)
+        _flush_split(split_name, force=False)
+
+    def _match_member(member_name: str) -> dict[str, Any] | None:
+        canon = _canonical_mxl_relpath(member_name)
+        if not canon:
+            return None
+        if canon in exact_lookup:
+            return exact_lookup[canon]
+        stripped = _strip_mxl_prefix(canon)
+        if stripped in stripped_lookup:
+            return stripped_lookup[stripped]
+        if stripped in exact_lookup:
+            return exact_lookup[stripped]
+        prefixed = f"mxl/{stripped}"
+        if prefixed in exact_lookup:
+            return exact_lookup[prefixed]
+        base = canon.rsplit("/", 1)[-1]
+        if base in unique_basename_lookup:
+            return unique_basename_lookup[base]
+        return None
+
+    target_limit = int(max_scores) if max_scores is not None else len(exact_lookup)
+    use_pool = int(workers) > 1
+    max_in_flight = max(int(workers) * 3, 4)
+
+    executor = concurrent.futures.ProcessPoolExecutor(max_workers=int(workers)) if use_pool else None
+    in_flight: list[concurrent.futures.Future] = []
+
+    try:
+        with tarfile.open(mxl_tar_path, mode="r|*") as tf:
+            for member in tf:
+                if matched_scores >= target_limit:
+                    break
+                if not member.isfile():
+                    continue
+                low_name = member.name.lower()
+                if not low_name.endswith((".mxl", ".xml", ".musicxml")):
+                    continue
+
+                entry = _match_member(member.name)
+                if entry is None or entry["row_idx"] in matched_rows:
+                    skipped_unmatched += 1
+                    continue
+
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                mxl_bytes = fh.read()
+                matched_rows.add(entry["row_idx"])
+                matched_scores += 1
+
+                task = (
+                    mxl_bytes,
+                    entry["score_id"],
+                    entry["split"],
+                    entry["seed"],
+                    float(cyrillic_prob),
+                    int(max_pages_per_score),
+                )
+                if executor is None:
+                    sid, sp, samples, err = _render_score_worker(task)
+                    _record_result(sid, sp, samples, err)
+                else:
+                    in_flight.append(executor.submit(_render_score_worker, task))
+                    if len(in_flight) >= max_in_flight:
+                        done, pending = concurrent.futures.wait(
+                            in_flight,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        in_flight = list(pending)
+                        for fut in done:
+                            sid, sp, samples, err = fut.result()
+                            _record_result(sid, sp, samples, err)
+
+        # Drain remaining futures
+        for fut in concurrent.futures.as_completed(in_flight):
+            sid, sp, samples, err = fut.result()
+            _record_result(sid, sp, samples, err)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    for sp in ("train", "val", "test"):
+        _flush_split(sp, force=True)
+
+    summary: dict[str, Any] = {
+        "manifest": str(manifest_path),
+        "mxl_tar": str(mxl_tar_path),
+        "out_dir": str(out_root),
+        "manifest_total": len(df),
+        "matched_scores": int(matched_scores),
+        "succeeded_scores": int(succeeded_scores),
+        "failed_scores": int(failed_scores),
+        "skipped_unmatched": int(skipped_unmatched),
+        "total_pages": int(sum(pages_by_split.values())),
+        "pages_by_split": pages_by_split,
+        "shards_by_split": shards_by_split,
+        "max_pages_per_score": int(max_pages_per_score),
+        "shard_size": int(shard_size),
+        "cyrillic_prob": float(cyrillic_prob),
+        "errors": errors,
+    }
+    (out_root / "build_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return summary
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="PDMX curation, MusicXML Cyrillic injection, and synthetic WebDataset CLI.")
+    p = argparse.ArgumentParser(
+        description="PDMX curation, MusicXML Cyrillic injection, Verovio shard builder, and synthetic WebDataset CLI."
+    )
 
     # Mode 1: smoke synthetic shards
     p.add_argument("--smoke-synthetic", action="store_true", help="Generate synthetic multi-layer choral WebDataset .tar shards.")
-    p.add_argument("--out-dir", type=str, default=None, help="Output directory for --smoke-synthetic shards.")
+    p.add_argument("--out-dir", type=str, default=None, help="Output directory for --smoke-synthetic or --build-shards.")
     p.add_argument("--num-samples", type=int, default=8, help="Number of synthetic pages to generate.")
     p.add_argument("--tile-size", type=int, default=896, help="Synthetic page height/width in pixels.")
-    p.add_argument("--shard-size", type=int, default=32, help="Samples per .tar shard.")
+    p.add_argument("--shard-size", type=int, default=None, help="Samples per .tar shard (default 32 for smoke, 100 for build-shards).")
 
     # Mode 2: PDMX metadata filter + stratification + split
     p.add_argument("--pdmx-csv", type=str, default=None, help="Path to PDMX.csv metadata table.")
@@ -449,6 +757,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Lyric bank mode for --inject-mxl.",
     )
 
+    # Mode 4: Build real Verovio + resvg_py multi-label WebDataset shards from PDMX mxl.tar.gz
+    p.add_argument("--build-shards", action="store_true", help="Stream PDMX mxl.tar.gz and render Multi-Label WebDataset shards.")
+    p.add_argument("--manifest", type=str, default=None, help="Path to curated manifest (.csv or .json) for --build-shards.")
+    p.add_argument("--mxl-tar", type=str, default=None, help="Path to PDMX mxl.tar.gz archive for --build-shards.")
+    p.add_argument("--max-scores", type=int, default=None, help="Optional cap on matched scores to render in --build-shards.")
+    p.add_argument("--max-pages-per-score", type=int, default=4, help="Maximum pages rendered per score in --build-shards.")
+    p.add_argument("--workers", type=int, default=4, help="Parallel worker processes for --build-shards.")
+    p.add_argument("--cyrillic-prob", type=float, default=0.5, help="Probability of injecting Cyrillic/Slavonic/European lyrics per score.")
+
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     return p
 
@@ -460,20 +777,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_synthetic:
         if not args.out_dir:
             parser.error("--smoke-synthetic requires --out-dir")
+        shard_size = args.shard_size if args.shard_size is not None else 32
         shards = run_smoke_synthetic(
             out_dir=args.out_dir,
             num_samples=args.num_samples,
             tile_size=args.tile_size,
-            shard_size=args.shard_size,
+            shard_size=shard_size,
             seed=args.seed,
         )
         print(f"Generated {args.num_samples} synthetic choral samples across {len(shards)} shard(s) in {args.out_dir}")
         return 0
 
+    if args.build_shards:
+        if not args.manifest or not args.mxl_tar or not args.out_dir:
+            parser.error("--build-shards requires --manifest, --mxl-tar, and --out-dir")
+        shard_size = args.shard_size if args.shard_size is not None else 100
+        summary = build_pdmx_shards(
+            manifest_path=args.manifest,
+            mxl_tar_path=args.mxl_tar,
+            out_dir=args.out_dir,
+            max_scores=args.max_scores,
+            max_pages_per_score=args.max_pages_per_score,
+            shard_size=shard_size,
+            workers=args.workers,
+            cyrillic_prob=args.cyrillic_prob,
+            seed=args.seed,
+        )
+        print(
+            f"Built {summary['total_pages']} pages from {summary['succeeded_scores']}/{summary['matched_scores']} "
+            f"scores (failed={summary['failed_scores']}) -> {args.out_dir} | pages={summary['pages_by_split']}"
+        )
+        return 0
+
     if args.pdmx_csv:
         if not args.out_manifest:
             parser.error("--pdmx-csv requires --out-manifest")
-        df = pd.read_csv(args.pdmx_csv)
+        df = _normalize_pdmx_columns(pd.read_csv(args.pdmx_csv))
         curated = curate_pdmx(
             df,
             target_count=args.target_count,

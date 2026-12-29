@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Phase 4 Noisy Student pseudo-labeling CLI for real choral scans & PDFs.
+
+Runs TiledOnnxSegmenter (2D Hann window) over input PDFs/images, filters predictions by
+confidence threshold, packs WebDataset .tar shards under ``<out-dir>/pseudo_shards/``,
+exports top-K hardest pages for manual CVAT correction under ``<out-dir>/cvat_hardest/``,
+and writes ``<out-dir>/pseudo_report.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from dieza_unet_v7.constants import TARGET_INTERLINE
+from dieza_unet_v7.data.dataset import write_webdataset_shard
+from dieza_unet_v7.export.baseline_eval import TiledOnnxSegmenter, render_pdf_pages
+from dieza_unet_v7.training.self_train import (
+    export_cvat_package,
+    extract_candidate_text_boxes,
+    generate_pseudo_label_from_logits,
+    rank_hardest_pages,
+)
+
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"})
+PDF_EXTENSIONS = frozenset({".pdf"})
+
+
+def _sanitize_key(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
+    if cleaned:
+        return cleaned
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+    return f"doc_{digest}"
+
+
+def _discover_inputs(input_path: Path) -> list[Path]:
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input path does not exist: {input_path}")
+    if input_path.is_file():
+        suffix = input_path.suffix.lower()
+        if suffix not in PDF_EXTENSIONS and suffix not in IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported input file extension: {input_path.name}")
+        return [input_path]
+
+    found: list[Path] = []
+    for path in sorted(input_path.rglob("*")):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix in PDF_EXTENSIONS or suffix in IMAGE_EXTENSIONS:
+            found.append(path)
+    return found
+
+
+def _load_input_pages(file_path: Path, dpi: int) -> list[np.ndarray]:
+    suffix = file_path.suffix.lower()
+    if suffix in PDF_EXTENSIONS:
+        return render_pdf_pages(file_path, dpi=dpi)
+    with Image.open(file_path) as im:
+        gray = np.asarray(im.convert("L"), dtype=np.float32) / 255.0
+    return [gray]
+
+
+def run_pseudo_labeling(
+    onnx_path: Path,
+    input_path: Path,
+    out_dir: Path,
+    *,
+    multilabel: bool = False,
+    conf_thresh: float = 0.85,
+    bg_conf_thresh: float = 0.90,
+    cvat_top_k: int = 30,
+    dpi: int = 200,
+    tile_size: int = 768,
+    overlap: int = 128,
+    shard_size: int = 200,
+) -> dict[str, Any]:
+    """Run tiled Hann-window ONNX pseudo-labeling pipeline and write shards, CVAT export, and report."""
+    onnx_path = Path(onnx_path)
+    input_path = Path(input_path)
+    out_dir = Path(out_dir)
+
+    if not onnx_path.exists():
+        raise FileNotFoundError(f"ONNX model not found: {onnx_path}")
+
+    input_files = _discover_inputs(input_path)
+    if not input_files:
+        raise FileNotFoundError(f"No PDF or image files found in {input_path}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = out_dir / "pseudo_shards"
+    cvat_dir = out_dir / "cvat_hardest"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+
+    segmenter = TiledOnnxSegmenter(
+        onnx_path=onnx_path,
+        tile_size=tile_size,
+        overlap=overlap,
+        blend="hann",
+        activation="sigmoid" if multilabel else "softmax",
+    )
+
+    all_pages_for_cvat: list[dict[str, Any]] = []
+    page_reports: list[dict[str, Any]] = []
+    shard_buffer: list[dict[str, Any]] = []
+    shard_paths: list[Path] = []
+    global_idx = 0
+
+    def _flush_shard() -> None:
+        if not shard_buffer:
+            return
+        shard_path = shards_dir / f"pseudo_{len(shard_paths):05d}.tar"
+        write_webdataset_shard(shard_path, shard_buffer)
+        shard_paths.append(shard_path)
+        shard_buffer.clear()
+
+    for file_path in input_files:
+        rendered_pages = _load_input_pages(file_path, dpi=dpi)
+        stem = _sanitize_key(file_path.stem)
+
+        for page_idx, gray_f32 in enumerate(rendered_pages):
+            seg_res = segmenter.predict(gray_f32)
+            pseudo = generate_pseudo_label_from_logits(
+                seg_res["logits"],
+                multilabel=multilabel,
+                fg_conf_thresh=conf_thresh,
+                bg_conf_thresh=bg_conf_thresh,
+            )
+
+            h, w = gray_f32.shape
+            img_u8 = np.clip(np.round(gray_f32 * 255.0), 0, 255).astype(np.uint8)
+            page_key = f"{global_idx:06d}_{stem}_p{page_idx + 1:03d}"
+            text_boxes = extract_candidate_text_boxes(pseudo["pred_classes"])
+
+            confident_px_frac = round(1.0 - pseudo["uncertain_fraction"], 6)
+            shard_meta = {
+                "source": file_path.name,
+                "page_index": page_idx,
+                "pseudo_label": True,
+                "multilabel": bool(multilabel),
+                "fg_conf_thresh": float(conf_thresh),
+                "bg_conf_thresh": float(bg_conf_thresh),
+                "mean_fg_confidence": round(pseudo["mean_fg_confidence"], 6),
+                "mean_entropy": round(pseudo["mean_entropy"], 6),
+                "fg_entropy": round(pseudo["fg_entropy"], 6),
+                "uncertain_fraction": round(pseudo["uncertain_fraction"], 6),
+                "confident_pixel_fraction": confident_px_frac,
+                "interline": TARGET_INTERLINE,
+                "text_boxes": [tb["bbox"] for tb in text_boxes],
+                "text_strings": ["" for _ in text_boxes],
+                "slurs": [],
+            }
+
+            shard_buffer.append(
+                {
+                    "key": page_key,
+                    "image": img_u8,
+                    "mask_u32": pseudo["mask_u32"],
+                    "meta": shard_meta,
+                }
+            )
+            if len(shard_buffer) >= max(1, int(shard_size)):
+                _flush_shard()
+
+            stat_entry = {
+                "page_id": page_key,
+                "source": file_path.name,
+                "page_index": page_idx,
+                "width": int(w),
+                "height": int(h),
+                "timing_ms": round(float(seg_res["timing_ms"]), 2),
+                "num_tiles": int(seg_res["num_tiles"]),
+                "mean_fg_confidence": round(pseudo["mean_fg_confidence"], 6),
+                "mean_entropy": round(pseudo["mean_entropy"], 6),
+                "fg_entropy": round(pseudo["fg_entropy"], 6),
+                "uncertain_fraction": round(pseudo["uncertain_fraction"], 6),
+                "confident_pixel_fraction": confident_px_frac,
+                "fg_pixel_fraction": round(pseudo["fg_pixel_fraction"], 6),
+                "num_candidate_text_boxes": len(text_boxes),
+            }
+            page_reports.append(stat_entry)
+
+            all_pages_for_cvat.append(
+                {
+                    **stat_entry,
+                    "image": img_u8,
+                    "mask_u32": pseudo["mask_u32"],
+                    "pred_classes": pseudo["pred_classes"],
+                    "text_boxes": text_boxes,
+                }
+            )
+            global_idx += 1
+
+    _flush_shard()
+
+    hardest_pages = rank_hardest_pages(all_pages_for_cvat, top_k=cvat_top_k)
+    export_cvat_package(hardest_pages, cvat_dir)
+
+    hardest_summary = [
+        {
+            "rank": p["difficulty_rank"],
+            "page_id": p["page_id"],
+            "source": p["source"],
+            "page_index": p["page_index"],
+            "difficulty_score": p["difficulty_score"],
+            "mean_fg_confidence": p["mean_fg_confidence"],
+            "mean_entropy": p["mean_entropy"],
+            "fg_entropy": p["fg_entropy"],
+            "uncertain_fraction": p["uncertain_fraction"],
+        }
+        for p in hardest_pages
+    ]
+
+    n_pages = len(page_reports)
+    report: dict[str, Any] = {
+        "onnx_model": str(onnx_path),
+        "input": str(input_path),
+        "out_dir": str(out_dir),
+        "multilabel": bool(multilabel),
+        "conf_thresh": float(conf_thresh),
+        "bg_conf_thresh": float(bg_conf_thresh),
+        "cvat_top_k": int(cvat_top_k),
+        "dpi": int(dpi),
+        "tile_size": int(tile_size),
+        "overlap": int(overlap),
+        "num_input_files": len(input_files),
+        "num_pages": n_pages,
+        "pseudo_shards": [str(p) for p in shard_paths],
+        "cvat_dir": str(cvat_dir),
+        "summary": {
+            "mean_fg_confidence": round(
+                float(np.mean([p["mean_fg_confidence"] for p in page_reports])), 6
+            )
+            if n_pages
+            else 0.0,
+            "mean_entropy": round(float(np.mean([p["mean_entropy"] for p in page_reports])), 6)
+            if n_pages
+            else 0.0,
+            "mean_uncertain_fraction": round(
+                float(np.mean([p["uncertain_fraction"] for p in page_reports])), 6
+            )
+            if n_pages
+            else 0.0,
+            "total_timing_ms": round(sum(float(p["timing_ms"]) for p in page_reports), 2),
+        },
+        "cvat_hardest_pages": hardest_summary,
+        "pages": page_reports,
+    }
+
+    report_path = out_dir / "pseudo_report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run Noisy Student tiled ONNX pseudo-labeling and CVAT active-learning export."
+    )
+    parser.add_argument("--onnx", type=Path, required=True, help="Path to teacher ONNX model.")
+    parser.add_argument("--input", type=Path, required=True, help="Input PDF, image, or directory.")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for shards & CVAT.")
+    parser.add_argument(
+        "--multilabel",
+        action="store_true",
+        help="Use sigmoid multi-label activation (Phase 2+/v7.5+); omit for softmax (v6/v7.0).",
+    )
+    parser.add_argument(
+        "--conf-thresh",
+        type=float,
+        default=0.85,
+        help="Foreground confidence threshold (default: 0.85).",
+    )
+    parser.add_argument(
+        "--bg-conf-thresh",
+        type=float,
+        default=0.90,
+        help="Background confidence threshold (default: 0.90).",
+    )
+    parser.add_argument(
+        "--cvat-top-k",
+        type=int,
+        default=30,
+        help="Number of hardest pages to export for manual CVAT correction (default: 30).",
+    )
+    parser.add_argument("--dpi", type=int, default=200, help="PDF render DPI (default: 200).")
+    parser.add_argument("--tile-size", type=int, default=768, help="Tile size in pixels (default: 768).")
+    parser.add_argument("--overlap", type=int, default=128, help="Tile overlap in pixels (default: 128).")
+    parser.add_argument(
+        "--shard-size",
+        type=int,
+        default=200,
+        help="Max pages per WebDataset .tar shard (default: 200).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    args = parse_args(argv)
+    report = run_pseudo_labeling(
+        onnx_path=args.onnx,
+        input_path=args.input,
+        out_dir=args.out_dir,
+        multilabel=args.multilabel,
+        conf_thresh=args.conf_thresh,
+        bg_conf_thresh=args.bg_conf_thresh,
+        cvat_top_k=args.cvat_top_k,
+        dpi=args.dpi,
+        tile_size=args.tile_size,
+        overlap=args.overlap,
+        shard_size=args.shard_size,
+    )
+
+    print(
+        f"Pseudo-labeled {report['num_pages']} page(s) -> {len(report['pseudo_shards'])} shard(s) | "
+        f"mean_fg_conf={report['summary']['mean_fg_confidence']:.4f}, "
+        f"mean_entropy={report['summary']['mean_entropy']:.4f}, "
+        f"uncertain={report['summary']['mean_uncertain_fraction'] * 100:.2f}%"
+    )
+    print(f"CVAT hardest package ({len(report['cvat_hardest_pages'])} pages): {report['cvat_dir']}")
+    print(f"Report written: {Path(report['out_dir']) / 'pseudo_report.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

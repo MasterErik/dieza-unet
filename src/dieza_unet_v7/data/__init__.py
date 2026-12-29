@@ -1,4 +1,4 @@
-"""Data pipeline for dieza-unet-v7+: PDMX curation, Cyrillic XML injection, multi-label masks, scan augmentations, and WebDataset loading."""
+"""Data pipeline for dieza-unet-v7+: PDMX curation, Cyrillic XML injection, Verovio SVG rendering, multi-label masks, scan augmentations, and WebDataset loading."""
 
 from dieza_unet_v7.data.augmentations import ScanAugmentor
 from dieza_unet_v7.data.dataset import (
@@ -31,6 +31,14 @@ from dieza_unet_v7.data.pdmx_filter import (
     split_train_val_test,
     stratified_sample_pdmx,
 )
+from dieza_unet_v7.data.svg_renderer import (
+    BUNDLED_MUSIC_FONTS,
+    MUSIC_FONTS,
+    TEXT_FONT_PRESETS,
+    rasterize_svg_to_multilabel,
+    render_musicxml_to_svgs,
+    render_mxl_bytes_to_samples,
+)
 from dieza_unet_v7.data.xml_cyrillic import (
     CHORAL_REMARKS,
     CHURCH_SLAVONIC_WORDS,
@@ -43,7 +51,12 @@ from dieza_unet_v7.data.xml_cyrillic import (
     validate_choral_text,
 )
 
+# Backwards-compatible alias for Cyrillic/Church Slavonic injection
+inject_cyrillic_into_musicxml = inject_lyrics_into_musicxml
+
 __all__ = [
+    # svg_renderer
+    "BUNDLED_MUSIC_FONTS",
     # xml_cyrillic
     "CHORAL_REMARKS",
     "CHURCH_SLAVONIC_WORDS",
@@ -51,9 +64,11 @@ __all__ = [
     # pdmx_filter
     "HARD_FILTER_COLUMNS",
     "HOLDOUT_BLOCKLIST_PATTERNS",
+    "MUSIC_FONTS",
     # dataset
     "RARE_CLASS_BITMASK",
     "RUSSIAN_MODERN_WORDS",
+    "TEXT_FONT_PRESETS",
     # masks
     "V6_PRIORITY_ORDER",
     "WORD_BANKS",
@@ -73,12 +88,16 @@ __all__ = [
     "encode_multilabel_u32",
     "encode_text_ctc",
     "filter_pdmx_dataframe",
+    "inject_cyrillic_into_musicxml",
     "inject_lyrics_into_musicxml",
     "inject_mxl_file",
     "is_blocklisted_row",
     "normalize_composer_name",
     "project_u32_to_v6_u8",
+    "rasterize_svg_to_multilabel",
     "read_webdataset_shard",
+    "render_musicxml_to_svgs",
+    "render_mxl_bytes_to_samples",
     "split_train_val_test",
     "stratified_sample_pdmx",
     "validate_choral_text",
