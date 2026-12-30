@@ -1,0 +1,181 @@
+"""Tests for the shared training launcher, local runner and Vertex AI job spec builder."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from dieza_unet_v7 import launch
+
+
+def _load_script(name: str):
+    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize(
+    ("vram", "profile"),
+    [(80.0, "80gb"), (79.6, "80gb"), (64.0, "64gb"), (63.9, "64gb"), (47.5, "40gb"), (39.4, "40gb"),
+     (22.5, "24gb"), (15.0, "16gb"), (8.0, "cpu"), (0.0, "cpu")],
+)
+def test_pick_profile(vram, profile):
+    assert launch.pick_profile(vram) == profile
+
+
+def test_presets_cover_all_configs_and_keep_effective_batch():
+    configs = sorted(p.stem for p in (_REPO_ROOT / "configs").glob("*.yaml"))
+    assert configs == sorted(launch.CONFIG_PRESETS)
+    for stem, presets in launch.CONFIG_PRESETS.items():
+        assert set(presets) == set(launch.PROFILE_MIN_VRAM_GB)
+        for profile, (bs, ga) in presets.items():
+            if profile != "cpu":
+                assert bs * ga == 16, (stem, profile)
+    assert launch.preset_for("configs/v7_0_base_dropin.yaml", "64gb") == (16, 1)
+    assert launch.preset_for(Path("configs") / "v7_8_multitask_large.yaml", "80gb") == (16, 1)
+    with pytest.raises(ValueError):
+        launch.preset_for("configs/v7_0_base_dropin.yaml", "128gb")
+
+
+def test_gcs_to_fuse_and_resume(tmp_path):
+    assert launch.gcs_to_fuse("gs://bucket/runs/x") == "/gcs/bucket/runs/x"
+    assert launch.gcs_to_fuse("/local/dir") == "/local/dir"
+    assert launch.find_resume_checkpoint(tmp_path) is None
+    (tmp_path / "last.pt").write_bytes(b"x")
+    assert launch.find_resume_checkpoint(tmp_path) == tmp_path / "last.pt"
+
+
+def test_stage_and_check_shards(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for split in ("train", "val"):
+        (src / split).mkdir(parents=True)
+        (src / split / f"{split}-000000.tar").write_bytes(b"abc")
+    assert launch.stage_shards(src, dst) == {"train": 1, "val": 1, "test": 0}
+    assert launch.check_shard_dirs(dst) == {"train": 1, "val": 1}
+    with pytest.raises(FileNotFoundError):
+        launch.check_shard_dirs(dst, splits=("train", "val", "test"))
+
+
+def test_build_train_command_contains_overrides(tmp_path):
+    cmd = launch.build_train_command(
+        config="configs/v7_0_base_dropin.yaml", train_dir="d/train", val_dir="d/val", out_dir=tmp_path,
+        batch_size=16, grad_accum=1, num_workers=6, device="cuda", epochs=40, resume=tmp_path / "last.pt",
+    )
+    joined = " ".join(cmd)
+    for frag in ("--batch-size 16", "--grad-accum 1", "--num-workers 6", "--device cuda", "--epochs 40",
+                 "--resume"):
+        assert frag in joined
+    assert cmd[1].endswith("train.py")
+
+
+def test_run_training_backs_off_on_oom_and_resumes(tmp_path):
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            (tmp_path / "last.pt").write_bytes(b"ckpt")  # first epoch saved before OOM
+            return 1, "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"
+        return 0, "done"
+
+    result = launch.run_training(
+        config="configs/v7_8_multitask_large.yaml", train_dir="d/train", val_dir="d/val", out_dir=tmp_path,
+        batch_size=16, grad_accum=1, num_workers=0, runner=fake_runner,
+    )
+    assert result["returncode"] == 0
+    assert (result["batch_size"], result["grad_accum"]) == (8, 2)
+    assert "--resume" not in calls[0]
+    assert "--resume" in calls[1] and "--batch-size" in calls[1]
+    assert calls[1][calls[1].index("--batch-size") + 1] == "8"
+
+
+def test_run_training_raises_on_non_oom_failure(tmp_path):
+    with pytest.raises(RuntimeError, match="exit code 2"):
+        launch.run_training(
+            config="configs/v7_0_base_dropin.yaml", train_dir="d/train", val_dir="d/val", out_dir=tmp_path,
+            batch_size=4, grad_accum=4, num_workers=0, runner=lambda cmd: (2, "KeyError: boom"),
+        )
+
+
+def test_force_restart_ignores_checkpoint_only_once(tmp_path):
+    (tmp_path / "last.pt").write_bytes(b"ckpt")
+    calls: list[list[str]] = []
+
+    def runner(cmd):
+        calls.append(list(cmd))
+        return (1, "CUDA out of memory") if len(calls) == 1 else (0, "")
+
+    launch.run_training(
+        config="configs/v7_0_base_dropin.yaml", train_dir="d/train", val_dir="d/val", out_dir=tmp_path,
+        batch_size=4, grad_accum=4, num_workers=0, force_restart=True, runner=runner,
+    )
+    assert "--resume" not in calls[0]
+    assert "--resume" in calls[1]
+
+
+@pytest.mark.parametrize(
+    ("gpu", "machine", "accel", "profile"),
+    [
+        ("a100-40", "a2-highgpu-1g", "NVIDIA_TESLA_A100", "40gb"),
+        ("a100-80", "a2-ultragpu-1g", "NVIDIA_A100_80GB", "80gb"),
+        ("h100-80", "a3-highgpu-1g", "NVIDIA_H100_80GB", "80gb"),
+    ],
+)
+def test_vertex_job_spec(gpu, machine, accel, profile):
+    vs = _load_script("vertex_submit")
+    spec = vs.build_job_spec(
+        image="europe-west4-docker.pkg.dev/p/dieza/dieza-unet-v7:latest",
+        config="configs/v7_8_multitask_large.yaml", bucket="my-bucket", run_name="v78", gpu=gpu,
+        strategy="spot", epochs=60, export=True, extra_entry_args=["--tile-size", "1024"],
+    )
+    pool = spec["workerPoolSpecs"][0]
+    assert pool["machineSpec"] == {"machineType": machine, "acceleratorType": accel, "acceleratorCount": 1}
+    args = pool["containerSpec"]["args"]
+    assert args[args.index("--shards") + 1] == "gs://my-bucket/shards"
+    assert args[args.index("--run-dir") + 1] == "gs://my-bucket/runs/v78"
+    assert args[args.index("--profile") + 1] == profile
+    assert args[args.index("--config") + 1] == "configs/v7_8_multitask_large.yaml"
+    assert "--export" in args and args[-2:] == ["--tile-size", "1024"]
+    assert spec["scheduling"]["strategy"] == "SPOT"
+    assert spec["scheduling"]["restartJobOnWorkerRestart"] is True
+    assert spec["baseOutputDirectory"]["outputUriPrefix"] == "gs://my-bucket/vertex/v78"
+
+
+def test_vertex_strategies_and_cli_dry_run(capsys):
+    vs = _load_script("vertex_submit")
+    on_demand = vs.build_job_spec(image="img", config="configs/v7_5_multilabel_base.yaml", bucket="gs://b",
+                                  run_name="r")
+    assert "strategy" not in on_demand["scheduling"]
+    flex = vs.build_job_spec(image="img", config="configs/v7_5_multilabel_base.yaml", bucket="gs://b",
+                             run_name="r", gpu="h100-80", strategy="flex-start", max_wait_hours=1)
+    assert flex["scheduling"]["strategy"] == "FLEX_START"
+    assert flex["scheduling"]["maxWaitDuration"] == "3600s"
+    with pytest.raises(ValueError):
+        vs.build_job_spec(image="img", config="c.yaml", bucket="b", run_name="r", gpu="t4")
+
+    rc = vs.main(["submit", "--project", "p", "--bucket", "b", "--config", "configs/v7_0_base_dropin.yaml",
+                  "--gpu", "a100-80", "--strategy", "spot", "--run-name", "pytest-dry", "--dry-run",
+                  "--", "--epochs", "1"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "gcloud ai custom-jobs create" in out and "a2-ultragpu-1g" in out
+    for spec_file in (_REPO_ROOT / "runs" / "vertex").glob("pytest-dry-*.json"):
+        spec_file.unlink()
+
+
+def test_train_local_dry_run(capsys):
+    tl = _load_script("train_local")
+    rc = tl.main(["--config", "configs/v7_5_multilabel_base.yaml", "--profile", "64gb", "--dry-run",
+                  "--runs-dir", str(_REPO_ROOT / "runs" / "pytest-none")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "profile=64gb -> batch_size=16 grad_accum=1" in out

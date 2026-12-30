@@ -163,7 +163,7 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} 
 
 ---
 
-## 6. План обучения и инфраструктура на Google Colab
+## 6. План обучения и инфраструктура (локальная GPU 64 ГБ · Colab · Vertex AI)
 
 ### 6.1. Подготовка и хранение данных (без узких мест Google Drive)
 1. **Генерация датасета (PDMX → WebDataset `.tar`):**
@@ -171,33 +171,26 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} 
    - **Формат хранения:** упаковать в **WebDataset `.tar`-шарды по ~500 МБ** (`gray.png` + `mask_u32.zlib` + `meta.json` с `text_boxes` и `slur_endpoints`). `30 000` страниц ≈ **`12–18 ГБ`** на Google Drive.
    - **Старт сессии Colab:** копирование нужных `.tar`-шардов с Drive на локальный NVMe SSD `/content/data` (1–2 мин) → `DataLoader` с `num_workers=4..8` держит GPU на 95–100%.
 
-### 6.2. Разбивка этапов: бесплатный Colab → Vertex AI (кредиты Google AI Ultra)
+### 6.2. Три среды обучения
 
-**Принцип:** всё, что влезает в `T4` и переживает обрывы сессии (отладка, пробный прогон, Фаза 1 `v7.0`), — в **бесплатном Colab**; длинные и тяжёлые прогоны (`v7.5`, `v7.8-Large`, `v8.0`) — в **Vertex AI Custom Training** за счёт ежемесячных Google Cloud кредитов из подписки Google AI Ultra.
+Подробные команды: **[docs/TRAINING.md](docs/TRAINING.md)**. Общий лаунчер (пресеты по VRAM, авто-резюм, OOM back-off): `src/dieza_unet_v7/launch.py`.
 
-| # | Этап | Где | Железо | Что запускаем | Критерий перехода |
-|---|---|---|---|---|---|
-| 0 | Smoke | Бесплатный Colab | `T4` | `DATA_MODE="smoke_synthetic"` (~2 мин) | весь пайплайн до ONNX-паритета зелёный |
-| 1 | Пробный PDMX | Бесплатный Colab | `T4` | `DATA_MODE="build_pdmx_in_colab"`, `BUILD_PROFILE="trial"` (`MAX_SCORES=1000`), `v7_0` → `runs/v7_0_base_dropin_trial` | рендер без массовых ошибок, `val`/`test` непустые, loss падает, оверлеи осмысленные |
-| 2 | Полный датасет | Локальный ПК (CPU, без таймаутов) или Colab `BUILD_PROFILE="full"` | CPU | `MAX_SCORES` ≈ `8 000` (≈ `25–30k` страниц) → шарды на Drive (+ копия в GCS для Vertex) | `build_summary.json`, доли страт ≈ 25/25/25/25 |
-| 3 | Фаза 1 `v7.0` drop-in | Бесплатный Colab | `T4`, `FP16`, `batch=2 × grad_accum=8` | `DATA_MODE="drive_shards"`, `40` эпох с авто-резюмом с Drive за несколько сессий | не хуже `v6` на `sosna_eval` / `probev36` |
-| 4 | Фаза 2 `v7.5` Multi-Label | Vertex AI | `L4` (`g2-standard-8`), `BF16` | `configs/v7_5_multilabel_base.yaml` | рост `mIoU_rare` по `Slur/Tie/Dynamic/Accent` |
-| 5 | Фаза 3 `v7.8-Large` + Text Head | Vertex AI | `A100 40 ГБ` (`a2-highgpu-1g`) | `configs/v7_8_multitask_large.yaml` | `CER_text` на хоровом тексте |
-| 6 | Фаза 4 `v8.0` Noisy Student | Vertex AI | `A100` / `L4` | `configs/v8_0_realscan_large.yaml` + псевдоразметка реальных сканов | качество на отложенных реальных сканах |
+| Среда | Роль | Железо | Этапы | Точка входа |
+|---|---|---|---|---|
+| **Локальная рабочая станция** | **основное обучение** | GPU `64 ГБ` (CUDA / ROCm / XPU / MPS) | сборка полного датасета PDMX (`--build-pdmx`, ≈ `8 000` партитур, все ядра CPU); Фаза 1 `v7.0`, Фаза 2 `v7.5`; `v7.8`/`v8.0` при `8 × 2` | `scripts/train_local.py` |
+| **Google Colab (бесплатный)** | только smoke / проба | `T4 16 ГБ` | `smoke_synthetic`, `BUILD_PROFILE="trial"` — проверка свежего `main`; обучение на `T4` не планируется (`batch=2 × 8`, обрывы сессий) | `notebooks/train_colab.ipynb` |
+| **Vertex AI (кредиты Google AI Ultra)** | тяжёлые прогоны | `A100 40/80 ГБ`, `H100 80 ГБ` (1 GPU) | Фаза 3 `v7.8-Large` + Text Head, Фаза 4 `v8.0`, полные прогоны параллельно с локальной картой | `scripts/vertex_submit.py` → `scripts/vertex_entry.py` |
 
-**Почему так:** бесплатный `T4` не гарантирован, сессия ограничена по времени и рвётся при простое, фонового выполнения нет — годится для этапов, где авто-резюм с Drive спасает прогресс. Фазы 2–4 требуют `BF16` и `24–40 ГБ` VRAM и многочасовых непрерывных прогонов.
+| # | Этап | Где | Критерий перехода |
+|---|---|---|---|
+| 0 | Smoke свежего `main` | Colab или локально (`--smoke-steps`) | пайплайн до ONNX-паритета зелёный |
+| 1 | Полный датасет (`25–30k` страниц, доли 25/25/25/25) | локально | `build_summary.json`, непустые `val`/`test`, нет эталонов из блок-листа |
+| 2 | Фаза 1 `v7.0` drop-in | локально (`64gb`: `16 × 1`) | не хуже `v6` на `sosna_eval` / `probev36` |
+| 3 | Фаза 2 `v7.5` Multi-Label | локально или Vertex `a100-40` | рост `mIoU_rare` по `Slur/Tie/Dynamic/Accent` |
+| 4 | Фаза 3 `v7.8-Large` + Text Head | Vertex `a100-80` / `h100-80` (или локально `8 × 2`) | `CER_text` на хоровом тексте |
+| 5 | Фаза 4 `v8.0` Noisy Student | Vertex `a100-80` / `h100-80` | качество на отложенных реальных сканах |
 
-**Бюджет Vertex AI (ориентировочно, сверить в Google Cloud Pricing Calculator):**
-- Google AI Ultra даёт ежемесячные Google Cloud кредиты через Google Developer Program premium (по текущим данным `$40/мес` на Ultra 5x и `$100/мес` на Ultra 20x — проверить сумму на `developers.google.com/program/my-benefits`).
-- `L4` ≈ `$1/ч`, `A100 40 ГБ` ≈ `$4/ч` (on-demand, плюс наценка Vertex); Spot-VM заметно дешевле, но могут вытесняться — нужен авто-резюм с `last.pt`.
-- При оценках `3–6 ч` (`L4`) и `2–4 ч` (`A100`) на прогон каждая фаза укладывается в кредиты одного месяца.
-
-**Что нужно подготовить для Vertex AI (ещё не реализовано в репозитории):**
-1. GCP-проект с привязанным billing-аккаунтом, на который зачисляются кредиты; включить Vertex AI API.
-2. Запросить квоту GPU для custom training в выбранном регионе (`L4` / `A100`; по умолчанию у нового проекта `0`).
-3. GCS-бакет в том же регионе: `gs://<bucket>/shards/{train,val,test}` и `gs://<bucket>/runs/<config>/`. В custom job бакет монтируется как `/gcs/<bucket>/`, поэтому `scripts/train.py` работает без изменений (`--out-dir /gcs/<bucket>/runs/...`, `--resume .../last.pt`); шарды перед обучением копировать на локальный диск VM.
-4. Лаунчер `scripts/vertex_submit.py` (prebuilt PyTorch GPU-контейнер + `pip install -e .[train,data]`, выбор `machine_type` / `accelerator` / Spot, авто-`--resume`).
-5. Если в тарифе AI Ultra есть Colab compute units — Фазы 2–3 можно гонять тем же ноутбуком на Colab `L4` / `A100` без Vertex (проверить на странице benefits).
+**Бюджет Vertex AI (ориентировочно, сверить в Pricing Calculator):** кредиты AI Ultra через Google Developer Program premium (`$40/мес` Ultra 5x, `$100/мес` Ultra 20x — проверить на `developers.google.com/program/my-benefits`); `A100 40 ГБ` ≈ `$4/ч`, `A100 80 ГБ` ≈ `$5–6/ч`, `H100` ≈ `$11–13/ч` on-demand, Spot в 2–3 раза дешевле (при вытеснении job перезапускается и продолжает с `last.pt`). Нужны квоты GPU для custom training в регионе (по умолчанию `europe-west4`) и бакет в том же регионе.
 
 ### 6.3. Обязательные инженерные гейты в Colab-ноутбуке
 1. **Чекпоинтинг каждую эпоху на Google Drive:** сохранять `model`, `ema_model`, `optimizer`, `scheduler`, `scaler`, `epoch` + отдельно `best.pt` по составной метрике **`0.6 · mIoU_rare + 0.4 · (1 - CER_text)`**, где `mIoU_rare` считается строго по `Natural, Sharp, Flat, Slur, Tie, Dynamic, Accent, Stem` (не по `BG`!).

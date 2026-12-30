@@ -5,7 +5,10 @@
 1-click Google Colab link:
 **`https://colab.research.google.com/github/MasterErik/dieza-unet/blob/main/notebooks/train_colab.ipynb`**
 
-Основной универсальный GPU-ноутбук для обучения и продакшн-экспорта семейства **`dieza-unet-v7+`** (`v7.0` → `v7.5` → `v7.8` → `v8.0`):
+> [!NOTE]
+> Colab используется **только для smoke / пробных прогонов** свежего `main`. Основное обучение — на локальной GPU `64 ГБ` (`scripts/train_local.py`), тяжёлые прогоны — в Vertex AI на `A100` / `H100` (`scripts/vertex_submit.py`). См. [docs/TRAINING.md](../docs/TRAINING.md).
+
+GPU-ноутбук для проверки пайплайна и экспорта семейства **`dieza-unet-v7+`** (`v7.0` → `v7.5` → `v7.8` → `v8.0`):
 
 - **[`train_colab.ipynb`](train_colab.ipynb)** — полный сквозной цикл на Google Colab (`T4` / `L4` / `A100` / CPU fallback):
   1. **Ячейка 1 — GPU, пресеты и Google Drive:** автоопределение видеокарты (`T4`, `L4`, `A100` или CPU), вывод объёма VRAM, рекомендуемой точности (`BF16` vs `FP16`), пресетов `batch_size` / `grad_accum` и монтирование Google Drive (`/content/drive`).

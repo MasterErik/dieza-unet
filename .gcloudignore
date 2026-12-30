@@ -1,0 +1,23 @@
+# Upload only what the Vertex training image needs (see docker/vertex/Dockerfile).
+.git/
+.gitignore
+.venv/
+.venv-*/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+worktrees/
+data/
+runs/
+models/
+exports/
+checkpoints/
+notebooks/
+docs/
+tests/
+*.tar
+*.tar.gz
+*.zip
+*.pt
+*.pth
+*.onnx
