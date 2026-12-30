@@ -513,3 +513,40 @@ def test_pdmx_gate_fonts_smufl_mixed_dynamics_and_diacritics(tmp_path: pathlib.P
     assert len(res["slurs"]) >= 1
     assert res["slurs"][0].get("start_valid", True) and res["slurs"][0].get("end_valid", True)
 
+
+def test_build_shards_survives_native_renderer_crash(tmp_path: pathlib.Path):
+    """A chord degree without a value aborts Verovio natively; only that score may be lost."""
+    import prepare_pdmx
+
+    good = _build_rich_choral_musicxml(cyrillic_lyrics=False)
+    good_text = good.decode("utf-8") if isinstance(good, bytes) else good
+    harmony = (
+        "<harmony><root><root-step>C</root-step></root><kind>dominant</kind>"
+        "<degree><degree-value></degree-value><degree-alter>0</degree-alter>"
+        "<degree-type>add</degree-type></degree></harmony><note"
+    )
+    crashing = good_text.replace("<note", harmony, 1)
+    if isinstance(good, bytes):
+        crashing = crashing.encode("utf-8")
+
+    names = ["a", "crash", "b", "c"]
+    tar_gz = tmp_path / "mxl.tar.gz"
+    with tarfile.open(tar_gz, "w:gz") as tf:
+        for name in names:
+            payload = _wrap_mxl(crashing if name == "crash" else good)
+            info = tarfile.TarInfo(name=f"mxl/{name}.mxl")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    manifest = tmp_path / "manifest.csv"
+    pd.DataFrame([{"song_id": n, "mxl": f"mxl/{n}.mxl", "split": "train"} for n in names]).to_csv(
+        manifest, index=False
+    )
+
+    summary = prepare_pdmx.build_pdmx_shards(
+        manifest, tar_gz, tmp_path / "shards", max_pages_per_score=1, workers=2, cyrillic_prob=0.0
+    )
+
+    assert summary["succeeded_scores"] == 3
+    assert summary["failed_scores"] == 1
+    assert summary["errors"][0]["score_id"].startswith("crash")
+    assert "crashed" in summary["errors"][0]["error"]

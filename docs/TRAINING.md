@@ -93,7 +93,7 @@ python scripts/vertex_submit.py logs --project <project> --job <JOB_ID>
 - `--strategy`: `on-demand` (по умолчанию), `spot`, `flex-start` (ждёт свободную мощность до `--max-wait-hours`).
 - Результаты: `gs://<bucket>/runs/<run-name>/` (`last.pt`, `best.pt`, `history.jsonl`, `exports/*.onnx`). Повторный `submit` с тем же `--run-name` продолжает обучение.
 - `--dry-run` печатает spec задания (сохраняется в `runs/vertex/*.json`) и команды `gcloud` без запуска.
-- Внутри job бакет смонтирован как `/gcs/<bucket>` (Cloud Storage FUSE): шарды копируются на локальный SSD VM, а чекпоинты (`last.pt`, `history.jsonl`) и ONNX-экспорты пишутся на локальный SSD (`/tmp/dieza/run`) и синхронизируются в `gs://<bucket>/runs/<run-name>/` асинхронно через `google-cloud-storage` SDK (`best.pt` обновляется серверным `copy_blob`/`rewrite`, с обработкой `SIGTERM` и `join()` за `< 30 с` для Spot VM).
+- Внутри job бакет смонтирован как `/gcs/<bucket>` (Cloud Storage FUSE): шарды копируются на локальный SSD VM, а чекпоинты (`last.pt`, `history.jsonl`) и ONNX-экспорты пишутся на локальный SSD (`/tmp/dieza/run`) и синхронизируются в `gs://<bucket>/runs/<run-name>/` асинхронно через `google-cloud-storage` SDK (`best.pt` обновляется серверным `copy_blob`/`rewrite`; остатки для Spot grace `< 30 с` — гонка `*.upload_stage` и прямой `SIGTERM`/`SIGINT` в `vertex_entry.py` — отслеживаются в `U-19` в [trouble.md](trouble.md)).
 
 Бюджет (ориентировочно, on-demand + наценка Vertex; сверить в Pricing Calculator): `A100 40 ГБ` ≈ `$4/ч`, `A100 80 ГБ` ≈ `$5–6/ч`, `H100` ≈ `$11–13/ч`; Spot в 2–3 раза дешевле. `$100/мес` кредитов ≈ `20–25 ч` A100 40 ГБ on-demand или `50+ ч` на Spot.
 
