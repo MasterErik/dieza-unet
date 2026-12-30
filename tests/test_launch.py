@@ -251,3 +251,94 @@ def test_gcs_checkpoint_syncer_async_and_server_side_best_copy(tmp_path):
     restored = syncer.download_if_exists("last.pt", tmp_path / "restored" / "last.pt")
     assert restored is not None and restored.read_bytes() == b"weights_epoch_1"
     syncer.close(timeout_sec=5.0)
+
+
+def test_vertex_entry_spot_resume_restores_alerts_jsonl(tmp_path, monkeypatch):
+    ve = _load_script("vertex_entry")
+    shards_dir = tmp_path / "shards"
+    for split in ("train", "val"):
+        (shards_dir / split).mkdir(parents=True)
+        (shards_dir / split / f"{split}-000000.tar").write_bytes(b"tar")
+
+    prior_alert = '{"event_type":"sigterm","epoch":1,"global_step":120}\n'
+    remote_files: dict[str, bytes] = {
+        "last.pt": b"ckpt_bytes",
+        "history.jsonl": b'{"epoch":0}\n',
+        "epochs.jsonl": b'{"epoch":0,"schema_version":1}\n',
+        "steps.jsonl": b'{"global_step":50}\n',
+        "alerts.jsonl": prior_alert.encode("utf-8"),
+        "run_manifest.json": b'{"run_id":"spot_run"}\n',
+    }
+    downloaded: list[str] = []
+
+    class _FakeSyncer:
+        def __init__(self, gcs_uri: str) -> None:
+            self.gcs_uri = gcs_uri
+
+        def download_if_exists(self, rel_name: str, local_dst: Path) -> Path | None:
+            downloaded.append(rel_name)
+            if rel_name not in remote_files:
+                return None
+            local_dst.parent.mkdir(parents=True, exist_ok=True)
+            local_dst.write_bytes(remote_files[rel_name])
+            return local_dst
+
+        def upload_file(self, local_path: Path, rel_name: str | None = None) -> str:
+            return rel_name or local_path.name
+
+        def close(self, timeout_sec: float = 10.0) -> None:
+            return None
+
+    seen_alerts_before_train: list[str] = []
+
+    def _fake_run_training(**kwargs):
+        out_dir = Path(kwargs["out_dir"])
+        alerts_file = out_dir / "alerts.jsonl"
+        if alerts_file.is_file():
+            seen_alerts_before_train.append(alerts_file.read_text(encoding="utf-8"))
+        return {"returncode": 0, "batch_size": 16, "grad_accum": 1}
+
+    monkeypatch.setattr(ve, "GCSCheckpointSyncer", _FakeSyncer)
+    monkeypatch.setattr(ve, "preflight_data_package", lambda: None)
+    monkeypatch.setattr(ve, "detect_accelerator", lambda: launch.AcceleratorInfo("cuda", "A100", 80.0, True))
+    monkeypatch.setattr(ve, "run_training", _fake_run_training)
+
+    local_run_dir = tmp_path / "local_run"
+    rc = ve.main(
+        [
+            "--config",
+            "configs/v7_0_base_dropin.yaml",
+            "--shards",
+            str(shards_dir),
+            "--run-dir",
+            "gs://dieza-b/runs/spot_run",
+            "--local-run-dir",
+            str(local_run_dir),
+            "--no-stage",
+        ]
+    )
+    assert rc == 0
+    assert "alerts.jsonl" in downloaded
+    assert seen_alerts_before_train == [prior_alert]
+    assert (local_run_dir / "alerts.jsonl").read_text(encoding="utf-8") == prior_alert
+
+    # With --force-restart, prior logs including alerts.jsonl must NOT be downloaded
+    downloaded.clear()
+    fresh_dir = tmp_path / "local_fresh"
+    rc2 = ve.main(
+        [
+            "--config",
+            "configs/v7_0_base_dropin.yaml",
+            "--shards",
+            str(shards_dir),
+            "--run-dir",
+            "gs://dieza-b/runs/spot_run",
+            "--local-run-dir",
+            str(fresh_dir),
+            "--no-stage",
+            "--force-restart",
+        ]
+    )
+    assert rc2 == 0
+    assert downloaded == []
+    assert not (fresh_dir / "alerts.jsonl").exists()

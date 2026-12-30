@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 import numpy as np
@@ -823,6 +824,201 @@ def evaluate_predicted_box_ocr(
         "box_recall": recall,
         "box_f1": f1,
     }
+
+
+# Russian, Church Slavonic, and European choral diacritics (explicitly guarantees ё/й/ѣ/і/ѳ/ѵ)
+DIACRITIC_CHARS: frozenset[str] = frozenset(
+    "ёЁйЙѣѢіІѳѲѵѴѕЅєЄїЇўЎ"
+    "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØÙÚÛÜÝÞß"
+    "àáâãäåæçèéêëìíîïñòóôõöøùúûüýþÿ"
+    "ĄąĆćČčĎďĘęĚěŁłŃńŇňŘřŚśŠšŤťŮůŹźŻżŽž"
+)
+
+
+def _count_aligned_diacritics(
+    pred: str,
+    target: str,
+    diacritic_chars: AbstractSet[str],
+) -> tuple[int, int]:
+    """Align ``(pred, target)`` via Levenshtein DP backtrace and return ``(hits, total)``."""
+    total = sum(1 for ch in target if ch in diacritic_chars)
+    if total == 0:
+        return 0, 0
+    if pred == target:
+        return total, total
+    if not pred:
+        return 0, total
+
+    m, n = len(pred), len(target)
+    dp: list[list[int]] = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        dp[i][0] = i
+    for j in range(1, n + 1):
+        dp[0][j] = j
+
+    for i in range(1, m + 1):
+        pi = pred[i - 1]
+        prev_row = dp[i - 1]
+        curr_row = dp[i]
+        for j in range(1, n + 1):
+            cost = 0 if pi == target[j - 1] else 1
+            sub = prev_row[j - 1] + cost
+            ins = prev_row[j] + 1
+            dele = curr_row[j - 1] + 1
+            curr_row[j] = min(sub, ins, dele)
+
+    hits = 0
+    i, j = m, n
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and pred[i - 1] == target[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+            if target[j - 1] in diacritic_chars:
+                hits += 1
+            i -= 1
+            j -= 1
+        elif i > 0 and j > 0 and dp[i][j] == dp[i - 1][j - 1] + 1:
+            i -= 1
+            j -= 1
+        elif j > 0 and dp[i][j] == dp[i][j - 1] + 1:
+            j -= 1
+        else:
+            i -= 1
+    return hits, total
+
+
+def compute_diacritic_accuracy(
+    pred_strings: Sequence[str],
+    target_strings: Sequence[str],
+    *,
+    diacritic_chars: AbstractSet[str] = DIACRITIC_CHARS,
+    return_counts: bool = False,
+) -> float | None | dict[str, Any]:
+    """Compute Levenshtein-aligned character recall over diacritic glyphs in ``target_strings``.
+
+    Uses standard Levenshtein DP backtrace (match/sub/del/ins) per ``(pred, target)`` pair so
+    insertions or deletions earlier in a word do not falsely misalign later diacritics.
+    """
+    if len(pred_strings) != len(target_strings):
+        raise ValueError(
+            f"pred_strings ({len(pred_strings)}) and target_strings ({len(target_strings)}) must have equal length"
+        )
+
+    diacritic_hits = 0
+    diacritic_total = 0
+    for pred, target in zip(pred_strings, target_strings):
+        hits, total = _count_aligned_diacritics(str(pred), str(target), diacritic_chars)
+        diacritic_hits += hits
+        diacritic_total += total
+
+    acc: float | None = None if diacritic_total == 0 else float(diacritic_hits / diacritic_total)
+    if return_counts:
+        return {
+            "diacritic_acc": acc,
+            "diacritic_hits": int(diacritic_hits),
+            "diacritic_total": int(diacritic_total),
+        }
+    return acc
+
+
+@torch.no_grad()
+def compute_ctc_blank_ratio(
+    char_logits: torch.Tensor,
+    input_lengths: torch.Tensor | Sequence[int] | None = None,
+    *,
+    blank_id: int = 0,
+    return_counts: bool = False,
+) -> float | dict[str, Any]:
+    """Compute fraction of CTC blank timesteps from batch-first ``char_logits`` of shape ``[N, T, V]``.
+
+    When ``input_lengths`` is provided (shape ``[N]``), only timesteps ``0 <= t < min(int(length), T)``
+    are counted per row so right-padded timesteps do not distort blank collapse diagnostics.
+    """
+    if char_logits.ndim != 3:
+        raise ValueError(
+            f"Expected char_logits of shape [N, T, V], got {tuple(char_logits.shape)}"
+        )
+
+    n, t, v = int(char_logits.shape[0]), int(char_logits.shape[1]), int(char_logits.shape[2])
+    lengths_t: torch.Tensor | None = None
+    if input_lengths is not None:
+        if isinstance(input_lengths, torch.Tensor):
+            lengths_t = input_lengths.detach().to(device=char_logits.device, dtype=torch.long).reshape(-1)
+        else:
+            lengths_t = torch.tensor(
+                [int(x) for x in input_lengths],
+                device=char_logits.device,
+                dtype=torch.long,
+            ).reshape(-1)
+        if int(lengths_t.shape[0]) != n:
+            raise ValueError(
+                f"input_lengths length ({int(lengths_t.shape[0])}) != char_logits batch size ({n})"
+            )
+
+    if n == 0 or t == 0 or v == 0:
+        blank_steps = 0
+        total_steps = 0
+    else:
+        pred_ids = char_logits.detach().argmax(dim=-1)
+        is_blank = pred_ids == int(blank_id)
+        if lengths_t is not None:
+            clamped = lengths_t.clamp(min=0, max=t)
+            time_idx = torch.arange(t, device=char_logits.device, dtype=torch.long).unsqueeze(0)
+            valid_mask = time_idx < clamped.unsqueeze(1)
+            total_steps = int(valid_mask.sum().item())
+            blank_steps = int((is_blank & valid_mask).sum().item())
+        else:
+            total_steps = int(n * t)
+            blank_steps = int(is_blank.sum().item())
+
+    ratio = float(blank_steps / total_steps) if total_steps > 0 else 0.0
+    if return_counts:
+        return {
+            "ctc_blank_ratio": ratio,
+            "blank_steps": int(blank_steps),
+            "total_steps": int(total_steps),
+        }
+    return ratio
+
+
+def collect_worst_ocr_examples(
+    pred_strings: Sequence[str],
+    target_strings: Sequence[str],
+    *,
+    top_k: int = 20,
+) -> list[dict[str, Any]]:
+    """Collect the ``top_k`` highest-CER erroneous ``(pred, gt)`` OCR pairs for diagnostics."""
+    if len(pred_strings) != len(target_strings):
+        raise ValueError(
+            f"pred_strings ({len(pred_strings)}) and target_strings ({len(target_strings)}) must have equal length"
+        )
+    if top_k <= 0:
+        return []
+
+    scored: list[tuple[float, int, str, dict[str, Any]]] = []
+    for pred, gt in zip(pred_strings, target_strings):
+        pred_s = str(pred)
+        gt_s = str(gt)
+        char_edits = edit_distance(pred_s, gt_s)
+        if char_edits <= 0:
+            continue
+        len_gt = len(gt_s)
+        cer = float(char_edits / max(1, len_gt))
+        scored.append(
+            (
+                cer,
+                char_edits,
+                gt_s,
+                {
+                    "gt": gt_s,
+                    "pred": pred_s,
+                    "char_edits": int(char_edits),
+                    "len_gt": int(len_gt),
+                    "cer": round(cer, 4),
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in scored[:top_k]]
 
 
 def measure_system_tile_coverage(

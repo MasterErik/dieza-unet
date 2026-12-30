@@ -363,6 +363,7 @@ def _make_holdout_canary_callback(holdout_dir: Path, cfg: dict[str, Any]):
     rng = np.random.default_rng(17)
     palette = rng.integers(40, 235, size=(max(len(V7_CLASSES), 64), 3), dtype=np.uint8)
     palette[0] = np.array([255, 255, 255], dtype=np.uint8)
+    prev_fg_masks: dict[str, np.ndarray] = {}
 
     @torch.no_grad()
     def _canary(
@@ -378,6 +379,8 @@ def _make_holdout_canary_callback(holdout_dir: Path, cfg: dict[str, Any]):
         device = next(ema_model.parameters()).device
         ema_model.eval()
         entropies: list[float] = []
+        uncertain_fracs: list[float] = []
+        stability_ious: list[float] = []
         fg_fracs: list[float] = []
 
         for fp in scan_files:
@@ -389,32 +392,51 @@ def _make_holdout_canary_callback(holdout_dir: Path, cfg: dict[str, Any]):
             crop[:ch, :cw] = arr[y0 : y0 + ch, x0 : x0 + cw]
 
             inp = torch.from_numpy(crop)[None, None, :, :].to(device)
-            logits = ema_model(inp)["logits"][0].float().cpu()
+            raw_out = ema_model(inp)
+            raw_logits = raw_out["logits"] if isinstance(raw_out, dict) else raw_out
+            logits = raw_logits[0].float().cpu()
             if multilabel:
                 probs = torch.sigmoid(logits)
                 p = probs.clamp(1e-6, 1.0 - 1e-6)
                 ent = float(-(p * p.log() + (1.0 - p) * (1.0 - p).log()).mean().item())
                 max_fg, arg_fg = probs[1:].max(dim=0)
+                unc = float(((max_fg > 0.2) & (max_fg < 0.8)).float().mean().item())
                 cls_map = torch.where(max_fg >= 0.5, arg_fg + 1, torch.zeros_like(arg_fg)).numpy()
             else:
                 probs = torch.softmax(logits, dim=0)
                 p = probs.clamp(1e-6, 1.0)
                 ent = float(-(p * p.log()).sum(dim=0).mean().item())
+                p_fg = 1.0 - probs[0]
+                unc = float(((p_fg > 0.2) & (p_fg < 0.8)).float().mean().item())
                 cls_map = probs.argmax(dim=0).numpy()
 
+            fg = cls_map > 0
+            scan_key = fp.relative_to(holdout_dir).as_posix()
+            prev_fg = prev_fg_masks.get(scan_key)
+            if prev_fg is not None and prev_fg.shape == fg.shape:
+                inter = int(np.logical_and(fg, prev_fg).sum())
+                union = int(np.logical_or(fg, prev_fg).sum())
+                stability_ious.append(float(inter / union) if union > 0 else 1.0)
+            prev_fg_masks[scan_key] = fg.copy()
+
             entropies.append(ent)
-            fg_fracs.append(float(np.mean(cls_map > 0)))
+            uncertain_fracs.append(unc)
+            fg_fracs.append(float(np.mean(fg)))
             gray = (crop.clip(0.0, 1.0) * 255.0).astype(np.uint8)
             rgb = np.stack([gray, gray, gray], axis=-1)
             color_mask = palette[np.clip(cls_map, 0, len(palette) - 1)]
             overlay = rgb.copy()
-            fg = cls_map > 0
             overlay[fg] = (0.45 * rgb[fg] + 0.55 * color_mask[fg]).astype(np.uint8)
             Image.fromarray(np.concatenate([rgb, overlay], axis=1)).save(canary_dir / f"{fp.stem}.png")
 
+        epoch_stability_iou = (
+            round(float(np.mean(stability_ious)), 5) if stability_ious else None
+        )
         return {
             "num_scans": len(scan_files),
             "mean_entropy": round(float(np.mean(entropies)), 5),
+            "uncertain_frac": round(float(np.mean(uncertain_fracs)), 5),
+            "epoch_stability_iou": epoch_stability_iou,
             "mean_fg_fraction": round(float(np.mean(fg_fracs)), 5),
         }
 
@@ -750,6 +772,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Disable TensorBoardSink even if tensorboard is installed",
     )
+    parser.add_argument(
+        "--dvclive",
+        action="store_true",
+        help="Enable optional DVCLiveSink (scalar metrics/params only -> <out-dir>/dvclive/)",
+    )
+    parser.add_argument(
+        "--alert-webhook",
+        type=str,
+        default=None,
+        help="Optional HTTP(S) webhook URL for AlertSink (transmits scalar metrics/metadata only)",
+    )
+    parser.add_argument(
+        "--no-alerts",
+        action="store_true",
+        help="Disable AlertSink (no alerts.jsonl or webhook notifications)",
+    )
     return parser.parse_args(argv)
 
 
@@ -782,6 +820,10 @@ def main(argv: list[str] | None = None) -> int:
     def _ckpt_callback(last_path: Path, is_best: bool, epoch: int, record: dict[str, Any]) -> None:
         if syncer is not None:
             out_root = Path(args.out_dir)
+            mon_cfg = cfg.get("monitoring", {}) if isinstance(cfg.get("monitoring"), dict) else {}
+            extra_dirs: list[tuple[Path, str]] = [(out_root / "tb", "tb")]
+            if args.dvclive or bool(mon_cfg.get("dvclive", False)):
+                extra_dirs.append((out_root / "dvclive", "dvclive"))
             syncer.sync_checkpoint_async(
                 last_path,
                 is_best=is_best,
@@ -790,8 +832,9 @@ def main(argv: list[str] | None = None) -> int:
                     out_root / "run_manifest.json",
                     out_root / "epochs.jsonl",
                     out_root / "steps.jsonl",
+                    out_root / "alerts.jsonl",
                 ),
-                extra_dirs=((out_root / "tb", "tb"),),
+                extra_dirs=tuple(extra_dirs),
             )
 
     canary_cb = (
@@ -831,6 +874,9 @@ def main(argv: list[str] | None = None) -> int:
         canary_callback=canary_cb,
         mid_epoch_ckpt_every=args.mid_epoch_ckpt_every,
         enable_tensorboard=not args.no_tensorboard,
+        enable_dvclive=True if args.dvclive else None,
+        enable_alerts=False if args.no_alerts else None,
+        alert_webhook_url=args.alert_webhook,
         step_log_every=args.step_log_every,
         raw_val_every=args.raw_val_every,
         trajectories_path=args.trajectories,

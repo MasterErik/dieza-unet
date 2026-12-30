@@ -86,7 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         syncer = GCSCheckpointSyncer(args.run_dir)
         if not args.force_restart:
             restored = syncer.download_if_exists("last.pt", local_run_dir / "last.pt")
-            for log_name in ("history.jsonl", "epochs.jsonl", "steps.jsonl", "run_manifest.json"):
+            for log_name in (
+                "history.jsonl",
+                "epochs.jsonl",
+                "steps.jsonl",
+                "alerts.jsonl",
+                "run_manifest.json",
+            ):
                 syncer.download_if_exists(log_name, local_run_dir / log_name)
             if restored is not None:
                 print(f"[vertex] restored resume checkpoint from {args.run_dir}/last.pt -> {restored}", flush=True)

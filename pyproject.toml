@@ -39,6 +39,10 @@ vertex = [
 monitoring = [
     "tensorboard>=2.17",
 ]
+monitoring-full = [
+    "tensorboard>=2.17",
+    "dvclive>=3.0",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

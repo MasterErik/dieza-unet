@@ -689,14 +689,23 @@ def recompute_epoch_metrics(
     ocr_raw = raw.get("ocr")
     cer: float | None = None
     if isinstance(ocr_raw, Mapping):
-        tot_c = int(ocr_raw.get("total_chars", 0))
-        tot_w = int(ocr_raw.get("total_words", 0))
-        ch_e = int(ocr_raw.get("char_edits", 0))
-        wd_e = int(ocr_raw.get("word_edits", 0))
-        cer = float(ch_e / tot_c) if tot_c > 0 else 0.0
-        wer = float(wd_e / tot_w) if tot_w > 0 else 0.0
-        out["oracle_cer"] = cer
-        out["oracle_wer"] = wer
+        if "total_chars" in ocr_raw or "char_edits" in ocr_raw:
+            tot_c = int(ocr_raw.get("total_chars", 0))
+            tot_w = int(ocr_raw.get("total_words", 0))
+            ch_e = int(ocr_raw.get("char_edits", 0))
+            wd_e = int(ocr_raw.get("word_edits", 0))
+            cer = float(ch_e / tot_c) if tot_c > 0 else 0.0
+            wer = float(wd_e / tot_w) if tot_w > 0 else 0.0
+            out["oracle_cer"] = cer
+            out["oracle_wer"] = wer
+        dia_hits = ocr_raw.get("diacritic_hits")
+        dia_tot = ocr_raw.get("diacritic_total")
+        if dia_hits is not None and dia_tot is not None and int(dia_tot) > 0:
+            out["diacritic_acc"] = float(int(dia_hits) / int(dia_tot))
+        blk_steps = ocr_raw.get("blank_steps")
+        tot_steps = ocr_raw.get("total_steps")
+        if blk_steps is not None and tot_steps is not None and int(tot_steps) > 0:
+            out["ctc_blank_ratio"] = float(int(blk_steps) / int(tot_steps))
 
     if "miou_rare" in out:
         out["score"] = composite_checkpoint_score(

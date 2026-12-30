@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analytical monitoring report, trajectory forecasting, and ONNX baseline evaluator (Stage M2).
+"""Analytical monitoring report, trajectory forecasting, ONNX baseline evaluator, and Go-eval importer (Stage M2/M3).
 
 Usage examples:
     # 1. Generate interactive report.html + console traffic-light summary across runs/
@@ -14,6 +14,12 @@ Usage examples:
         --val-dir data/shards/val \\
         --baseline-out-dir runs/baseline_v6 \\
         --registry runs/registry.jsonl
+
+    # 4. Record Go acceptance metrics (sosna_eval, probev36, ORT parity, closed tickets) into runs/registry.jsonl
+    python scripts/monitor_report.py \\
+        --record-go-eval --run-id dieza-unet-v6 --go-phase v6 \\
+        --sosna-score 334/449 --probev36 36/36 --latency-ms 45.0 \\
+        --closed-tickets T-yo,T-slur --registry runs/registry.jsonl --no-html
 """
 
 from __future__ import annotations
@@ -161,6 +167,7 @@ def load_run_bundle(run_dir: Path) -> dict[str, Any]:
         source_kind = "manifest_only"
 
     steps = _read_jsonl(run_dir / "steps.jsonl")
+    alerts = _read_jsonl(run_dir / "alerts.jsonl")
 
     created = manifest.get("created_at_utc")
     if not created:
@@ -176,8 +183,131 @@ def load_run_bundle(run_dir: Path) -> dict[str, Any]:
         "manifest": manifest,
         "epochs": epochs,
         "steps": steps,
+        "alerts": alerts,
         "source_kind": source_kind,
     }
+
+
+# ---------------------------------------------------------------------------
+# Go Acceptance Importer (Stage M3)
+# ---------------------------------------------------------------------------
+
+
+def parse_score_or_fraction(raw: str | float) -> tuple[float, int | None, int | None]:
+    """Parse a float score (e.g. ``"0.7439"``) or integer fraction (e.g. ``"334/449"``).
+
+    Returns ``(value, passed, total)`` where ``passed`` and ``total`` are ``None`` for plain floats.
+    Raises ``ValueError`` on invalid input, non-finite numbers, or zero/negative denominator,
+    and ``TypeError`` on unsupported types (including ``bool``).
+    """
+    if isinstance(raw, bool):
+        raise TypeError(f"Boolean is not a valid score or fraction: {raw!r}")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"Score must be finite, got {raw!r}")
+        return val, None, None
+    if not isinstance(raw, str):
+        raise TypeError(f"Unsupported score/fraction type: {type(raw).__name__}")
+
+    s = raw.strip()
+    if not s:
+        raise ValueError("Empty score/fraction string")
+
+    if "/" in s:
+        parts = s.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid fraction format (expected 'passed/total'): {raw!r}")
+        try:
+            passed = int(parts[0].strip())
+            total = int(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError(f"Fraction numerator and denominator must be integers: {raw!r}") from exc
+        if total <= 0:
+            raise ValueError(f"Fraction denominator must be > 0, got {total} in {raw!r}")
+        if passed < 0:
+            raise ValueError(f"Fraction numerator must be >= 0, got {passed} in {raw!r}")
+        return float(passed) / float(total), passed, total
+
+    try:
+        val = float(s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid float score: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Score must be finite, got {raw!r}")
+    return val, None, None
+
+
+def record_go_eval_to_registry(
+    registry_path: str | Path,
+    *,
+    run_id: str,
+    sosna_score: str | float | None = None,
+    probev36_pass: int | None = None,
+    probev36_total: int | None = None,
+    probev36_ratio: float | None = None,
+    ort_max_abs_diff: float | None = None,
+    int8_miou_delta: float | None = None,
+    latency_ms: float | None = None,
+    closed_tickets: Sequence[str] | str = (),
+    phase: str | None = None,
+    change_tag: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Record Go acceptance / ONNX parity metrics into ``runs/registry.jsonl``."""
+    clean_run_id = str(run_id).strip()
+    if not clean_run_id:
+        raise ValueError("run_id must be a non-empty string")
+
+    sosna_val: float | None = None
+    sosna_passed: int | None = None
+    sosna_total: int | None = None
+    if sosna_score is not None:
+        sosna_val, sosna_passed, sosna_total = parse_score_or_fraction(sosna_score)
+
+    p36_pass_int = int(probev36_pass) if probev36_pass is not None else None
+    p36_total_int = int(probev36_total) if probev36_total is not None else None
+    if p36_total_int is not None and p36_total_int <= 0:
+        raise ValueError(f"probev36_total must be > 0, got {p36_total_int}")
+    if p36_pass_int is not None and p36_pass_int < 0:
+        raise ValueError(f"probev36_pass must be >= 0, got {p36_pass_int}")
+
+    resolved_p36_ratio: float | None = None
+    if p36_pass_int is not None and p36_total_int is not None:
+        resolved_p36_ratio = float(p36_pass_int) / float(p36_total_int)
+    elif probev36_ratio is not None:
+        f_ratio = float(probev36_ratio)
+        if not math.isfinite(f_ratio):
+            raise ValueError(f"probev36_ratio must be finite, got {probev36_ratio!r}")
+        resolved_p36_ratio = f_ratio
+
+    if isinstance(closed_tickets, str):
+        tickets_list = list(dict.fromkeys(t.strip() for t in closed_tickets.split(",") if t.strip()))
+    else:
+        tickets_list = list(dict.fromkeys(str(t).strip() for t in closed_tickets if str(t).strip()))
+
+    entry: dict[str, Any] = {
+        "kind": "go_eval",
+        "run_id": clean_run_id,
+        "phase": phase,
+        "change_tag": change_tag,
+        "sosna_score": sosna_val,
+        "probev36_pass": p36_pass_int,
+        "probev36_total": p36_total_int,
+        "probev36_ratio": resolved_p36_ratio,
+        "ort_max_abs_diff": float(ort_max_abs_diff) if ort_max_abs_diff is not None else None,
+        "int8_miou_delta": float(int8_miou_delta) if int8_miou_delta is not None else None,
+        "latency_ms": float(latency_ms) if latency_ms is not None else None,
+        "closed_tickets": tickets_list,
+        "notes": notes,
+        "recorded_at_utc": datetime.now(UTC).isoformat(),
+    }
+    if sosna_passed is not None and sosna_total is not None:
+        entry["sosna_passed"] = sosna_passed
+        entry["sosna_total"] = sosna_total
+
+    append_registry_entry(registry_path, entry)
+    return entry
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +355,62 @@ def _extract_latest_metrics_summary(
         if isinstance(val_m.get("ema_vs_raw_gap"), (int, float))
         else extract_metric_value(latest, "ema_vs_raw_gap")
     )
+
+    ocr_raw = raw_stats.get("ocr") if isinstance(raw_stats.get("ocr"), Mapping) else {}
+    oracle_cer = _pick("oracle_cer")
+    if oracle_cer is None:
+        oracle_cer = extract_metric_value(latest, "cer")
+    pred_box_cer = _pick("pred_box_cer")
+    if pred_box_cer is None and isinstance(ocr_raw, Mapping):
+        pb_tot = ocr_raw.get("pred_box_total_chars")
+        pb_ed = ocr_raw.get("pred_box_char_edits")
+        if isinstance(pb_tot, (int, float)) and pb_tot > 0 and isinstance(pb_ed, (int, float)):
+            pred_box_cer = float(pb_ed) / float(pb_tot)
+
+    box_f1 = _pick("box_f1")
+    if box_f1 is None:
+        box_f1 = _pick("pred_box_f1")
+
+    ctc_blank_ratio = _pick("ctc_blank_ratio")
+    if ctc_blank_ratio is None and isinstance(ocr_raw, Mapping):
+        ctc_tot = ocr_raw.get("ctc_total_frames") if ocr_raw.get("ctc_total_frames") is not None else ocr_raw.get("total_steps")
+        ctc_blk = ocr_raw.get("ctc_blank_frames") if ocr_raw.get("ctc_blank_frames") is not None else ocr_raw.get("blank_steps")
+        if isinstance(ctc_tot, (int, float)) and ctc_tot > 0 and isinstance(ctc_blk, (int, float)):
+            ctc_blank_ratio = float(ctc_blk) / float(ctc_tot)
+
+    diacritic_acc = _pick("diacritic_acc")
+    if diacritic_acc is None and isinstance(ocr_raw, Mapping):
+        dia_tot = ocr_raw.get("diacritic_total")
+        dia_ok = ocr_raw.get("diacritic_hits") if ocr_raw.get("diacritic_hits") is not None else ocr_raw.get("diacritic_correct")
+        if isinstance(dia_tot, (int, float)) and dia_tot > 0 and isinstance(dia_ok, (int, float)):
+            diacritic_acc = float(dia_ok) / float(dia_tot)
+
+    ocr_detector_gap: float | None = (
+        round(pred_box_cer - oracle_cer, 6)
+        if pred_box_cer is not None and oracle_cer is not None
+        else None
+    )
+
+    raw_top20: Any = latest.get("ocr_errors_top20")
+    if raw_top20 is None and isinstance(phase_m, Mapping):
+        raw_top20 = phase_m.get("ocr_errors_top20")
+    if raw_top20 is None and oracle_cer != 0.0:
+        for prev_rec in reversed(epoch_records[:-1]):
+            cand = prev_rec.get("ocr_errors_top20")
+            if cand is None and isinstance(prev_rec.get("phase_metrics"), Mapping):
+                cand = prev_rec["phase_metrics"].get("ocr_errors_top20")
+            if isinstance(cand, list):
+                raw_top20 = cand
+                break
+            prev_cer = extract_metric_value(prev_rec, "oracle_cer")
+            if prev_cer is None:
+                prev_cer = extract_metric_value(prev_rec, "cer")
+            if prev_cer == 0.0:
+                break
+    ocr_errors_top20: list[dict[str, Any]] | None = None
+    if isinstance(raw_top20, list):
+        ocr_errors_top20 = [dict(item) for item in raw_top20 if isinstance(item, Mapping)]
+
     return {
         "miou_v6_core5": _pick("miou_v6_core5"),
         "miou_v6_all23": _pick("miou_v6_all23"),
@@ -235,9 +421,14 @@ def _extract_latest_metrics_summary(
         "geom_pair_f1": _pick("geom_pair_f1"),
         "geom_offset_mae_px": _pick("geom_offset_mae_px"),
         "geom_stem_miou": _pick("geom_stem_miou"),
-        "oracle_cer": _pick("oracle_cer"),
+        "oracle_cer": oracle_cer,
         "oracle_wer": _pick("oracle_wer"),
-        "pred_box_cer": extract_metric_value(latest, "phase_metrics.pred_box_cer"),
+        "pred_box_cer": pred_box_cer,
+        "ocr_detector_gap": ocr_detector_gap,
+        "box_f1": box_f1,
+        "diacritic_acc": diacritic_acc,
+        "ctc_blank_ratio": ctc_blank_ratio,
+        "ocr_errors_top20": ocr_errors_top20,
         "score": _pick("score"),
         "raw_score": raw_score_val,
         "ema_vs_raw_gap": ema_gap_val,
@@ -250,6 +441,83 @@ def _extract_latest_metrics_summary(
         "per_stratum_miou_rare": per_stratum,
         "metric_schema_version": latest.get("metric_schema_version", 1),
     }
+
+
+def _merge_go_eval_fields(
+    latest_dst: dict[str, Any],
+    go_eval_dst: dict[str, Any],
+    reg: Mapping[str, Any],
+) -> None:
+    """Merge Go acceptance and ONNX parity fields onto target dicts (later entries win)."""
+    if reg.get("sosna_score") is not None:
+        val_s = float(reg["sosna_score"])
+        latest_dst["sosna_score"] = val_s
+        go_eval_dst["sosna_score"] = val_s
+        if reg.get("sosna_passed") is not None and reg.get("sosna_total") is not None:
+            latest_dst["sosna_passed"] = int(reg["sosna_passed"])
+            latest_dst["sosna_total"] = int(reg["sosna_total"])
+            go_eval_dst["sosna_passed"] = int(reg["sosna_passed"])
+            go_eval_dst["sosna_total"] = int(reg["sosna_total"])
+        else:
+            latest_dst.pop("sosna_passed", None)
+            latest_dst.pop("sosna_total", None)
+            go_eval_dst.pop("sosna_passed", None)
+            go_eval_dst.pop("sosna_total", None)
+    else:
+        for k in ("sosna_passed", "sosna_total"):
+            if reg.get(k) is not None:
+                val_i = int(reg[k])
+                latest_dst[k] = val_i
+                go_eval_dst[k] = val_i
+
+    if reg.get("probev36_ratio") is not None:
+        val_p = float(reg["probev36_ratio"])
+        latest_dst["probev36_ratio"] = val_p
+        go_eval_dst["probev36_ratio"] = val_p
+        if reg.get("probev36_pass") is not None and reg.get("probev36_total") is not None:
+            latest_dst["probev36_pass"] = int(reg["probev36_pass"])
+            latest_dst["probev36_total"] = int(reg["probev36_total"])
+            go_eval_dst["probev36_pass"] = int(reg["probev36_pass"])
+            go_eval_dst["probev36_total"] = int(reg["probev36_total"])
+        else:
+            latest_dst.pop("probev36_pass", None)
+            latest_dst.pop("probev36_total", None)
+            go_eval_dst.pop("probev36_pass", None)
+            go_eval_dst.pop("probev36_total", None)
+    elif reg.get("probev36_pass") is not None and reg.get("probev36_total") is not None:
+        p_pass = int(reg["probev36_pass"])
+        p_tot = int(reg["probev36_total"])
+        if p_tot > 0:
+            ratio = float(p_pass) / float(p_tot)
+            latest_dst["probev36_pass"] = p_pass
+            latest_dst["probev36_total"] = p_tot
+            latest_dst["probev36_ratio"] = ratio
+            go_eval_dst["probev36_pass"] = p_pass
+            go_eval_dst["probev36_total"] = p_tot
+            go_eval_dst["probev36_ratio"] = ratio
+
+    for float_key in ("ort_max_abs_diff", "int8_miou_delta", "latency_ms"):
+        if reg.get(float_key) is not None:
+            val_f = float(reg[float_key])
+            latest_dst[float_key] = val_f
+            go_eval_dst[float_key] = val_f
+
+    raw_tickets = reg.get("closed_tickets")
+    if isinstance(raw_tickets, Sequence) and not isinstance(raw_tickets, str):
+        tickets = list(dict.fromkeys(str(t).strip() for t in raw_tickets if str(t).strip()))
+        if tickets or "closed_tickets" not in go_eval_dst:
+            latest_dst["closed_tickets"] = tickets
+            go_eval_dst["closed_tickets"] = tickets
+    elif isinstance(raw_tickets, str) and raw_tickets.strip():
+        tickets = list(dict.fromkeys(t.strip() for t in raw_tickets.split(",") if t.strip()))
+        latest_dst["closed_tickets"] = tickets
+        go_eval_dst["closed_tickets"] = tickets
+
+    if reg.get("kind") == "go_eval":
+        if reg.get("notes") is not None:
+            go_eval_dst["notes"] = str(reg["notes"])
+        if reg.get("recorded_at_utc") is not None:
+            go_eval_dst["recorded_at_utc"] = str(reg["recorded_at_utc"])
 
 
 def analyze_runs(
@@ -270,6 +538,7 @@ def analyze_runs(
         manifest = dict(bundle.get("manifest") or {})
         epochs = list(bundle.get("epochs") or [])
         steps = list(bundle.get("steps") or [])
+        alerts = list(bundle.get("alerts") or [])
         run_id = str(bundle.get("run_id") or "unnamed")
         phase_raw = str(manifest.get("phase") or "unknown")
         resolved_phase, phase_cfg = resolve_phase_config(phase_raw, trajectories)
@@ -301,6 +570,9 @@ def analyze_runs(
         raw_score_series = []
         ema_gap_series = []
         canary_ent_series = []
+        canary_unc_series = []
+        canary_stab_series = []
+        canary_fg_series = []
 
         for r in epochs:
             if rare_classes_override is not None and isinstance(r.get("raw_stats"), Mapping):
@@ -313,6 +585,15 @@ def analyze_runs(
             raw_score_series.append(extract_metric_value(r, "raw_score"))
             ema_gap_series.append(extract_metric_value(r, "ema_vs_raw_gap"))
             canary_ent_series.append(extract_metric_value(r, "canary.mean_entropy"))
+            canary_unc_series.append(extract_metric_value(r, "canary.uncertain_frac"))
+            stab_v = extract_metric_value(r, "canary.epoch_stability_iou")
+            if stab_v is None:
+                stab_v = extract_metric_value(r, "canary.stability_iou")
+            canary_stab_series.append(stab_v)
+            fg_v = extract_metric_value(r, "canary.mean_fg_fraction")
+            if fg_v is None:
+                fg_v = extract_metric_value(r, "canary.fg_fraction")
+            canary_fg_series.append(fg_v)
 
         # Compact step telemetry series (downsample gracefully if huge)
         step_stride = max(1, len(steps) // 400) if steps else 1
@@ -364,6 +645,8 @@ def analyze_runs(
                 "planned_err": (phase_cfg or {}).get("error_reduction_plan"),
                 "e_floor": float((phase_cfg or {}).get("e_floor", e_floor_default)),
                 "latest": latest_metrics,
+                "go_eval": {},
+                "alerts": alerts,
                 "forecast": forecast,
                 "series": {
                     "epochs": ep_nums,
@@ -374,45 +657,85 @@ def analyze_runs(
                     "raw_score": raw_score_series,
                     "ema_vs_raw_gap": ema_gap_series,
                     "canary_entropy": canary_ent_series,
+                    "canary_uncertain_frac": canary_unc_series,
+                    "canary_stability_iou": canary_stab_series,
+                    "canary_fg_fraction": canary_fg_series,
                 },
                 "step_series": step_series,
             }
         )
 
-    # Merge external registry milestones not already represented by a loaded run_id
-    loaded_ids = {r["run_id"] for r in analyzed_runs}
+    # Merge registry milestones & Go-eval records onto local runs or external macro nodes (deduplicated by run_id)
+    loaded_by_id: dict[str, dict[str, Any]] = {r["run_id"]: r for r in analyzed_runs}
+    external_by_id: dict[str, dict[str, Any]] = {}
     macro_nodes: list[dict[str, Any]] = []
 
     for reg in registry_entries:
-        rid = str(reg.get("run_id") or "")
-        if rid and rid in loaded_ids:
-            # Attach optional external metrics (like sosna_score / latency_ms) onto the matching analyzed run
-            for ar in analyzed_runs:
-                if ar["run_id"] == rid:
-                    for extra_k in ("sosna_score", "latency_ms", "ort_max_abs_diff", "int8_miou_delta"):
-                        if reg.get(extra_k) is not None:
-                            ar["latest"][extra_k] = reg[extra_k]
+        rid = str(reg.get("run_id") or "").strip()
+        if rid and rid in loaded_by_id:
+            ar = loaded_by_id[rid]
+            _merge_go_eval_fields(ar["latest"], ar["go_eval"], reg)
             continue
+
         anchor = reg.get("anchor") if isinstance(reg.get("anchor"), Mapping) else {}
-        macro_nodes.append(
-            {
-                "run_id": rid or f"registry_{len(macro_nodes) + 1}",
-                "created_at_utc": str(reg.get("recorded_at_utc") or ""),
-                "phase": str(reg.get("phase") or "baseline"),
-                "change_tag": reg.get("change_tag") or reg.get("label") or "registry",
-                "change_category": reg.get("change_category") or "baseline",
-                "metric_schema_version": reg.get("metric_schema_version", 1),
-                "miou_v6_core5": anchor.get("miou_v6_core5") if anchor else reg.get("miou_v6_core5"),
-                "miou_v6_all23": anchor.get("miou_v6_all23") if anchor else reg.get("miou_v6_all23"),
-                "miou_rare": reg.get("miou_rare"),
-                "score": reg.get("score"),
-                "planned_err": None,
-                "e_floor": e_floor_default,
-                "status": "BASELINE",
-                "source": "registry",
-                "extra_metrics": dict(reg),
-            }
+        ext_id = rid or f"registry_{len(external_by_id) + 1}"
+        if ext_id in external_by_id:
+            node = external_by_id[ext_id]
+            for m_key, src_val in (
+                ("miou_v6_core5", anchor.get("miou_v6_core5") if anchor else reg.get("miou_v6_core5")),
+                ("miou_v6_all23", anchor.get("miou_v6_all23") if anchor else reg.get("miou_v6_all23")),
+                ("miou_rare", reg.get("miou_rare")),
+                ("score", reg.get("score")),
+            ):
+                if src_val is not None:
+                    node[m_key] = src_val
+            if reg.get("phase"):
+                node["phase"] = str(reg["phase"])
+            if reg.get("change_tag"):
+                node["change_tag"] = str(reg["change_tag"])
+            if reg.get("change_category"):
+                node["change_category"] = str(reg["change_category"])
+                if str(reg["change_category"]).lower() == "baseline":
+                    node["status"] = "BASELINE"
+            if not node.get("created_at_utc") and reg.get("recorded_at_utc"):
+                node["created_at_utc"] = str(reg["recorded_at_utc"])
+            _merge_go_eval_fields(node["extra_metrics"], node["go_eval"], reg)
+            continue
+
+        is_go_only = reg.get("kind") == "go_eval"
+        phase_str = str(reg.get("phase") or "baseline")
+        looks_baseline = (
+            str(reg.get("change_category") or "").lower() == "baseline"
+            or phase_str.lower() in ("v6", "baseline")
+            or "v6" in ext_id.lower()
+            or "baseline" in ext_id.lower()
         )
+        default_cat = "baseline" if (looks_baseline or not is_go_only) else "go_eval"
+        default_status = "BASELINE" if (looks_baseline or not is_go_only) else "GO_EVAL"
+
+        extra_m = dict(reg)
+        go_ev: dict[str, Any] = {}
+        _merge_go_eval_fields(extra_m, go_ev, reg)
+        node = {
+            "run_id": ext_id,
+            "created_at_utc": str(reg.get("recorded_at_utc") or ""),
+            "phase": phase_str,
+            "change_tag": reg.get("change_tag") or reg.get("label") or ("go-eval" if is_go_only else "registry"),
+            "change_category": reg.get("change_category") or default_cat,
+            "metric_schema_version": reg.get("metric_schema_version", 1),
+            "miou_v6_core5": anchor.get("miou_v6_core5") if anchor else reg.get("miou_v6_core5"),
+            "miou_v6_all23": anchor.get("miou_v6_all23") if anchor else reg.get("miou_v6_all23"),
+            "miou_rare": reg.get("miou_rare"),
+            "score": reg.get("score"),
+            "planned_err": None,
+            "e_floor": e_floor_default,
+            "status": default_status,
+            "source": "registry",
+            "go_eval": go_ev,
+            "extra_metrics": extra_m,
+        }
+        external_by_id[ext_id] = node
+        macro_nodes.append(node)
 
     for ar in analyzed_runs:
         lat = ar["latest"]
@@ -433,6 +756,7 @@ def analyze_runs(
                 "e_floor": ar.get("e_floor", e_floor_default),
                 "status": "BASELINE" if ar["is_baseline"] else (fc["status"] if fc else "NO_PHASE"),
                 "source": "run",
+                "go_eval": dict(ar.get("go_eval") or {}),
                 "extra_metrics": lat,
             }
         )
@@ -535,9 +859,61 @@ def analyze_runs(
 # ---------------------------------------------------------------------------
 
 
+def _format_go_eval_inline(meta: Mapping[str, Any] | None) -> str:
+    """Format compact single-line Go acceptance / ONNX parity metrics for console output."""
+    if not isinstance(meta, Mapping):
+        return ""
+    parts: list[str] = []
+    sosna = meta.get("sosna_score")
+    if isinstance(sosna, (int, float)) and math.isfinite(float(sosna)):
+        sp, st = meta.get("sosna_passed"), meta.get("sosna_total")
+        if sp is not None and st is not None:
+            parts.append(f"sosna={float(sosna):.4f} ({int(sp)}/{int(st)})")
+        else:
+            parts.append(f"sosna={float(sosna):.4f}")
+    p36_r = meta.get("probev36_ratio")
+    p36_p, p36_t = meta.get("probev36_pass"), meta.get("probev36_total")
+    if p36_p is not None and p36_t is not None:
+        parts.append(f"probev36={int(p36_p)}/{int(p36_t)}")
+    elif isinstance(p36_r, (int, float)) and math.isfinite(float(p36_r)):
+        parts.append(f"probev36={float(p36_r):.3f}")
+    ort_d = meta.get("ort_max_abs_diff")
+    if isinstance(ort_d, (int, float)) and math.isfinite(float(ort_d)):
+        parts.append(f"ort_diff={float(ort_d):.2e}")
+    int8_d = meta.get("int8_miou_delta")
+    if isinstance(int8_d, (int, float)) and math.isfinite(float(int8_d)):
+        parts.append(f"int8_delta={float(int8_d):+.4f}")
+    lat_ms = meta.get("latency_ms")
+    if isinstance(lat_ms, (int, float)) and math.isfinite(float(lat_ms)):
+        parts.append(f"latency={float(lat_ms):.1f}ms")
+    tickets = meta.get("closed_tickets")
+    if isinstance(tickets, Sequence) and not isinstance(tickets, str) and len(tickets) > 0:
+        parts.append("tickets=" + ",".join(str(t) for t in tickets))
+    return " ".join(parts)
+
+
+def _format_alert_brief(alert: Mapping[str, Any]) -> str:
+    """Format one alert entry from ``alerts.jsonl`` into a concise string."""
+    level = str(alert.get("severity") or alert.get("level") or "ALERT").upper()
+    event = str(
+        alert.get("event_type")
+        or alert.get("event")
+        or alert.get("kind")
+        or alert.get("status")
+        or alert.get("type")
+        or ""
+    )
+    msg = alert.get("message") or alert.get("reason") or alert.get("summary") or alert.get("text")
+    if msg is None and isinstance(alert.get("reasons"), list):
+        msg = "; ".join(str(x) for x in alert["reasons"])
+    head = f"[{level}] {event}".strip() if event else f"[{level}]"
+    return f"{head}: {msg}" if msg else head
+
+
 def format_console_summary(report: Mapping[str, Any]) -> str:
     """Format a compact ASCII/UTF-8 console table with traffic-light verdicts."""
     runs = report.get("runs") or []
+    macro = report.get("macro_timeline") or []
     lines: list[str] = []
     lines.append("=" * 108)
     lines.append("dieza-unet-v7+ Monitoring & Trajectory Forecast Summary")
@@ -547,6 +923,14 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
 
     if not runs:
         lines.append("No runs found.")
+        ext_go_lines = [
+            f"  [go-eval] {n['run_id']}: {_format_go_eval_inline(n.get('go_eval') or n.get('extra_metrics'))}"
+            for n in macro
+            if n.get("source") == "registry"
+            and _format_go_eval_inline(n.get("go_eval") or n.get("extra_metrics"))
+        ]
+        if ext_go_lines:
+            lines.extend(ext_go_lines)
         return "\n".join(lines)
 
     header = (
@@ -588,6 +972,23 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         )
         if fc and fc.get("reasons"):
             lines.append(f"    -> {'; '.join(fc['reasons'])}")
+        go_inline = _format_go_eval_inline(r.get("go_eval") or lat)
+        if go_inline:
+            lines.append(f"    [go-eval] {go_inline}")
+        run_alerts = r.get("alerts") or []
+        if run_alerts:
+            latest_alert = _format_alert_brief(run_alerts[-1])
+            lines.append(f"    [alerts] {len(run_alerts)} fired (latest: {latest_alert})")
+
+    ext_go_lines = [
+        f"Go-Eval [{n['run_id']}]: {_format_go_eval_inline(n.get('go_eval') or n.get('extra_metrics'))}"
+        for n in macro
+        if n.get("source") == "registry"
+        and _format_go_eval_inline(n.get("go_eval") or n.get("extra_metrics"))
+    ]
+    if ext_go_lines:
+        lines.append("-" * 108)
+        lines.extend(ext_go_lines)
 
     radar = report.get("readiness_radar") or {}
     if radar.get("run_id"):
@@ -624,6 +1025,7 @@ _STATUS_BADGE_STYLE: dict[str, tuple[str, str]] = {
     "RED_UNDERPERFORM": ("#fee2e2", "#991b1b"),
     "RED_DIVERGENCE": ("#fecaca", "#7f1d1d"),
     "BASELINE": ("#e2e8f0", "#334155"),
+    "GO_EVAL": ("#e0e7ff", "#3730a3"),
     "NO_PHASE": ("#f1f5f9", "#475569"),
 }
 
@@ -634,6 +1036,58 @@ def _status_badge_html(status: str) -> str:
         f'<span class="badge" style="background:{bg};color:{fg};">'
         f"{html.escape(status)}</span>"
     )
+
+
+def _go_eval_badges_html(meta: Mapping[str, Any] | None) -> str:
+    """Render compact HTML pill badges for Go-eval & ONNX parity metrics when present."""
+    if not isinstance(meta, Mapping):
+        return ""
+    pills: list[str] = []
+
+    sosna = meta.get("sosna_score")
+    if isinstance(sosna, (int, float)) and math.isfinite(float(sosna)):
+        sp, st = meta.get("sosna_passed"), meta.get("sosna_total")
+        lbl = f"sosna={float(sosna):.4f} ({int(sp)}/{int(st)})" if (sp is not None and st is not None) else f"sosna={float(sosna):.4f}"
+        cls = "badge-ok" if float(sosna) >= 0.92 else "badge-go"
+        pills.append(f"<span class='badge {cls}'>{html.escape(lbl)}</span>")
+
+    p36_p, p36_t, p36_r = meta.get("probev36_pass"), meta.get("probev36_total"), meta.get("probev36_ratio")
+    if p36_p is not None and p36_t is not None:
+        pills.append(f"<span class='badge badge-go'>probev36={int(p36_p)}/{int(p36_t)}</span>")
+    elif isinstance(p36_r, (int, float)) and math.isfinite(float(p36_r)):
+        pills.append(f"<span class='badge badge-go'>probev36={float(p36_r):.3f}</span>")
+
+    ort_d = meta.get("ort_max_abs_diff")
+    if isinstance(ort_d, (int, float)) and math.isfinite(float(ort_d)):
+        ort_cls = "badge-ok" if float(ort_d) < 1e-4 else "badge-err"
+        pills.append(f"<span class='badge {ort_cls}'>ort_diff={float(ort_d):.2e}</span>")
+
+    int8_d = meta.get("int8_miou_delta")
+    if isinstance(int8_d, (int, float)) and math.isfinite(float(int8_d)):
+        i8_cls = "badge-ok" if float(int8_d) >= -0.005 else "badge-warn"
+        pills.append(f"<span class='badge {i8_cls}'>int8_Δ={float(int8_d):+.4f}</span>")
+
+    lat_ms = meta.get("latency_ms")
+    if isinstance(lat_ms, (int, float)) and math.isfinite(float(lat_ms)):
+        pills.append(f"<span class='badge badge-go'>latency={float(lat_ms):.1f}ms</span>")
+
+    tickets = meta.get("closed_tickets")
+    if isinstance(tickets, Sequence) and not isinstance(tickets, str) and len(tickets) > 0:
+        t_str = ", ".join(str(t) for t in tickets)
+        pills.append(f"<span class='badge badge-ok'>tickets: {html.escape(t_str)}</span>")
+
+    return " ".join(pills)
+
+
+def _alert_level_badge_html(level: str) -> str:
+    lvl = level.upper()
+    if any(k in lvl for k in ("CRIT", "ERR", "RED", "FATAL")):
+        cls = "badge-err"
+    elif any(k in lvl for k in ("WARN", "YELLOW")):
+        cls = "badge-warn"
+    else:
+        cls = "badge-go"
+    return f"<span class='badge {cls}'>{html.escape(lvl)}</span>"
 
 
 def _fmt_opt(val: float | None, digits: int = 4, pct: bool = False, signed: bool = False) -> str:
@@ -699,6 +1153,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     macro_rows_html: list[str] = []
     for n in macro:
         formula_badge = " <span class='tag-warn'>Δ_formula</span>" if n.get("formula_changed") else ""
+        go_badges = _go_eval_badges_html(n.get("go_eval") or n.get("extra_metrics")) or "<span class='muted'>—</span>"
         macro_rows_html.append(
             "<tr>"
             f"<td>{n['step_idx']}</td>"
@@ -712,6 +1167,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             f"<td class='num'>{_fmt_opt(n.get('error_reduction_fact'), pct=True, signed=True)}</td>"
             f"<td class='num'>{_fmt_opt(n.get('planned_err'), pct=True)}</td>"
             f"<td class='num'>{_fmt_opt(n.get('delta_logit'), digits=3, signed=True)}</td>"
+            f"<td><div class='go-badges'>{go_badges}</div></td>"
             f"<td>{_status_badge_html(str(n.get('status') or 'NO_PHASE'))}</td>"
             "</tr>"
         )
@@ -818,10 +1274,176 @@ def render_html_report(report: Mapping[str, Any]) -> str:
                     "</div>"
                 )
 
+        # Canary Real-Scan Health chart (whenever any canary points exist)
+        ser = r.get("series") or {}
+        canary_keys = ("canary_entropy", "canary_uncertain_frac", "canary_stability_iou", "canary_fg_fraction")
+        has_canary = any(any(v is not None for v in (ser.get(k) or ())) for k in canary_keys)
+        canary_html = ""
+        if has_canary:
+            def _last_non_null(arr: Sequence[Any] | None) -> float | None:
+                if not arr:
+                    return None
+                for v in reversed(arr):
+                    if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                        return float(v)
+                return None
+
+            c_pills: list[str] = []
+            for lbl, key in (
+                ("mean_entropy", "canary_entropy"),
+                ("uncertain_frac", "canary_uncertain_frac"),
+                ("epoch_stability_iou", "canary_stability_iou"),
+                ("mean_fg_fraction", "canary_fg_fraction"),
+            ):
+                lv = _last_non_null(ser.get(key))
+                if lv is not None:
+                    c_pills.append(f"<span class='kpi-pill'><code>{lbl}</code>: <strong>{lv:.4f}</strong></span>")
+            canary_html = (
+                "<div class='subcard'>"
+                "<h4>Canary Real-Scan Health (holdout сканы без разметки)</h4>"
+                f"<div class='kpi-strip'>{''.join(c_pills)}</div>"
+                f"<div id='chart-canary-{idx}' class='plot-sm'></div>"
+                "</div>"
+            )
+
+        # OCR Diagnostics & Top-20 Worst Words subcard (whenever OCR metrics or ocr_errors_top20 exist)
+        ocr_errors = lat.get("ocr_errors_top20")
+        ocr_metric_keys = ("oracle_cer", "pred_box_cer", "ocr_detector_gap", "box_f1", "diacritic_acc", "ctc_blank_ratio")
+        has_ocr = any(lat.get(k) is not None for k in ocr_metric_keys) or (
+            isinstance(ocr_errors, list) and len(ocr_errors) > 0
+        )
+        ocr_html = ""
+        if has_ocr:
+            ocr_kpis: list[str] = []
+            for lbl, key, signed in (
+                ("oracle_cer", "oracle_cer", False),
+                ("pred_box_cer", "pred_box_cer", False),
+                ("ocr_detector_gap", "ocr_detector_gap", True),
+                ("box_f1", "box_f1", False),
+                ("diacritic_acc", "diacritic_acc", False),
+                ("ctc_blank_ratio", "ctc_blank_ratio", False),
+            ):
+                val = lat.get(key)
+                if val is not None:
+                    warn_cls = ""
+                    if key == "ocr_detector_gap" and float(val) > 0.03:
+                        warn_cls = " kpi-warn"
+                    elif key == "ctc_blank_ratio" and float(val) > 0.92:
+                        warn_cls = " kpi-err"
+                    elif key == "diacritic_acc" and float(val) < 0.99:
+                        warn_cls = " kpi-warn"
+                    ocr_kpis.append(
+                        f"<span class='kpi-pill{warn_cls}'><code>{lbl}</code>: "
+                        f"<strong>{_fmt_opt(float(val), signed=signed)}</strong></span>"
+                    )
+            err_table_html = ""
+            if isinstance(ocr_errors, list) and len(ocr_errors) > 0:
+                err_rows: list[str] = []
+                for item in ocr_errors:
+                    if not isinstance(item, Mapping):
+                        continue
+                    gt_val = item.get("gt")
+                    if gt_val is None:
+                        gt_val = item.get("target", "")
+                    pred_val = item.get("pred")
+                    if pred_val is None:
+                        pred_val = item.get("prediction", "")
+                    edits_val = item.get("edits")
+                    if edits_val is None:
+                        edits_val = item.get("char_edits")
+                    cer_val = item.get("cer")
+                    edits_txt = str(int(edits_val)) if isinstance(edits_val, (int, float)) else "—"
+                    cer_txt = _fmt_opt(float(cer_val)) if isinstance(cer_val, (int, float)) else "—"
+                    err_rows.append(
+                        "<tr>"
+                        f"<td><code>{html.escape(str(gt_val))}</code></td>"
+                        f"<td><code>{html.escape(str(pred_val))}</code></td>"
+                        f"<td class='num'>{edits_txt}</td>"
+                        f"<td class='num'>{cer_txt}</td>"
+                        "</tr>"
+                    )
+                err_table_html = (
+                    "<table class='tbl compact'>"
+                    "<thead><tr><th>GT</th><th>Pred</th><th class='num'>Edits</th><th class='num'>CER</th></tr></thead>"
+                    f"<tbody>{''.join(err_rows)}</tbody></table>"
+                )
+            ocr_html = (
+                "<div class='subcard'>"
+                "<h4>OCR Diagnostics &amp; Top-20 Worst Words</h4>"
+                f"<div class='kpi-strip'>{''.join(ocr_kpis)}</div>"
+                f"{err_table_html}"
+                "</div>"
+            )
+
+        # Alerts subcard (when alerts.jsonl is non-empty)
+        run_alerts = r.get("alerts") or []
+        alerts_html = ""
+        if run_alerts:
+            alert_rows: list[str] = []
+            for al in run_alerts:
+                if not isinstance(al, Mapping):
+                    continue
+                ts = str(
+                    al.get("timestamp_utc")
+                    or al.get("recorded_at_utc")
+                    or al.get("timestamp")
+                    or al.get("ts")
+                    or "—"
+                )
+                lvl = str(al.get("severity") or al.get("level") or "ALERT").upper()
+                ev = str(
+                    al.get("event_type")
+                    or al.get("event")
+                    or al.get("kind")
+                    or al.get("status")
+                    or al.get("type")
+                    or "—"
+                )
+                ep_v = al.get("epoch")
+                ep_disp = (
+                    ep_v + 1
+                    if isinstance(ep_v, int) and not isinstance(ep_v, bool)
+                    else ep_v
+                )
+                st_v = al.get("global_step") if al.get("global_step") is not None else al.get("step")
+                if ep_disp is not None and st_v is not None:
+                    loc = f"ep {ep_disp} / step {st_v}"
+                elif ep_disp is not None:
+                    loc = f"ep {ep_disp}"
+                elif st_v is not None:
+                    loc = f"step {st_v}"
+                else:
+                    loc = "—"
+                msg = al.get("message") or al.get("reason") or al.get("summary") or al.get("text")
+                if msg is None and isinstance(al.get("reasons"), list):
+                    msg = "; ".join(str(x) for x in al["reasons"])
+                msg_txt = html.escape(str(msg)) if msg is not None else "—"
+                alert_rows.append(
+                    "<tr>"
+                    f"<td class='muted'>{html.escape(ts)}</td>"
+                    f"<td>{_alert_level_badge_html(lvl)}</td>"
+                    f"<td><code>{html.escape(ev)}</code></td>"
+                    f"<td>{html.escape(loc)}</td>"
+                    f"<td>{msg_txt}</td>"
+                    "</tr>"
+                )
+            alerts_html = (
+                "<div class='subcard subcard-alert'>"
+                f"<h4>Alerts ({len(alert_rows)})</h4>"
+                "<table class='tbl compact'>"
+                "<thead><tr><th>Время</th><th>Уровень</th><th>Событие</th><th>Эпоха / Шаг</th><th>Сообщение</th></tr></thead>"
+                f"<tbody>{''.join(alert_rows)}</tbody></table>"
+                "</div>"
+            )
+
+        run_go_badges = _go_eval_badges_html(r.get("go_eval") or lat)
+        run_go_html = f"<div class='go-badges'>{run_go_badges}</div>" if run_go_badges else ""
+
         run_sections_html.append(
             f"<section class='card run-card' id='run-{idx}'>"
             f"<div class='run-head'><h3>{rid_esc} <span class='muted'>({html.escape(str(r['phase']))})</span></h3>"
             f"{_status_badge_html(status)}</div>"
+            f"{run_go_html}"
             f"<p class='muted'>experiment={html.escape(str(r.get('experiment') or ''))} | "
             f"git={html.escape(str(r.get('git_sha') or 'n/a'))} | "
             f"init={html.escape(str(r.get('init_mode') or 'n/a'))} | "
@@ -830,7 +1452,10 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             f"v6_all23={_fmt_opt(lat.get('miou_v6_all23'))} | "
             f"overlap_f1={_fmt_opt(lat.get('overlap_pixel_f1'))} | "
             f"ema_gap={_fmt_opt(lat.get('ema_vs_raw_gap'), signed=True)}</p>"
+            f"{alerts_html}"
             f"{charts_grid}"
+            f"{canary_html}"
+            f"{ocr_html}"
             f"{stratum_html}"
             f"{per_cls_html}"
             "</section>"
@@ -895,6 +1520,16 @@ def render_html_report(report: Mapping[str, Any]) -> str:
       display: inline-block; padding: 2px 9px; border-radius: 999px;
       font-size: 0.78rem; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
     }}
+    .badge-go {{ background: #e0e7ff; color: #3730a3; }}
+    .badge-ok {{ background: #dcfce7; color: #166534; }}
+    .badge-warn {{ background: #fef9c3; color: #854d0e; }}
+    .badge-err {{ background: #fee2e2; color: #991b1b; }}
+    .go-badges {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }}
+    .kpi-strip {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; font-size: 0.85rem; }}
+    .kpi-pill {{ background: #f1f5f9; border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; }}
+    .kpi-warn {{ background: #fef9c3; border-color: #fde047; color: #854d0e; }}
+    .kpi-err {{ background: #fee2e2; border-color: #fca5a5; color: #991b1b; }}
+    .subcard-alert {{ border-color: #fca5a5; background: #fffbfb; }}
     .tag-warn {{
       display: inline-block; background: #fef3c7; color: #92400e;
       font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; margin-left: 4px;
@@ -963,7 +1598,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
           <tr>
             <th>#</th><th>Run / Веха</th><th>Фаза</th><th>Изменение</th>
             <th class="num">v6_core5</th><th class="num">v6_all23</th><th class="num">miou_rare</th>
-            <th class="num">ERR факт</th><th class="num">ERR план</th><th class="num">Δlogit</th><th>Статус</th>
+            <th class="num">ERR факт</th><th class="num">ERR план</th><th class="num">Δlogit</th><th>Go-приёмка / ONNX</th><th>Статус</th>
           </tr>
         </thead>
         <tbody>{"".join(macro_rows_html)}</tbody>
@@ -1100,6 +1735,39 @@ window.addEventListener('DOMContentLoaded', () => {{
         {{ x: st.global_step, y: st.ema_param_delta, name: 'ema_param_delta', mode: 'lines' }}
       ];
       Plotly.newPlot(optEl, oTraces, {{ ...baseLayout, xaxis: {{ title: 'Step' }}, yaxis: {{ title: 'Ratio / Delta' }} }}, cfg);
+    }}
+
+    const canEl = document.getElementById(`chart-canary-${{idx}}`);
+    if (canEl && ser.epochs && ser.epochs.length > 0) {{
+      const mkTrace = (arr, name, opts) => {{
+        const xs = [], ys = [];
+        (arr || []).forEach((v, i) => {{
+          if (v !== null && v !== undefined) {{
+            xs.push(ser.epochs[i]);
+            ys.push(v);
+          }}
+        }});
+        return xs.length > 0 ? {{ x: xs, y: ys, name, mode: 'lines+markers', ...opts }} : null;
+      }};
+      const cTraces = [
+        mkTrace(ser.canary_entropy, 'mean_entropy', {{ line: {{ color: '#ef4444', width: 2 }} }}),
+        mkTrace(ser.canary_uncertain_frac, 'uncertain_frac', {{ line: {{ color: '#f59e0b', width: 2 }} }}),
+        mkTrace(ser.canary_stability_iou, 'epoch_stability_iou', {{ yaxis: 'y2', line: {{ color: '#16a34a', width: 2 }} }}),
+        mkTrace(ser.canary_fg_fraction, 'mean_fg_fraction', {{ line: {{ color: '#64748b', dash: 'dot' }} }})
+      ].filter(Boolean);
+      if (cTraces.length > 0) {{
+        const hasStab = cTraces.some(t => t.yaxis === 'y2');
+        const cLayout = {{
+          ...baseLayout,
+          margin: {{ t: 20, r: hasStab ? 54 : 20, b: 42, l: 52 }},
+          xaxis: {{ title: 'Epoch' }},
+          yaxis: {{ title: 'Entropy / Uncertain' }}
+        }};
+        if (hasStab) {{
+          cLayout.yaxis2 = {{ title: 'Stability IoU', overlaying: 'y', side: 'right', range: [0, 1.05] }};
+        }}
+        Plotly.newPlot(canEl, cTraces, cLayout, cfg);
+      }}
     }}
 
     const strEl = document.getElementById(`chart-stratum-${{idx}}`);
@@ -1463,8 +2131,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overlap", type=int, default=128)
     parser.add_argument("--blend", type=str, default="hann", choices=("hann", "mean"))
     parser.add_argument("--max-pages", type=int, default=None, help="Optional page cap for quick baseline checks")
-    parser.add_argument("--change-tag", type=str, default="baseline-onnx")
+    parser.add_argument("--change-tag", type=str, default=None)
     parser.add_argument("--notes", type=str, default=None)
+
+    # Go acceptance importer mode (Stage M3)
+    parser.add_argument(
+        "--record-go-eval",
+        action="store_true",
+        help="Record Go acceptance / ONNX parity metrics into registry.jsonl",
+    )
+    parser.add_argument("--run-id", type=str, default=None, help="Run identifier for --record-go-eval")
+    parser.add_argument("--go-phase", type=str, default=None, help="Optional phase label for --record-go-eval")
+    parser.add_argument(
+        "--sosna-score",
+        type=str,
+        default=None,
+        help="Sosna acceptance score as float (e.g. 0.92) or fraction (e.g. 334/449)",
+    )
+    parser.add_argument(
+        "--probev36",
+        type=str,
+        default=None,
+        help="probev36 acceptance score as fraction (e.g. 36/36) or ratio (e.g. 0.95)",
+    )
+    parser.add_argument(
+        "--ort-max-abs-diff",
+        type=float,
+        default=None,
+        help="PyTorch vs ONNX Runtime max abs diff",
+    )
+    parser.add_argument(
+        "--int8-miou-delta",
+        type=float,
+        default=None,
+        help="INT8 vs FP32 mIoU delta",
+    )
+    parser.add_argument(
+        "--latency-ms",
+        type=float,
+        default=None,
+        help="Inference / Go E2E latency in ms/page",
+    )
+    parser.add_argument(
+        "--closed-tickets",
+        type=str,
+        default=None,
+        help="Comma-separated list of closed tickets (e.g. T-yo,T-slur)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1486,6 +2199,40 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     registry_path = args.registry if args.registry is not None else (args.runs_dir / "registry.jsonl")
 
+    if args.record_go_eval:
+        if not args.run_id or not args.run_id.strip():
+            raise ValueError("--run-id is required with --record-go-eval")
+        p36_pass: int | None = None
+        p36_total: int | None = None
+        p36_ratio: float | None = None
+        if args.probev36 is not None:
+            p36_ratio, p36_pass, p36_total = parse_score_or_fraction(args.probev36)
+        tickets = (
+            [t.strip() for t in args.closed_tickets.split(",") if t.strip()]
+            if args.closed_tickets
+            else ()
+        )
+        go_entry = record_go_eval_to_registry(
+            registry_path,
+            run_id=args.run_id.strip(),
+            sosna_score=args.sosna_score,
+            probev36_pass=p36_pass,
+            probev36_total=p36_total,
+            probev36_ratio=p36_ratio,
+            ort_max_abs_diff=args.ort_max_abs_diff,
+            int8_miou_delta=args.int8_miou_delta,
+            latency_ms=args.latency_ms,
+            closed_tickets=tickets,
+            phase=args.go_phase,
+            change_tag=args.change_tag,
+            notes=args.notes,
+        )
+        brief = _format_go_eval_inline(go_entry) or "recorded"
+        phase_part = f" ({go_entry['phase']})" if go_entry.get("phase") else ""
+        print(f"[go-eval] {go_entry['run_id']}{phase_part}: {brief} -> {registry_path}", flush=True)
+        if args.out is None and args.no_html and args.json_summary is None:
+            return 0
+
     if args.eval_onnx_baseline is not None:
         if args.val_dir is None:
             raise ValueError("--val-dir is required with --eval-onnx-baseline")
@@ -1505,7 +2252,7 @@ def main(argv: list[str] | None = None) -> int:
             overlap=args.overlap,
             blend=args.blend,
             max_pages=args.max_pages,
-            change_tag=args.change_tag,
+            change_tag=args.change_tag or "baseline-onnx",
             notes=args.notes,
         )
         reg = res["registry_entry"]

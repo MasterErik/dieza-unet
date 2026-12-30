@@ -31,8 +31,11 @@ from dieza_unet_v7.training.losses import DiezaMultiTaskLoss, ctc_greedy_decode
 from dieza_unet_v7.training.metrics import (
     GeometryAccumulator,
     IoUAccumulator,
+    collect_worst_ocr_examples,
     composite_checkpoint_score,
     compute_cer_wer,
+    compute_ctc_blank_ratio,
+    compute_diacritic_accuracy,
     compute_rare_miou,
     compute_v6_all23_miou,
     compute_v6_core5_miou,
@@ -227,6 +230,9 @@ class DiezaTrainer:
         mid_epoch_ckpt_every: int = 0,
         metrics_logger: MetricsLogger | None = None,
         enable_tensorboard: bool | None = None,
+        enable_dvclive: bool | None = None,
+        alert_webhook_url: str | None = None,
+        enable_alerts: bool | None = None,
         step_log_every: int | None = None,
         raw_val_every: int | None = None,
         trajectories_path: str | Path | None = None,
@@ -296,10 +302,31 @@ class DiezaTrainer:
             if enable_tensorboard is not None
             else bool(mon_cfg.get("tensorboard", True))
         )
+        dvclive_enabled = (
+            bool(enable_dvclive)
+            if enable_dvclive is not None
+            else bool(mon_cfg.get("dvclive", False))
+        )
+        alerts_enabled = (
+            bool(enable_alerts)
+            if enable_alerts is not None
+            else bool(mon_cfg.get("alerts", True))
+        )
+        resolved_webhook_url = (
+            alert_webhook_url
+            if alert_webhook_url is not None
+            else mon_cfg.get("alert_webhook_url")
+        )
         self.metrics_logger = (
             metrics_logger
             if metrics_logger is not None
-            else MetricsLogger.create_default(self.out_dir, enable_tensorboard=tb_enabled)
+            else MetricsLogger.create_default(
+                self.out_dir,
+                enable_tensorboard=tb_enabled,
+                enable_dvclive=dvclive_enabled,
+                enable_alerts=alerts_enabled,
+                alert_webhook_url=str(resolved_webhook_url) if resolved_webhook_url is not None else None,
+            )
         )
         self.step_log_every = max(
             1,
@@ -655,6 +682,8 @@ class DiezaTrainer:
 
         pred_texts: list[str] = []
         gt_texts: list[str] = []
+        ctc_blank_steps = 0
+        ctc_total_steps = 0
 
         try:
             for step_idx, raw_batch in enumerate(self.val_loader):
@@ -756,20 +785,25 @@ class DiezaTrainer:
                         has_geom_gt=batch.get("has_geom_gt"),
                     )
 
-                batch_texts = _extract_texts(batch)
-                if (
-                    "char_logits" in outputs
-                    and outputs["char_logits"].numel() > 0
-                    and batch_texts is not None
-                    and len(batch_texts) > 0
-                ):
-                    decoded = ctc_greedy_decode(
+                if "char_logits" in outputs and outputs["char_logits"].numel() > 0:
+                    ctc_counts = compute_ctc_blank_ratio(
                         outputs["char_logits"],
                         input_lengths=outputs.get("text_input_lengths"),
+                        return_counts=True,
                     )
-                    n_cmp = min(len(decoded), len(batch_texts))
-                    pred_texts.extend(decoded[:n_cmp])
-                    gt_texts.extend(batch_texts[:n_cmp])
+                    assert isinstance(ctc_counts, dict)
+                    ctc_blank_steps += int(ctc_counts["blank_steps"])
+                    ctc_total_steps += int(ctc_counts["total_steps"])
+
+                    batch_texts = _extract_texts(batch)
+                    if batch_texts is not None and len(batch_texts) > 0:
+                        decoded = ctc_greedy_decode(
+                            outputs["char_logits"],
+                            input_lengths=outputs.get("text_input_lengths"),
+                        )
+                        n_cmp = min(len(decoded), len(batch_texts))
+                        pred_texts.extend(decoded[:n_cmp])
+                        gt_texts.extend(batch_texts[:n_cmp])
         finally:
             if was_training:
                 eval_model.train()
@@ -796,18 +830,43 @@ class DiezaTrainer:
 
         cer: float | None = None
         wer: float | None = None
+        ctc_blank_ratio: float | None = (
+            float(ctc_blank_steps / ctc_total_steps) if ctc_total_steps > 0 else None
+        )
+        diacritic_acc: float | None = None
+        ocr_errors_top20: list[dict[str, Any]] | None = None
         ocr_raw: dict[str, int] | None = None
         if gt_texts:
             ocr_metrics = compute_cer_wer(pred_texts, gt_texts, return_counts=True)
             cer = float(ocr_metrics["cer"])
             wer = float(ocr_metrics["wer"])
+            diacritic_stats = compute_diacritic_accuracy(
+                pred_texts,
+                gt_texts,
+                return_counts=True,
+            )
+            assert isinstance(diacritic_stats, dict)
+            diacritic_acc = (
+                float(diacritic_stats["diacritic_acc"])
+                if diacritic_stats["diacritic_acc"] is not None
+                else None
+            )
+            ocr_errors_top20 = collect_worst_ocr_examples(pred_texts, gt_texts, top_k=20)
             ocr_raw = {
                 "char_edits": int(ocr_metrics["char_edits"]),
                 "total_chars": int(ocr_metrics["total_chars"]),
                 "word_edits": int(ocr_metrics["word_edits"]),
                 "total_words": int(ocr_metrics["total_words"]),
                 "num_boxes": len(gt_texts),
+                "diacritic_hits": int(diacritic_stats["diacritic_hits"]),
+                "diacritic_total": int(diacritic_stats["diacritic_total"]),
             }
+
+        if ctc_total_steps > 0:
+            if ocr_raw is None:
+                ocr_raw = {}
+            ocr_raw["blank_steps"] = int(ctc_blank_steps)
+            ocr_raw["total_steps"] = int(ctc_total_steps)
 
         score = composite_checkpoint_score(miou_rare, cer)
         denom = max(1, num_batches)
@@ -838,6 +897,9 @@ class DiezaTrainer:
             "raw_stats": raw_stats,
             "cer": cer,
             "wer": wer,
+            "ctc_blank_ratio": ctc_blank_ratio,
+            "diacritic_acc": diacritic_acc,
+            "ocr_errors_top20": ocr_errors_top20,
             "score": score,
             **geom_summary,
         }
@@ -1055,8 +1117,18 @@ class DiezaTrainer:
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
 
+        stop_notified = False
+        last_epoch = self.start_epoch
         for epoch in range(self.start_epoch, total_epochs):
+            last_epoch = epoch
             if self._stop_requested:
+                if not stop_notified:
+                    self.metrics_logger.notify_event(
+                        "sigterm",
+                        "Training interrupted by stop signal (SIGTERM/SIGINT)",
+                        {"epoch": epoch, "global_step": self.global_step},
+                    )
+                    stop_notified = True
                 break
 
             ds = getattr(self.train_loader, "dataset", None)
@@ -1068,6 +1140,13 @@ class DiezaTrainer:
 
             train_metrics = self.train_epoch(epoch, max_steps=max_train_steps)
             if self._stop_requested:
+                if not stop_notified:
+                    self.metrics_logger.notify_event(
+                        "sigterm",
+                        "Training interrupted by stop signal (SIGTERM/SIGINT)",
+                        {"epoch": epoch, "global_step": self.global_step},
+                    )
+                    stop_notified = True
                 # Emergency checkpoint on SIGTERM mid-epoch: save epoch-1 so next resume doesn't skip this epoch
                 self.metrics_logger.flush()
                 last_path = self.save_checkpoint(
@@ -1121,6 +1200,8 @@ class DiezaTrainer:
                 "per_stratum_miou_rare": val_metrics["per_stratum_miou_rare"],
                 "cer": val_metrics["cer"],
                 "wer": val_metrics["wer"],
+                "ctc_blank_ratio": val_metrics["ctc_blank_ratio"],
+                "diacritic_acc": val_metrics["diacritic_acc"],
                 "score": val_metrics["score"],
                 "raw_score": raw_score,
                 "ema_vs_raw_gap": ema_vs_raw_gap,
@@ -1168,10 +1249,13 @@ class DiezaTrainer:
                     "per_stratum_counts": val_metrics["per_stratum_counts"],
                     "oracle_cer": val_metrics["cer"],
                     "oracle_wer": val_metrics["wer"],
+                    "diacritic_acc": val_metrics["diacritic_acc"],
+                    "ctc_blank_ratio": val_metrics["ctc_blank_ratio"],
                     **geom_present,
                 },
                 "class_ious": val_metrics["class_ious"],
                 "raw_stats": val_metrics["raw_stats"],
+                "ocr_errors_top20": val_metrics["ocr_errors_top20"],
                 "canary": canary_info,
             }
             self.epoch_records.append(epoch_record)
@@ -1227,6 +1311,13 @@ class DiezaTrainer:
 
             if self.visual_callback is not None and ((epoch + 1) % self.visual_every == 0):
                 self.visual_callback(self.ema.module, epoch, self.out_dir, val_metrics)
+
+        if self._stop_requested and not stop_notified:
+            self.metrics_logger.notify_event(
+                "sigterm",
+                "Training interrupted by stop signal (SIGTERM/SIGINT)",
+                {"epoch": last_epoch, "global_step": self.global_step},
+            )
 
         self.metrics_logger.flush()
         return {
