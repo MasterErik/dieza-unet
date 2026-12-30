@@ -242,7 +242,7 @@ def compute_cer_wer(
 
 
 def composite_checkpoint_score(miou_rare: float, cer_text: float | None = None) -> float:
-    """Checkpoint selection metric per DIEZA_UNET_V7_PLAN.md.
+    """Checkpoint selection metric per docs/DIEZA_UNET_V7_PLAN.md.
 
     When text head is active (cer_text is not None):
         0.6 * miou_rare + 0.4 * (1.0 - cer_text)

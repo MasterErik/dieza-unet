@@ -1,6 +1,6 @@
 """PDMX metadata filtering, stratified sampling, and leak-free train/val/test splitting.
 
-Implements the dataset curation protocol from DIEZA_UNET_V7_PLAN.md:
+Implements the dataset curation protocol from docs/DIEZA_UNET_V7_PLAN.md:
 1. Hard quality & license filters:
    - subset:no_license_conflict == True
    - subset:all_valid == True (or real PDMX.csv column subset:valid_mxl_pdf == True)
