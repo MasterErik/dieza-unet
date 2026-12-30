@@ -643,11 +643,9 @@ class GeometryAccumulator:
 
         err_start = (logits_f32[:, 2:4] - targets_f32[:, 2:4]).abs() * start_m.expand_as(logits_f32[:, 2:4])
         err_end = (logits_f32[:, 4:6] - targets_f32[:, 4:6]).abs() * end_m.expand_as(logits_f32[:, 4:6])
-        mask_sum = int(
-            round(
-                float(
-                    (start_m.expand_as(logits_f32[:, 2:4]).sum() + end_m.expand_as(logits_f32[:, 4:6]).sum()).item()
-                )
+        mask_sum = round(
+            float(
+                (start_m.expand_as(logits_f32[:, 2:4]).sum() + end_m.expand_as(logits_f32[:, 4:6]).sum()).item()
             )
         )
         if mask_sum > 0:

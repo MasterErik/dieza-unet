@@ -20,19 +20,18 @@
 | Архитектура и лоссы | 0 | 4 | 4 | 8 |
 | Head 2 (Геометрия лиг и штилей) | 0 | 0 | 3 | 3 |
 | Head 3 (Встроенный OCR) | 0 | 2 | 1 | 3 |
-| Обучение, инфраструктура и Фаза 4 | 1 | 5 | 3 | 9 |
+| Обучение, инфраструктура и Фаза 4 | 0 | 5 | 4 | 9 |
 | Экспорт, квантизация и сшивка тайлов | 0 | 2 | 0 | 2 |
 | Интеграция Go (`dieza-omr`) | 1 | 0 | 0 | 1 |
-| **Итого** | **3** | **19** | **16** | **38** |
+| **Итого** | **2** | **19** | **17** | **38** |
 
 ### Сводка по ID
 
 Маркеры: `[ ]` ОТКРЫТО, `[~]` ЧАСТИЧНО, `[x]` ИСПРАВЛЕНО.
 
-**Открытые (3):**
+**Открытые (2):**
 - [ ] **U-28** *(HIGH / PDMX)* — Включение `header/footer: auto` создаёт неразмеченные `pgHead`-чернила и логотип `footer.svg` при `adjustPageHeight=False` (намеренно держится `header="none", footer="none"` до реализации парсера `pgHead`/`pgFoot`)
 - [ ] **U-23** *(Go Фаза 1b)* — В `dieza-omr/go/internal/ml/segment.go:259` `if c < 1 { c = 1 }` и пустые тайлы `+= 1` без окна сломают 2D-окно Ханна (отдельный PR в соседнем репозитории `dieza-omr` по подтверждению пользователя)
-- [ ] **U-32** *(LOW / Lint)* — `ruff` `RUF046` в `src/dieza_unet_v7/training/metrics.py:646` (перенесено из `check-plan`): лишний `int(...)` вокруг `round(...)`
 
 **Частично устранённые — остатки аудита `82ab433` (19):**
 - [~] **U-01** *(PDMX / v7.0, M1/L4)* — Шрифты и `font_dirs` добавлены, но `fail_on_empty_text` обходится `<use>`-глифами `Dynamic`; `assets/fonts` не упакованы для non-editable установок
@@ -55,7 +54,7 @@
 - [~] **U-30** *(MEDIUM / v7.5, M6)* — Прямой Sigmoid `fp`/`fn` добавлен, но 3D softmax откатывается на `fp32` вычитание на MPS (`2.95e-3`) и аллоцирует `0.84–1.69 GiB` `float64` на CPU/CUDA
 - [~] **U-31** *(MEDIUM / v7.0, L1)* — Intel `XPU` `BF16` добавлен в `trainer.py`, но отсутствует проверка `torch.xpu.is_bf16_supported()`
 
-**Устранённые полностью (16: 10 из аудита `82ab433` + 6 исторических `U-F01`…`U-F06`):**
+**Устранённые полностью (17: 11 из аудита `82ab433`/`check-plan` + 6 исторических `U-F01`…`U-F06`):**
 - [x] **U-03** *(PDMX)* — Fail-fast валидация SMuFL-шрифтов Verovio, `["Leipzig", "Bravura"]` в конфигах, `scale ∈ [75, 125]` и `spacingSystem` (`L4`: зажать `scale` до `[75, 125]` вместо `max(10, ...)`)
 - [x] **U-05** *(v7.0)* — Детерминированная валидация в `ChoralOmrDataset` без `_call_counter`, `'Text'` в `RARE_CROP_CLASSES`, удалён устаревший `TarShardOMRDataset` из `scripts/train.py`
 - [x] **U-07** *(PDMX / v7.8)* — Расширенная оценка ширины кириллических боксов, `TextDiacritic` по объединению `Text | Dynamic | BarNumber` без прямоугольного fallback (включая `prepare_pdmx.py`)
@@ -66,6 +65,7 @@
 - [x] **U-14** *(v7.5)* — Добавлен `stem_pos_weight = 15.0` и полный гейтинг `GeometryHeadLoss` по `has_geom_gt`
 - [x] **U-16** *(v7.8)* — `roi_align` выполняется строго в `float32` внутри `autocast(enabled=False)`; `op_block_list=["RoiAlign"]` в FP16-конвертации
 - [x] **U-26** *(CRITICAL / Vertex AI)* — Добавлен `google-cloud-storage>=2.16` (extra `vertex`) в `pyproject.toml` и `docker/vertex/Dockerfile` с build-time проверкой импорта
+- [x] **U-32** *(LOW / Lint)* — Убран лишний `int(...)` вокруг `round(...)` в `src/dieza_unet_v7/training/metrics.py:646` (`ruff` `RUF046`)
 - [x] **U-F01** — Противоречие в плане между `LayerNorm2d` и `StripConvNeXtBlock.fuse()` (замер ORT CPU: `2.81×–3.40×` замедление → `fuse()` удалён из плана, `5da41ee`)
 - [x] **U-F02** — Падение `IoUAccumulator` на Apple MPS из-за отсутствия `float64` на устройстве (`19991a8`)
 - [x] **U-F03** — Потеря ~3.8% чернил классов `24..30` при проекции `32 → 24`, неполный holdout-blocklist и перекос страт PDMX (`cfc3ce7`)
@@ -95,17 +95,6 @@
 - **Суть проблемы:** На краях и углах страницы 2D-окно Ханна (`floor = 1e-3`) даёт суммарный вес `cnt[p] < 1.0`; кламп `if c < 1 { c = 1 }` подавляет вероятности на полях. Кроме того, пустые тайлы (`dark < 0.2%`) прибавляют `acc[0] += 1; cnt += 1` без окна и перебивают соседние непустые тайлы в зоне перекрытия.
 - **Как решаем:** В Фазе 1b (отдельный PR в `dieza-omr` после честного A/B-замера `v7.0` в режиме `mean`) умножать на 2D-окно Ханна **все** тайлы (включая пустые) и заменить `if c < 1 { c = 1 }` на `if c < 1e-8 { c = 1e-8 }`, проверив прирост от Ханна отдельно на **обеих** моделях (`v6` и `v7.0`).
 - **Блокирует фазу:** `Фаза 1b` (Go)
-- **Статус:** `ОТКРЫТО`
-
----
-
-### Обучение и валидация
-
-#### U-32 — `ruff` `RUF046` в `src/dieza_unet_v7/training/metrics.py:646` после переноса `check-plan`
-- **Где найдено:** `src/dieza_unet_v7/training/metrics.py:646` (`GeometryAccumulator.update`)
-- **Суть проблемы:** `mask_sum = int(round(float(...)))` вызывает `RUF046: Value being cast to 'int' is already an integer` (`round(float)` в Python 3 уже возвращает `int`).
-- **Как решаем:** Убрать внешний вызов `int(...)`, оставив `mask_sum = round(...)`.
-- **Блокирует фазу:** нет (гигиена CI / `ruff check`)
 - **Статус:** `ОТКРЫТО`
 
 ---
@@ -352,6 +341,12 @@
 - **Где найдено:** `docker/vertex/Dockerfile`, `pyproject.toml`
 - **Как решено (`82ab433`):** В `pyproject.toml` добавлен extra `vertex = ["google-cloud-storage>=2.16"]`; `docker/vertex/Dockerfile` ставит `.[train,data,vertex]` и проверяет импорт `google.cloud.storage` и `resolve_font_dirs()` на этапе сборки.
 - **Проверка:** Проверка `pyproject.toml`, `docker/vertex/Dockerfile` и юнит-теста `GCSCheckpointSyncer` (`tests/test_launch.py`).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-32 — `ruff` `RUF046` в `src/dieza_unet_v7/training/metrics.py:646` после переноса `check-plan`
+- **Где найдено:** `src/dieza_unet_v7/training/metrics.py:646` (`GeometryAccumulator.update`)
+- **Как решено:** Убран лишний внешний вызов `int(...)` вокруг `round(float(...))` (ветка `reserch` поверх `fcc1c9f`).
+- **Проверка:** `ruff check src scripts tests` (`All checks passed!`) и `pytest tests/test_training.py`.
 - **Статус:** `ИСПРАВЛЕНО`
 
 ---
