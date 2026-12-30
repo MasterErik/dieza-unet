@@ -6,6 +6,7 @@ import io
 import json
 import pathlib
 import tarfile
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -17,7 +18,7 @@ from dieza_unet_v7.constants import (
     CHAR_TO_ID,
     CTC_BLANK,
     ID_TO_CHAR,
-    RARE_TRACKED_CLASSES,
+    RARE_CROP_CLASSES,
     TARGET_INTERLINE,
     TEXT_UNK,
     V7_CLASSES,
@@ -32,9 +33,9 @@ from dieza_unet_v7.data.masks import (
     project_u32_to_v6_u8,
 )
 
-# Precomputed uint32 bitmask covering all RARE_TRACKED_CLASSES
+# Precomputed uint32 bitmask covering RARE_CROP_CLASSES (includes Text so ordinary syllables are sampled, U-05)
 RARE_CLASS_BITMASK: np.uint32 = np.uint32(
-    sum(1 << V7_CLASSES.index(name) for name in RARE_TRACKED_CLASSES)
+    sum(1 << V7_CLASSES.index(name) for name in RARE_CROP_CLASSES)
 )
 
 
@@ -45,16 +46,23 @@ def encode_text_ctc(text: str) -> list[int]:
 
 
 def decode_text_ctc(token_ids: Sequence[int]) -> str:
-    """Greedy CTC collapse: merge consecutive repeats and strip CTC blank (id 0)."""
+    """Greedy CTC collapse: merge consecutive repeats and strip CTC blank (id 0).
+
+    Maps TEXT_UNK to single-character U+FFFD (never 5-char '<unk>', U-17).
+    """
     blank_id = CHAR_TO_ID[CTC_BLANK]
+    unk_id = CHAR_TO_ID[TEXT_UNK]
     out: list[str] = []
     prev = -1
     for tid in token_ids:
         t = int(tid)
         if t != prev and t != blank_id:
-            ch = ID_TO_CHAR.get(t, "")
-            if ch != CTC_BLANK:
-                out.append(ch)
+            if t == unk_id:
+                out.append("\ufffd")
+            else:
+                ch = ID_TO_CHAR.get(t, "")
+                if ch != CTC_BLANK:
+                    out.append(ch)
         prev = t
     return "".join(out)
 
@@ -114,6 +122,20 @@ def write_webdataset_shard(
                 Image.fromarray(stem_dir, mode="L").save(sbuf, format="PNG")
                 _add_tar_bytes(tf, f"{key}.stem_dir.png", sbuf.getvalue())
 
+            # Optional Phase 4 confidence mask (valid_mask.png: 255 = confident, 0 = uncertain/masked)
+            vm = sample.get("valid_mask")
+            if vm is None:
+                vm = sample.get("confidence_weight")
+            if vm is not None:
+                vm_arr = np.asarray(vm)
+                if vm_arr.dtype != np.uint8:
+                    vm_u8 = np.clip(np.rint(vm_arr.astype(np.float32) * 255.0), 0.0, 255.0).astype(np.uint8)
+                else:
+                    vm_u8 = vm_arr
+                vbuf = io.BytesIO()
+                Image.fromarray(vm_u8, mode="L").save(vbuf, format="PNG")
+                _add_tar_bytes(tf, f"{key}.valid_mask.png", vbuf.getvalue())
+
             # Assemble metadata JSON
             meta = dict(sample.get("meta") or {})
             meta["height"] = int(h)
@@ -143,7 +165,7 @@ def write_webdataset_shard(
 def _split_wds_member_name(name: str) -> tuple[str, str]:
     """Split '000001.mask.u32.zlib' -> ('000001', 'mask.u32.zlib')."""
     base = name.rsplit("/", 1)[-1]
-    for suffix in (".gray.png", ".mask.u32.zlib", ".meta.json", ".stem_dir.png"):
+    for suffix in (".gray.png", ".mask.u32.zlib", ".meta.json", ".stem_dir.png", ".valid_mask.png"):
         if base.endswith(suffix):
             return base[: -len(suffix)], suffix[1:]
     if "." in base:
@@ -189,6 +211,13 @@ def read_webdataset_shard(tar_path: str | pathlib.Path) -> list[dict]:
             stem_up_mask = ((stem_dir & np.uint8(1)) != 0).astype(np.uint8)
             stem_down_mask = ((stem_dir & np.uint8(2)) != 0).astype(np.uint8)
 
+        valid_mask = None
+        if "valid_mask.png" in parts:
+            valid_mask = (
+                np.asarray(Image.open(io.BytesIO(parts["valid_mask.png"])).convert("L"), dtype=np.float32)
+                / 255.0
+            )
+
         samples.append(
             {
                 "key": key,
@@ -197,6 +226,7 @@ def read_webdataset_shard(tar_path: str | pathlib.Path) -> list[dict]:
                 "meta": meta,
                 "stem_up_mask": stem_up_mask,
                 "stem_down_mask": stem_down_mask,
+                "valid_mask": valid_mask,
             }
         )
 
@@ -226,6 +256,8 @@ class ChoralOmrDataset(Dataset):
         text_top_pad_il: float = 0.45,
         geom_sigma: float = 3.0,
         augmentor: ScanAugmentor | None = None,
+        crops_per_page: int = 1,
+        page_cache_size: int = 4,
     ) -> None:
         super().__init__()
         if isinstance(tar_paths, (str, pathlib.Path)):
@@ -243,6 +275,9 @@ class ChoralOmrDataset(Dataset):
         self.text_top_pad_il = float(text_top_pad_il)
         self.geom_sigma = float(geom_sigma)
         self.augmentor = augmentor if augmentor is not None else ScanAugmentor()
+        self.crops_per_page = max(1, int(crops_per_page))
+        self.page_cache_size = max(0, int(page_cache_size))
+        self._page_cache: OrderedDict[int, dict] = OrderedDict()
 
         # Index member byte offsets across all tar shards for O(1) random access
         self._index: list[tuple[pathlib.Path, str, dict[str, tuple[int, int]]]] = []
@@ -266,10 +301,14 @@ class ChoralOmrDataset(Dataset):
         self._call_counter = 0
 
     def __len__(self) -> int:
-        return len(self._index)
+        return len(self._index) * self.crops_per_page
 
-    def _load_raw_sample(self, idx: int) -> dict:
-        tar_path, key, entries = self._index[idx]
+    def _load_raw_sample(self, page_idx: int) -> dict:
+        if self.page_cache_size > 0 and page_idx in self._page_cache:
+            self._page_cache.move_to_end(page_idx)
+            return self._page_cache[page_idx]
+
+        tar_path, key, entries = self._index[page_idx]
         with open(tar_path, "rb") as fh:
             def _read(ext: str) -> bytes:
                 offset, size = entries[ext]
@@ -280,6 +319,7 @@ class ChoralOmrDataset(Dataset):
             mask_bytes = _read("mask.u32.zlib")
             meta_bytes = _read("meta.json")
             stem_bytes = _read("stem_dir.png") if "stem_dir.png" in entries else None
+            valid_bytes = _read("valid_mask.png") if "valid_mask.png" in entries else None
 
         img = np.asarray(Image.open(io.BytesIO(img_bytes)).convert("L"), dtype=np.uint8)
         meta = json.loads(meta_bytes.decode("utf-8"))
@@ -294,14 +334,26 @@ class ChoralOmrDataset(Dataset):
             stem_up_mask = ((stem_dir & np.uint8(1)) != 0).astype(np.uint8)
             stem_down_mask = ((stem_dir & np.uint8(2)) != 0).astype(np.uint8)
 
-        return {
+        valid_mask = None
+        if valid_bytes is not None:
+            valid_mask = (
+                np.asarray(Image.open(io.BytesIO(valid_bytes)).convert("L"), dtype=np.float32) / 255.0
+            )
+
+        loaded = {
             "key": key,
             "image": img,
             "mask_u32": mask_u32,
             "meta": meta,
             "stem_up_mask": stem_up_mask,
             "stem_down_mask": stem_down_mask,
+            "valid_mask": valid_mask,
         }
+        if self.page_cache_size > 0:
+            self._page_cache[page_idx] = loaded
+            while len(self._page_cache) > self.page_cache_size:
+                self._page_cache.popitem(last=False)
+        return loaded
 
     def _choose_crop_origin(
         self,
@@ -412,16 +464,28 @@ class ChoralOmrDataset(Dataset):
     ) -> list[dict]:
         ts = float(self.tile_size)
         out: list[dict] = []
+        coord_keys = (
+            "start",
+            "end",
+            "start_note",
+            "end_note",
+            "start_target",
+            "end_target",
+            "start_xy",
+            "end_xy",
+            "target_start_xy",
+            "target_end_xy",
+        )
         for s in slurs_raw:
             shifted: dict = {}
             for k, v in s.items():
-                if k in ("start", "end", "start_note", "end_note", "start_target", "end_target") and v is not None:
+                if k in coord_keys and v is not None:
                     shifted[k] = [float(v[0]) - x0, float(v[1]) - y0]
                 else:
                     shifted[k] = v
 
             in_bounds = False
-            for ep_key in ("start", "end"):
+            for ep_key in ("start", "end", "start_xy", "end_xy"):
                 if ep_key in shifted and shifted[ep_key] is not None:
                     px, py = shifted[ep_key]
                     if 0.0 <= px < ts and 0.0 <= py < ts:
@@ -431,19 +495,44 @@ class ChoralOmrDataset(Dataset):
         return out
 
     def __getitem__(self, idx: int) -> dict:
-        sample = self._load_raw_sample(idx)
-        self._call_counter += 1
-        # Deterministic yet varying per-access RNG (worker-safe)
-        rng = np.random.default_rng(self.seed + idx * 100_003 + self._call_counter * 1_009)
+        page_idx = idx // self.crops_per_page
+        crop_slot = idx % self.crops_per_page
+        sample = self._load_raw_sample(page_idx)
+
+        if self.augment:
+            self._call_counter += 1
+            rng = np.random.default_rng(self.seed + idx * 100_003 + self._call_counter * 1_009)
+        else:
+            # Strictly deterministic validation cropping across epochs (no _call_counter drift, U-05)
+            rng = np.random.default_rng(self.seed + page_idx * 100_003 + crop_slot * 7_919)
 
         img = sample["image"]
         mask_u32 = sample["mask_u32"]
         meta = sample["meta"]
         su = sample["stem_up_mask"]
         sd = sample["stem_down_mask"]
+        valid_mask = sample.get("valid_mask")
 
-        y0, x0 = self._choose_crop_origin(mask_u32, rng)
+        if self.augment or self.rare_crop_prob > 0.0:
+            y0, x0 = self._choose_crop_origin(mask_u32, rng)
+        else:
+            # Deterministic fixed grid/center crop for validation (rare_crop_prob == 0.0)
+            h, w = mask_u32.shape
+            max_y = max(0, h - self.tile_size)
+            max_x = max(0, w - self.tile_size)
+            if self.crops_per_page == 1:
+                y0, x0 = max_y // 2, max_x // 2
+            else:
+                y0, x0 = self._choose_crop_origin(mask_u32, rng)
+
         tile_img, tile_mask, tile_su, tile_sd = self._crop_and_pad(img, mask_u32, su, sd, y0, x0)
+        tile_conf = None
+        if valid_mask is not None:
+            ts = self.tile_size
+            h_v, w_v = valid_mask.shape
+            y1_v, x1_v = min(h_v, y0 + ts), min(w_v, x0 + ts)
+            tile_conf = np.ones((ts, ts), dtype=np.float32)
+            tile_conf[: y1_v - y0, : x1_v - x0] = valid_mask[y0:y1_v, x0:x1_v]
 
         interline = float(meta.get("interline", TARGET_INTERLINE))
         boxes, strings = self._transform_text_boxes(
@@ -492,36 +581,44 @@ class ChoralOmrDataset(Dataset):
             sigma=self.geom_sigma,
         )
 
-        return {
+        item = {
             "image": image_t,
             "mask": mask_t,
             "overlap_weight": torch.from_numpy(overlap_w),
             "geom": torch.from_numpy(geom_np),
             "geom_mask": torch.from_numpy(geom_mask_np),
+            "has_geom_gt": bool(meta.get("has_geom_gt", True)),
             "text_boxes": torch.from_numpy(boxes.astype(np.float32)).reshape(-1, 4),
             "text_strings": strings,
         }
+        if tile_conf is not None:
+            item["confidence_weight"] = torch.from_numpy(tile_conf)
+        return item
 
 
 def choral_collate_fn(batch: Sequence[Mapping]) -> dict:
-    """Collate batch of ChoralOmrDataset items for Multi-Task training & RoIAlign TextHead.
-
-    Produces:
-      - image:               float32 [B, 1, H, W]
-      - mask:                float32 [B, 32, H, W] (multilabel) or int64 [B, H, W] (Phase 1)
-      - overlap_weight:      float32 [B, H, W]
-      - geom:                float32 [B, 6, H, W]
-      - geom_mask:           float32 [B, H, W]
-      - text_boxes:          float32 [N_total, 5] as (batch_idx, x1, y1, x2, y2)
-      - text_strings:        list[str] of length N_total
-      - text_targets:        int64 [sum(lengths)] flat CTC targets
-      - text_target_lengths: int64 [N_total] per-box target lengths
-    """
+    """Collate batch of ChoralOmrDataset items for Multi-Task training & RoIAlign TextHead."""
     images = torch.stack([item["image"] for item in batch], dim=0)
     masks = torch.stack([item["mask"] for item in batch], dim=0)
     overlap_weights = torch.stack([item["overlap_weight"] for item in batch], dim=0)
     geoms = torch.stack([item["geom"] for item in batch], dim=0)
     geom_masks = torch.stack([item["geom_mask"] for item in batch], dim=0)
+    has_geom_gt = torch.tensor([bool(item.get("has_geom_gt", True)) for item in batch], dtype=torch.bool)
+
+    has_any_conf = any(item.get("confidence_weight") is not None for item in batch)
+    confidence_weights = (
+        torch.stack(
+            [
+                item["confidence_weight"]
+                if item.get("confidence_weight") is not None
+                else torch.ones_like(item["overlap_weight"])
+                for item in batch
+            ],
+            dim=0,
+        )
+        if has_any_conf
+        else None
+    )
 
     batched_boxes: list[torch.Tensor] = []
     flat_strings: list[str] = []
@@ -555,15 +652,19 @@ def choral_collate_fn(batch: Sequence[Mapping]) -> dict:
         targets_t = torch.zeros((0,), dtype=torch.long)
         lengths_t = torch.zeros((0,), dtype=torch.long)
 
-    return {
+    collated: dict = {
         "image": images,
         "mask": masks,
         "overlap_weight": overlap_weights,
         "geom": geoms,
         "geom_mask": geom_masks,
+        "has_geom_gt": has_geom_gt,
         "text_boxes": boxes_t,
         "text_strings": flat_strings,
         "texts": flat_strings,
         "text_targets": targets_t,
         "text_target_lengths": lengths_t,
     }
+    if confidence_weights is not None:
+        collated["confidence_weight"] = confidence_weights
+    return collated

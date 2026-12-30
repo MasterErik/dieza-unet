@@ -229,9 +229,6 @@ CHORAL_REMARKS: tuple[str, ...] = (
     "dim.",
     "molto rit.",
     "sempre p",
-    "mf",
-    "pp",
-    "ff",
     "Сдержанно",
     "Протяжно",
     "Спокойно",
@@ -392,6 +389,16 @@ def _inject_into_xml_tree(
                                 }
                             )
                 elif inject_remarks and lname == "direction":
+                    # Never inject remarks into a <direction> that also holds <dynamics> or <wedge>
+                    # because Verovio merges <words>+<dynamics> into one <g class="dynam"><text> with PUA glyphs.
+                    has_dynamics = any(
+                        isinstance(dt.tag, str)
+                        and _local_name(dt.tag) == "direction-type"
+                        and (_find_child(dt, "dynamics") is not None or _find_child(dt, "wedge") is not None)
+                        for dt in elem
+                    )
+                    if has_dynamics:
+                        continue
                     for dt in elem:
                         if isinstance(dt.tag, str) and _local_name(dt.tag) == "direction-type":
                             words_el = _find_child(dt, "words")

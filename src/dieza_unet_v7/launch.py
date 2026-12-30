@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,6 +48,9 @@ CONFIG_PRESETS: dict[str, dict[str, tuple[int, int]]] = {
     },
     "v7_5_multilabel_base": {
         "80gb": (16, 1), "64gb": (16, 1), "40gb": (16, 1), "24gb": (8, 2), "16gb": (2, 8), "cpu": (2, 1),
+    },
+    "v7_5_multilabel_large": {
+        "80gb": (16, 1), "64gb": (8, 2), "40gb": (8, 2), "24gb": (4, 4), "16gb": (1, 16), "cpu": (1, 1),
     },
     "v7_8_multitask_large": {
         "80gb": (16, 1), "64gb": (8, 2), "40gb": (8, 2), "24gb": (4, 4), "16gb": (1, 16), "cpu": (1, 1),
@@ -136,6 +141,203 @@ def gcs_to_fuse(path: str) -> str:
     return path
 
 
+def parse_gcs_uri(uri: str) -> tuple[str, str]:
+    """Split ``gs://bucket/prefix/path`` into ``(bucket_name, prefix_without_leading_slash)``."""
+    if not uri.startswith("gs://"):
+        raise ValueError(f"Expected gs:// URI, got {uri!r}")
+    rest = uri[len("gs://") :].strip("/")
+    if not rest:
+        raise ValueError(f"Empty bucket in GCS URI {uri!r}")
+    parts = rest.split("/", 1)
+    bucket = parts[0]
+    prefix = parts[1].strip("/") if len(parts) > 1 else ""
+    return bucket, prefix
+
+
+class GCSCheckpointSyncer:
+    """Async checkpoint & artifact syncer between local SSD and GCS (U-19 / U-26).
+
+    Design for Spot VMs (30s preemption grace period):
+      - Writes checkpoints locally on fast SSD (zero gcsfuse corruption/stall risk).
+      - Uploads ``last.pt`` asynchronously via ``google.cloud.storage`` (atomic GCS object
+        replacement — the prior ``last.pt`` stays intact until upload completes).
+      - Creates ``best.pt`` via **server-side ``bucket.copy_blob``** instead of uploading a
+        second 250-870 MB file, fitting easily within the 30s Spot SIGTERM window.
+      - Supports a local filesystem directory mirror as target (useful for tests/local runs).
+    """
+
+    def __init__(
+        self,
+        remote_uri: str | Path,
+        *,
+        gcs_client: Any | None = None,
+    ) -> None:
+        self.remote_uri = str(remote_uri)
+        self.is_gcs = self.remote_uri.startswith("gs://")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcs-sync")
+        self._pending: Future[None] | None = None
+        self._last_error: Exception | None = None
+
+        if self.is_gcs:
+            self.bucket_name, self.prefix = parse_gcs_uri(self.remote_uri)
+            if gcs_client is not None:
+                self._client = gcs_client
+            else:
+                try:
+                    from google.cloud import storage  # type: ignore[import-untyped]
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "google-cloud-storage is required to sync checkpoints to gs:// URIs "
+                        "(install with: pip install -e '.[vertex]')"
+                    ) from exc
+                self._client = storage.Client()
+            self._bucket = self._client.bucket(self.bucket_name)
+            self._local_mirror: Path | None = None
+        else:
+            self.bucket_name = ""
+            self.prefix = ""
+            self._client = None
+            self._bucket = None
+            self._local_mirror = Path(self.remote_uri)
+            self._local_mirror.mkdir(parents=True, exist_ok=True)
+
+    def _blob_name(self, rel_path: str) -> str:
+        rel = rel_path.lstrip("/").replace("\\", "/")
+        return f"{self.prefix}/{rel}" if self.prefix else rel
+
+    def download_if_exists(self, rel_name: str, local_dst: str | Path) -> Path | None:
+        """Download ``rel_name`` from remote into ``local_dst`` atomically if it exists."""
+        dst = Path(local_dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".dl.tmp")
+
+        if self.is_gcs:
+            blob = self._bucket.blob(self._blob_name(rel_name))
+            if not blob.exists():
+                return None
+            blob.download_to_filename(str(tmp))
+            os.replace(tmp, dst)
+            return dst
+
+        assert self._local_mirror is not None
+        src = self._local_mirror / rel_name
+        if not src.is_file() or src.stat().st_size == 0:
+            return None
+        if src.resolve() == dst.resolve():
+            return dst
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        return dst
+
+    def upload_file(self, local_path: str | Path, rel_name: str | None = None) -> None:
+        """Synchronously upload a single local file atomically to remote."""
+        src = Path(local_path)
+        if not src.is_file():
+            return
+        rel = rel_name or src.name
+        if self.is_gcs:
+            blob = self._bucket.blob(self._blob_name(rel))
+            blob.upload_from_filename(str(src))
+            return
+
+        assert self._local_mirror is not None
+        dst = self._local_mirror / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.resolve() == dst.resolve():
+            return
+        tmp = dst.with_suffix(dst.suffix + ".sync.tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+
+    def copy_remote(self, src_rel: str, dst_rel: str) -> None:
+        """Server-side copy inside GCS (or atomic local copy in mirror mode)."""
+        if self.is_gcs:
+            src_blob = self._bucket.blob(self._blob_name(src_rel))
+            self._bucket.copy_blob(src_blob, self._bucket, new_name=self._blob_name(dst_rel))
+            return
+
+        assert self._local_mirror is not None
+        src = self._local_mirror / src_rel
+        dst = self._local_mirror / dst_rel
+        if not src.is_file():
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".copy.tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+
+    def upload_directory(self, local_dir: str | Path, remote_subdir: str) -> int:
+        """Upload every file under ``local_dir`` into ``<remote>/<remote_subdir>/``."""
+        root = Path(local_dir)
+        if not root.is_dir():
+            return 0
+        count = 0
+        for fp in sorted(root.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = f"{remote_subdir.strip('/')}/{fp.relative_to(root).as_posix()}"
+            self.upload_file(fp, rel_name=rel)
+            count += 1
+        return count
+
+    def sync_checkpoint_async(
+        self,
+        local_last_path: str | Path,
+        *,
+        is_best: bool = False,
+        history_path: str | Path | None = None,
+    ) -> Future[None]:
+        """Snapshot local ``last.pt`` and asynchronously upload (+ server-side ``best.pt`` copy)."""
+        src = Path(local_last_path)
+        # Stage a private copy so the next epoch cannot overwrite the file mid-upload
+        staged = src.with_name(src.name + ".upload_stage")
+        shutil.copy2(src, staged)
+        hist_staged: Path | None = None
+        if history_path is not None and Path(history_path).is_file():
+            hist_src = Path(history_path)
+            hist_staged = hist_src.with_name(hist_src.name + ".upload_stage")
+            shutil.copy2(hist_src, hist_staged)
+
+        def _worker() -> None:
+            try:
+                self.upload_file(staged, rel_name="last.pt")
+                if is_best:
+                    self.copy_remote("last.pt", "best.pt")
+                if hist_staged is not None and hist_staged.is_file():
+                    self.upload_file(hist_staged, rel_name="history.jsonl")
+            except Exception as exc:
+                self._last_error = exc
+                print(f"[gcs-sync] WARNING: async checkpoint upload failed: {exc}", flush=True)
+                raise
+            finally:
+                for tmp_f in (staged, hist_staged):
+                    if tmp_f is not None and tmp_f.exists():
+                        try:
+                            tmp_f.unlink()
+                        except OSError:
+                            pass
+
+        self._pending = self._executor.submit(_worker)
+        return self._pending
+
+    def flush(self, timeout_sec: float = 25.0) -> bool:
+        """Block until the in-flight upload finishes (bounded by Spot grace period)."""
+        fut = self._pending
+        if fut is None:
+            return True
+        try:
+            fut.result(timeout=timeout_sec)
+            return True
+        except Exception as exc:  # noqa: BLE001 — Spot shutdown flush must not crash caller
+            print(f"[gcs-sync] WARNING: flush did not complete within {timeout_sec:.1f}s: {exc}", flush=True)
+            return False
+
+    def close(self, timeout_sec: float = 25.0) -> bool:
+        ok = self.flush(timeout_sec=timeout_sec)
+        self._executor.shutdown(wait=False)
+        return ok
+
+
 def find_resume_checkpoint(run_dir: str | Path) -> Path | None:
     ckpt = Path(run_dir) / "last.pt"
     return ckpt if ckpt.is_file() and ckpt.stat().st_size > 0 else None
@@ -205,6 +407,11 @@ def build_train_command(
     device: str | None = None,
     epochs: int | None = None,
     resume: str | Path | None = None,
+    init_from: str | Path | None = None,
+    gcs_sync_dir: str | None = None,
+    holdout_scans_dir: str | Path | None = None,
+    real_train_dir: str | Path | None = None,
+    mid_epoch_ckpt_every: int | None = None,
     smoke_steps: int | None = None,
     tile_size: int | None = None,
     visual_every: int = 5,
@@ -228,6 +435,16 @@ def build_train_command(
         cmd += ["--epochs", str(int(epochs))]
     if resume is not None:
         cmd += ["--resume", str(resume)]
+    elif init_from is not None:
+        cmd += ["--init-from", str(init_from)]
+    if gcs_sync_dir:
+        cmd += ["--gcs-sync-dir", str(gcs_sync_dir)]
+    if holdout_scans_dir is not None:
+        cmd += ["--holdout-scans-dir", str(holdout_scans_dir)]
+    if real_train_dir is not None:
+        cmd += ["--real-train-dir", str(real_train_dir)]
+    if mid_epoch_ckpt_every is not None and int(mid_epoch_ckpt_every) > 0:
+        cmd += ["--mid-epoch-ckpt-every", str(int(mid_epoch_ckpt_every))]
     if smoke_steps is not None:
         cmd += ["--smoke-steps", str(int(smoke_steps))]
     if tile_size is not None:
@@ -237,8 +454,16 @@ def build_train_command(
 
 
 def build_export_command(
-    *, config: str | Path, checkpoint: str | Path, out_dir: str | Path, python: str = sys.executable,
-    fp16: bool = True, int8: bool = True, benchmark: bool = True,
+    *,
+    config: str | Path,
+    checkpoint: str | Path,
+    out_dir: str | Path,
+    python: str = sys.executable,
+    fp16: bool = True,
+    int8: bool = True,
+    benchmark: bool = True,
+    calib_dir: str | Path | None = None,
+    int8_mode: str | None = None,
 ) -> list[str]:
     cmd = [
         python, str(REPO_ROOT / "scripts" / "export_model.py"),
@@ -252,26 +477,61 @@ def build_export_command(
         cmd.append("--fp16")
     if int8:
         cmd.append("--int8")
+        if int8_mode is not None:
+            cmd += ["--int8-mode", str(int8_mode)]
+        if calib_dir is not None:
+            cmd += ["--calib-dir", str(calib_dir)]
     if benchmark:
         cmd.append("--benchmark")
     return cmd
 
 
 def stream_command(cmd: Sequence[str], tail_lines: int = 200) -> tuple[int, str]:
-    """Run a command, stream its output live and return (returncode, tail_of_output)."""
+    """Run a command, stream its output live, forward SIGTERM/SIGINT cleanly, and return (rc, tail)."""
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     tail: list[str] = []
     with subprocess.Popen(
         list(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env,
         encoding="utf-8", errors="replace",
     ) as proc:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            tail.append(line)
-            if len(tail) > tail_lines:
-                del tail[0]
-        return proc.wait(), "".join(tail)
+        prev_handlers: dict[int, Any] = {}
+
+        def _forward_signal(signum: int, _frame: Any) -> None:
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signum)
+                except (OSError, ValueError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+
+        # Forward SIGTERM/SIGINT to child process so Spot preemption triggers clean checkpoint flush (U-19)
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _forward_signal)
+            except (ValueError, OSError):
+                # Not in main thread
+                pass
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                tail.append(line)
+                if len(tail) > tail_lines:
+                    del tail[0]
+            return proc.wait(), "".join(tail)
+        finally:
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass
 
 
 def is_oom(output: str) -> bool:
@@ -290,6 +550,11 @@ def run_training(
     device: str | None = None,
     epochs: int | None = None,
     force_restart: bool = False,
+    init_from: str | Path | None = None,
+    gcs_sync_dir: str | None = None,
+    holdout_scans_dir: str | Path | None = None,
+    real_train_dir: str | Path | None = None,
+    mid_epoch_ckpt_every: int | None = None,
     smoke_steps: int | None = None,
     tile_size: int | None = None,
     visual_every: int = 5,
@@ -311,7 +576,10 @@ def run_training(
         cmd = build_train_command(
             config=config, train_dir=train_dir, val_dir=val_dir, out_dir=out_dir,
             batch_size=bs, grad_accum=ga, num_workers=num_workers, device=device, epochs=epochs,
-            resume=resume, smoke_steps=smoke_steps, tile_size=tile_size, visual_every=visual_every,
+            resume=resume, init_from=init_from if resume is None else None,
+            gcs_sync_dir=gcs_sync_dir, holdout_scans_dir=holdout_scans_dir,
+            real_train_dir=real_train_dir, mid_epoch_ckpt_every=mid_epoch_ckpt_every,
+            smoke_steps=smoke_steps, tile_size=tile_size, visual_every=visual_every,
             extra_args=extra_args,
         )
         print(f"[launch] attempt {attempt + 1}: batch_size={bs} grad_accum={ga} "

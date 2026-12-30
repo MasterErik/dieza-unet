@@ -15,7 +15,7 @@ from scipy import ndimage
 from torch.utils.data import Dataset
 
 from dieza_unet_v7.constants import GEOM_CHANNELS, V7_CLASSES
-from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER
+from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER, compress_u32_mask
 from dieza_unet_v7.export.baseline_eval import CLASS_PALETTE
 
 # Priority order for projecting 32-class uint32 bitmasks onto a single uint8 class ID (0..31)
@@ -158,13 +158,17 @@ def generate_pseudo_label_from_logits(
             uncertain_fraction = float(np.mean(~confident))
         else:
             fg_probs = probs[1:]
+            max_fg = np.max(fg_probs, axis=0)
+            # In multi-label sigmoid mode (do_bg=False), BG probability is derived from 1 - max(fg_probs)
+            # rather than raw probs[0] (fixes U-10 / #12 / #23 where probs[0]=0.30, fg~0.007 looked uncertain).
+            bg_prob = 1.0 - max_fg
             fg_pos = fg_probs >= fg_conf_thresh
             fg_low_thresh = 1.0 - fg_conf_thresh
             fg_uncertain = np.any((fg_probs > fg_low_thresh) & (fg_probs < fg_conf_thresh), axis=0)
             has_fg = np.any(fg_pos, axis=0)
 
             confident_fg = has_fg & (~fg_uncertain)
-            confident_bg = (~has_fg) & (~fg_uncertain) & (probs[0] >= bg_conf_thresh)
+            confident_bg = (~has_fg) & (~fg_uncertain) & (bg_prob >= bg_conf_thresh)
             confident = confident_fg | confident_bg
             confidence_weight = confident.astype(np.float32)
 
@@ -177,8 +181,7 @@ def generate_pseudo_label_from_logits(
                         mask_u32[active_c] |= np.uint32(1) << np.uint32(cid)
 
             pred_classes = _project_multilabel_probs_to_u8(probs, threshold=0.5)
-            max_fg = np.max(fg_probs, axis=0)
-            fg_mask = (max_fg >= 0.5) | (probs[0] < 0.5)
+            fg_mask = max_fg >= 0.5
             fg_pixel_fraction = float(np.mean(fg_mask))
 
             active_fg_vals = fg_probs[fg_probs >= 0.5]
@@ -187,7 +190,7 @@ def generate_pseudo_label_from_logits(
             elif np.any(fg_mask):
                 mean_fg_confidence = float(np.mean(max_fg[fg_mask]))
             else:
-                mean_fg_confidence = float(np.mean(probs[0]))
+                mean_fg_confidence = float(np.mean(bg_prob))
 
             fg_entropy = float(np.mean(entropy_map[fg_mask])) if np.any(fg_mask) else mean_entropy
             uncertain_fraction = float(np.mean(~confident))
@@ -244,17 +247,30 @@ def extract_candidate_text_boxes(
     pred_classes: np.ndarray,
     *,
     text_class_id: int = 22,
+    include_diacritics: bool = True,
+    is_bitmask: bool | None = None,
     dilate_x: int = 8,
     dilate_y: int = 2,
     min_area: int = 24,
     max_boxes: int = 250,
 ) -> list[dict[str, Any]]:
-    """Extract lightweight candidate text bounding boxes from predicted ClassText mask for CVAT."""
+    """Extract lightweight candidate text bounding boxes from predicted Text mask for CVAT (U-20 / #12).
+
+    Accepts either a 2D ``uint32`` multi-label bitmask (reads bit ``text_class_id`` directly so
+    overlapping Slur/Tie/Accent/TextDiacritic bits never hide text!) or a 2D ``uint8`` indexed map.
+    """
     cls_map = np.asarray(pred_classes)
     if cls_map.ndim != 2:
         raise ValueError(f"pred_classes must be 2D [H, W], got shape {cls_map.shape}")
 
-    text_mask = cls_map == int(text_class_id)
+    use_bitmask = (cls_map.dtype == np.uint32) if is_bitmask is None else bool(is_bitmask)
+    if use_bitmask:
+        bits = np.uint32(1) << np.uint32(int(text_class_id))
+        if include_diacritics and int(text_class_id) == 22:
+            bits |= np.uint32(1) << np.uint32(31)  # TextDiacritic
+        text_mask = (cls_map.astype(np.uint32, copy=False) & bits) != 0
+    else:
+        text_mask = cls_map == int(text_class_id)
     if not np.any(text_mask):
         return []
 
@@ -357,6 +373,7 @@ def export_cvat_package(pages: list[dict[str, Any]], out_dir: Path | str) -> Pat
     dst = Path(out_dir)
     images_dir = dst / "images"
     masks_dir = dst / "masks"
+    masks_u32_dir = dst / "masks_u32"
     images_dir.mkdir(parents=True, exist_ok=True)
     masks_dir.mkdir(parents=True, exist_ok=True)
 
@@ -388,6 +405,14 @@ def export_cvat_package(pages: list[dict[str, Any]], out_dir: Path | str) -> Pat
         Image.fromarray(img_u8, mode="L").save(dst / img_rel, format="PNG")
         Image.fromarray(mask_u8, mode="L").save(dst / mask_rel, format="PNG")
 
+        # Lossless multi-label uint32 export alongside indexed CVAT PNG preview (U-20 / #12)
+        mask_u32_rel: str | None = None
+        if page.get("mask_u32") is not None:
+            masks_u32_dir.mkdir(parents=True, exist_ok=True)
+            mask_u32_arr = np.asarray(page["mask_u32"], dtype=np.uint32)
+            mask_u32_rel = f"masks_u32/{page_id}.u32.zlib"
+            (dst / mask_u32_rel).write_bytes(compress_u32_mask(mask_u32_arr))
+
         if "text_boxes" in page and page["text_boxes"] is not None:
             raw_boxes = list(page["text_boxes"])
             text_boxes: list[dict[str, Any]] = []
@@ -404,7 +429,12 @@ def export_cvat_package(pages: list[dict[str, Any]], out_dir: Path | str) -> Pat
                         }
                     )
         else:
-            text_boxes = extract_candidate_text_boxes(mask_u8)
+            box_src = (
+                np.asarray(page["mask_u32"], dtype=np.uint32)
+                if page.get("mask_u32") is not None
+                else mask_u8
+            )
+            text_boxes = extract_candidate_text_boxes(box_src)
 
         diff_score = (
             float(page["difficulty_score"])
@@ -412,24 +442,25 @@ def export_cvat_package(pages: list[dict[str, Any]], out_dir: Path | str) -> Pat
             else round(_compute_difficulty_score(page), 6)
         )
 
-        page_entries.append(
-            {
-                "page_id": page_id,
-                "rank": int(page.get("difficulty_rank", idx + 1)),
-                "image": img_rel,
-                "mask": mask_rel,
-                "width": int(w),
-                "height": int(h),
-                "source": str(page.get("source", page.get("source_file", ""))),
-                "page_index": int(page.get("page_index", idx)),
-                "difficulty_score": round(diff_score, 6),
-                "mean_fg_confidence": round(float(page.get("mean_fg_confidence", 0.0)), 6),
-                "mean_entropy": round(float(page.get("mean_entropy", 0.0)), 6),
-                "fg_entropy": round(float(page.get("fg_entropy", page.get("mean_entropy", 0.0))), 6),
-                "uncertain_fraction": round(float(page.get("uncertain_fraction", 0.0)), 6),
-                "text_boxes": text_boxes,
-            }
-        )
+        page_entry: dict[str, Any] = {
+            "page_id": page_id,
+            "rank": int(page.get("difficulty_rank", idx + 1)),
+            "image": img_rel,
+            "mask": mask_rel,
+            "width": int(w),
+            "height": int(h),
+            "source": str(page.get("source", page.get("source_file", ""))),
+            "page_index": int(page.get("page_index", idx)),
+            "difficulty_score": round(diff_score, 6),
+            "mean_fg_confidence": round(float(page.get("mean_fg_confidence", 0.0)), 6),
+            "mean_entropy": round(float(page.get("mean_entropy", 0.0)), 6),
+            "fg_entropy": round(float(page.get("fg_entropy", page.get("mean_entropy", 0.0))), 6),
+            "uncertain_fraction": round(float(page.get("uncertain_fraction", 0.0)), 6),
+            "text_boxes": text_boxes,
+        }
+        if mask_u32_rel is not None:
+            page_entry["mask_u32"] = mask_u32_rel
+        page_entries.append(page_entry)
 
     annotations = {
         "format": "dieza-cvat-v1",
@@ -555,10 +586,14 @@ class MixedSyntheticRealDataset(Dataset):
         else:
             overlap_t = torch.as_tensor(overlap_w, dtype=torch.float32).clone()
 
-        # Fold optional pseudo-label confidence_weight (0.0 on uncertain pixels) into overlap_weight
+        # Keep confidence_weight SEPARATE from overlap_weight so DiezaMultiTaskLoss pools them
+        # independently before multiplying (fixes U-09 / U-20 / #8 Deep Supervision poisoning).
         conf_w = raw.get("confidence_weight")
-        if conf_w is not None:
-            overlap_t = overlap_t * torch.as_tensor(conf_w, dtype=torch.float32)
+        conf_t = (
+            torch.as_tensor(conf_w, dtype=torch.float32).clone()
+            if conf_w is not None
+            else torch.ones((h, w), dtype=torch.float32)
+        )
 
         geom = raw.get("geom")
         geom_t = (
@@ -571,8 +606,9 @@ class MixedSyntheticRealDataset(Dataset):
         geom_mask_t = (
             torch.as_tensor(geom_mask, dtype=torch.float32)
             if geom_mask is not None
-            else torch.zeros((h, w), dtype=torch.float32)
+            else torch.zeros((2, h, w), dtype=torch.float32)
         )
+        has_geom_gt = bool(raw.get("has_geom_gt", geom is not None))
 
         text_boxes = raw.get("text_boxes")
         if text_boxes is None:
@@ -586,8 +622,10 @@ class MixedSyntheticRealDataset(Dataset):
             "image": image,
             "mask": mask,
             "overlap_weight": overlap_t,
+            "confidence_weight": conf_t,
             "geom": geom_t,
             "geom_mask": geom_mask_t,
+            "has_geom_gt": has_geom_gt,
             "text_boxes": boxes_t,
             "text_strings": text_strings,
         }

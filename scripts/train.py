@@ -16,12 +16,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import logging
+import signal
 import sys
-import tarfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +36,10 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from dieza_unet_v7.constants import GEOM_CHANNELS, V7_CLASSES
+from dieza_unet_v7.launch import GCSCheckpointSyncer
 from dieza_unet_v7.models import build_model_from_config, load_config
 from dieza_unet_v7.training import DiezaTrainer, ctc_greedy_decode
+from dieza_unet_v7.training.self_train import MixedSyntheticRealDataset
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,10 @@ def _collate_omr_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         batch["geom"] = torch.stack([s["geom"] for s in samples], dim=0)
     if all("geom_mask" in s and s["geom_mask"] is not None for s in samples):
         batch["geom_mask"] = torch.stack([s["geom_mask"] for s in samples], dim=0)
+    if any("has_geom_gt" in s for s in samples):
+        batch["has_geom_gt"] = torch.tensor(
+            [bool(s.get("has_geom_gt", True)) for s in samples], dtype=torch.bool
+        )
 
     boxes_list: list[torch.Tensor] = []
     texts_list: list[str] = []
@@ -173,21 +177,22 @@ class SyntheticOMRDataset(Dataset):
 
         if self.with_geom:
             geom = np.zeros((len(GEOM_CHANNELS), h, w), dtype=np.float32)
-            geom_mask = np.zeros((h, w), dtype=np.float32)
+            geom_mask = np.zeros((2, h, w), dtype=np.float32)
             sy, sx = h // 3, w // 3
             ey, ex = h // 3, (2 * w) // 3
             geom[0, sy, sx] = 1.0
             geom[1, ey, ex] = 1.0
             geom[2, sy, sx] = 0.25
             geom[3, sy, sx] = -0.15
-            geom[2, ey, ex] = -0.25
-            geom[3, ey, ex] = 0.15
-            geom_mask[sy, sx] = 1.0
-            geom_mask[ey, ex] = 1.0
-            geom[4, staff_top : min(h, staff_top + 12), w // 2 : min(w, w // 2 + 2)] = 1.0
-            geom[5, staff_top : min(h, staff_top + 12), w // 4 : min(w, w // 4 + 2)] = 1.0
+            geom[4, ey, ex] = -0.25
+            geom[5, ey, ex] = 0.15
+            geom_mask[0, sy, sx] = 1.0
+            geom_mask[1, ey, ex] = 1.0
+            geom[6, staff_top : min(h, staff_top + 12), w // 2 : min(w, w // 2 + 2)] = 1.0
+            geom[7, staff_top : min(h, staff_top + 12), w // 4 : min(w, w // 4 + 2)] = 1.0
             sample["geom"] = torch.from_numpy(geom)
             sample["geom_mask"] = torch.from_numpy(geom_mask)
+            sample["has_geom_gt"] = True
 
         if self.with_text:
             box_y1 = float(max(4, (3 * h) // 4 - 8))
@@ -201,195 +206,6 @@ class SyntheticOMRDataset(Dataset):
         return sample
 
 
-class TarShardOMRDataset(Dataset):
-    """Lightweight WebDataset .tar shard reader (gray.png + mask_u32.zlib/mask.png + meta.json)."""
-
-    def __init__(
-        self,
-        shard_dir: Path,
-        tile_size: int,
-        num_classes: int,
-        multilabel: bool,
-        with_geom: bool,
-        with_text: bool,
-        overlap_pixel_weight: float = 3.0,
-    ) -> None:
-        self.shard_dir = Path(shard_dir)
-        self.tile_size = int(tile_size)
-        self.num_classes = int(num_classes)
-        self.multilabel = bool(multilabel)
-        self.with_geom = bool(with_geom)
-        self.with_text = bool(with_text)
-        self.overlap_pixel_weight = float(overlap_pixel_weight)
-
-        self.index: list[tuple[Path, str]] = []
-        tar_paths = sorted(self.shard_dir.glob("*.tar"))
-        for tar_path in tar_paths:
-            keys: set[str] = set()
-            with tarfile.open(tar_path, "r") as tf:
-                for m in tf.getmembers():
-                    if not m.isfile():
-                        continue
-                    stem = m.name.split(".", 1)[0]
-                    if m.name.endswith((".gray.png", ".png")):
-                        keys.add(stem)
-            for key in sorted(keys):
-                self.index.append((tar_path, key))
-
-        if not self.index:
-            raise FileNotFoundError(f"No valid .tar shards with samples found in {self.shard_dir}")
-
-    def __len__(self) -> int:
-        return len(self.index)
-
-    def _read_sample_blobs(self, tar_path: Path, key: str) -> dict[str, bytes]:
-        blobs: dict[str, bytes] = {}
-        prefix = key + "."
-        with tarfile.open(tar_path, "r") as tf:
-            for member in tf.getmembers():
-                if member.isfile() and member.name.startswith(prefix):
-                    suffix = member.name[len(prefix) :]
-                    fh = tf.extractfile(member)
-                    if fh is not None:
-                        blobs[suffix] = fh.read()
-        return blobs
-
-    def __getitem__(self, idx: int) -> dict[str, Any]:
-        tar_path, key = self.index[idx]
-        blobs = self._read_sample_blobs(tar_path, key)
-
-        img_bytes = blobs.get("gray.png") or blobs.get("png")
-        if img_bytes is None:
-            raise KeyError(f"Sample {key} in {tar_path} missing gray.png")
-
-        pil_img = Image.open(io.BytesIO(img_bytes)).convert("L")
-        orig_w, orig_h = pil_img.size
-        if (orig_w, orig_h) != (self.tile_size, self.tile_size):
-            pil_img = pil_img.resize((self.tile_size, self.tile_size), Image.BILINEAR)
-        img_arr = np.asarray(pil_img, dtype=np.float32) / 255.0
-        img_t = torch.from_numpy(img_arr).unsqueeze(0)
-
-        meta: dict[str, Any] = {}
-        if "meta.json" in blobs:
-            meta = json.loads(blobs["meta.json"].decode("utf-8"))
-        elif "json" in blobs:
-            meta = json.loads(blobs["json"].decode("utf-8"))
-
-        # Decode mask (bitmask uint32 zlib or indexed PNG)
-        u32_blob = blobs.get("mask.u32.zlib") or blobs.get("mask_u32.zlib")
-        if u32_blob is not None:
-            raw_u32 = np.frombuffer(zlib.decompress(u32_blob), dtype=np.uint32)
-            mh = int(meta.get("height", orig_h))
-            mw = int(meta.get("width", orig_w))
-            bitmask = raw_u32.reshape(mh, mw)
-            if self.multilabel:
-                mask_np = np.zeros((self.num_classes, mh, mw), dtype=np.float32)
-                for c in range(self.num_classes):
-                    mask_np[c] = ((bitmask >> np.uint32(c)) & np.uint32(1)).astype(np.float32)
-                mask_t = torch.from_numpy(mask_np)
-                if (mh, mw) != (self.tile_size, self.tile_size):
-                    mask_t = torch.nn.functional.interpolate(
-                        mask_t.unsqueeze(0), size=(self.tile_size, self.tile_size), mode="nearest"
-                    ).squeeze(0)
-            else:
-                # Highest-priority class index
-                cls_map = np.zeros((mh, mw), dtype=np.int64)
-                for c in range(1, self.num_classes):
-                    cls_map[((bitmask >> np.uint32(c)) & np.uint32(1)) != 0] = c
-                mask_t = torch.from_numpy(cls_map)
-                if (mh, mw) != (self.tile_size, self.tile_size):
-                    mask_t = (
-                        torch.nn.functional.interpolate(
-                            mask_t.unsqueeze(0).unsqueeze(0).float(),
-                            size=(self.tile_size, self.tile_size),
-                            mode="nearest",
-                        )
-                        .squeeze(0)
-                        .squeeze(0)
-                        .long()
-                    )
-        elif "mask.png" in blobs:
-            mask_pil = Image.open(io.BytesIO(blobs["mask.png"]))
-            if mask_pil.size != (self.tile_size, self.tile_size):
-                mask_pil = mask_pil.resize((self.tile_size, self.tile_size), Image.NEAREST)
-            cls_map = np.asarray(mask_pil, dtype=np.int64)
-            cls_map = np.clip(cls_map, 0, self.num_classes - 1)
-            if self.multilabel:
-                mask_t = (
-                    torch.nn.functional.one_hot(torch.from_numpy(cls_map), num_classes=self.num_classes)
-                    .permute(2, 0, 1)
-                    .float()
-                )
-            else:
-                mask_t = torch.from_numpy(cls_map)
-        else:
-            if self.multilabel:
-                mask_t = torch.zeros((self.num_classes, self.tile_size, self.tile_size), dtype=torch.float32)
-                mask_t[0] = 1.0
-            else:
-                mask_t = torch.zeros((self.tile_size, self.tile_size), dtype=torch.long)
-
-        sample: dict[str, Any] = {"image": img_t, "mask": mask_t}
-
-        if self.multilabel:
-            active = (mask_t[1:] > 0.5).sum(dim=0)
-            sample["overlap_weight"] = torch.where(
-                active >= 2,
-                torch.full_like(active, self.overlap_pixel_weight, dtype=torch.float32),
-                torch.ones_like(active, dtype=torch.float32),
-            )
-
-        if self.with_geom:
-            geom_t = torch.zeros((len(GEOM_CHANNELS), self.tile_size, self.tile_size), dtype=torch.float32)
-            geom_mask_t = torch.zeros((self.tile_size, self.tile_size), dtype=torch.float32)
-            scale_x = self.tile_size / max(1, orig_w)
-            scale_y = self.tile_size / max(1, orig_h)
-            for ep in meta.get("slur_endpoints", []):
-                ch = 0 if ep.get("kind", "start") == "start" else 1
-                px = round(float(ep.get("x", 0.0)) * scale_x)
-                py = round(float(ep.get("y", 0.0)) * scale_y)
-                if 0 <= px < self.tile_size and 0 <= py < self.tile_size:
-                    geom_t[ch, py, px] = 1.0
-                    geom_t[2, py, px] = float(ep.get("dx", 0.0))
-                    geom_t[3, py, px] = float(ep.get("dy", 0.0))
-                    geom_mask_t[py, px] = 1.0
-            sample["geom"] = geom_t
-            sample["geom_mask"] = geom_mask_t
-
-        if self.with_text:
-            scale_x = self.tile_size / max(1, orig_w)
-            scale_y = self.tile_size / max(1, orig_h)
-            boxes: list[list[float]] = []
-            texts: list[str] = []
-            raw_boxes = meta.get("text_boxes", [])
-            raw_strings = meta.get("text_strings", [])
-            for idx_tb, tb in enumerate(raw_boxes):
-                if isinstance(tb, dict):
-                    text_str = str(tb.get("text", "")).strip()
-                    x1 = float(tb.get("x1", 0.0)) * scale_x
-                    y1 = float(tb.get("y1", 0.0)) * scale_y
-                    x2 = float(tb.get("x2", 1.0)) * scale_x
-                    y2 = float(tb.get("y2", 1.0)) * scale_y
-                elif isinstance(tb, (list, tuple)) and len(tb) >= 4:
-                    text_str = str(raw_strings[idx_tb]).strip() if idx_tb < len(raw_strings) else ""
-                    x1 = float(tb[0]) * scale_x
-                    y1 = float(tb[1]) * scale_y
-                    x2 = float(tb[2]) * scale_x
-                    y2 = float(tb[3]) * scale_y
-                else:
-                    continue
-                if not text_str:
-                    continue
-                if x2 > x1 + 1.0 and y2 > y1 + 1.0:
-                    boxes.append([0.0, x1, y1, x2, y2])
-                    texts.append(text_str)
-            if boxes:
-                sample["boxes"] = torch.tensor(boxes, dtype=torch.float32)
-                sample["text_targets"] = texts
-
-        return sample
-
-
 def _build_dataloaders(
     cfg: dict[str, Any],
     train_dir: Path | None,
@@ -398,6 +214,8 @@ def _build_dataloaders(
     num_workers: int,
     smoke_synthetic: bool,
     tile_size_override: int | None = None,
+    real_train_dir: Path | None = None,
+    crops_per_page: int = 1,
 ) -> tuple[DataLoader, DataLoader]:
     model_cfg = cfg.get("model", {})
     data_cfg = cfg.get("data", {})
@@ -430,96 +248,174 @@ def _build_dataloaders(
             overlap_pixel_weight=overlap_pixel_weight,
             seed=999,
         )
+        pin = torch.cuda.is_available()
+        return (
+            DataLoader(
+                train_ds,
+                batch_size=batch_size,
+                shuffle=True,
+                num_workers=num_workers,
+                pin_memory=pin,
+                collate_fn=_collate_omr_batch,
+            ),
+            DataLoader(
+                val_ds,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=num_workers,
+                pin_memory=pin,
+                collate_fn=_collate_omr_batch,
+            ),
+        )
+
+    if train_dir is None or val_dir is None:
+        raise ValueError("--train-dir and --val-dir are required unless --smoke-synthetic is passed")
+
+    # Fail-fast: TarShardOMRDataset fallback was removed (U-05) because it ignored V6_PRIORITY_ORDER/V7_TO_V6_FOLD
+    from dieza_unet_v7.data import ChoralOmrDataset, choral_collate_fn
+
+    train_tars = sorted(Path(train_dir).glob("*.tar"))
+    val_tars = sorted(Path(val_dir).glob("*.tar"))
+    if not train_tars:
+        raise FileNotFoundError(f"No .tar shards found in --train-dir {train_dir}")
+    if not val_tars:
+        raise FileNotFoundError(f"No .tar shards found in --val-dir {val_dir}")
+
+    rare_crop_prob = float(data_cfg.get("rare_crop_prob", 0.65))
+    text_top_pad_il = float(model_cfg.get("text_top_pad_il", 0.45))
+    synth_train_ds = ChoralOmrDataset(
+        tar_paths=train_tars,
+        tile_size=tile_size,
+        rare_crop_prob=rare_crop_prob,
+        multilabel=multilabel,
+        augment=True,
+        overlap_weight=overlap_pixel_weight,
+        text_top_pad_il=text_top_pad_il,
+        crops_per_page=max(1, int(crops_per_page)),
+    )
+    if real_train_dir is not None:
+        real_tars = sorted(Path(real_train_dir).glob("*.tar"))
+        if not real_tars:
+            raise FileNotFoundError(f"No .tar shards found in --real-train-dir {real_train_dir}")
+        real_ds = ChoralOmrDataset(
+            tar_paths=real_tars,
+            tile_size=tile_size,
+            rare_crop_prob=rare_crop_prob,
+            multilabel=multilabel,
+            augment=True,
+            overlap_weight=overlap_pixel_weight,
+            text_top_pad_il=text_top_pad_il,
+            crops_per_page=max(1, int(crops_per_page)),
+        )
+        synth_ratio = float(
+            cfg.get("self_training", {}).get("synthetic_ratio", data_cfg.get("synthetic_ratio", 0.70))
+        )
+        train_ds = MixedSyntheticRealDataset(
+            synthetic_ds=synth_train_ds,
+            real_ds=real_ds,
+            synthetic_ratio=synth_ratio,
+        )
     else:
-        if train_dir is None or val_dir is None:
-            raise ValueError("--train-dir and --val-dir are required unless --smoke-synthetic is passed")
+        train_ds = synth_train_ds
 
-        # Prefer ChoralOmrDataset + choral_collate_fn from dieza_unet_v7.data when available
-        try:
-            from dieza_unet_v7.data import ChoralOmrDataset, choral_collate_fn
-
-            train_tars = sorted(Path(train_dir).glob("*.tar"))
-            val_tars = sorted(Path(val_dir).glob("*.tar"))
-            if train_tars and val_tars:
-                rare_crop_prob = float(data_cfg.get("rare_crop_prob", 0.65))
-                text_top_pad_il = float(model_cfg.get("text_top_pad_il", 0.45))
-                train_ds = ChoralOmrDataset(
-                    tar_paths=train_tars,
-                    tile_size=tile_size,
-                    rare_crop_prob=rare_crop_prob,
-                    multilabel=multilabel,
-                    augment=True,
-                    overlap_weight=overlap_pixel_weight,
-                    text_top_pad_il=text_top_pad_il,
-                )
-                val_ds = ChoralOmrDataset(
-                    tar_paths=val_tars,
-                    tile_size=tile_size,
-                    rare_crop_prob=0.0,
-                    multilabel=multilabel,
-                    augment=False,
-                    overlap_weight=overlap_pixel_weight,
-                    text_top_pad_il=text_top_pad_il,
-                )
-                pin = torch.cuda.is_available()
-                return (
-                    DataLoader(
-                        train_ds,
-                        batch_size=batch_size,
-                        shuffle=True,
-                        num_workers=num_workers,
-                        pin_memory=pin,
-                        collate_fn=choral_collate_fn,
-                    ),
-                    DataLoader(
-                        val_ds,
-                        batch_size=batch_size,
-                        shuffle=False,
-                        num_workers=num_workers,
-                        pin_memory=pin,
-                        collate_fn=choral_collate_fn,
-                    ),
-                )
-        except ImportError as exc:
-            logger.warning("Falling back to TarShardOMRDataset because dieza_unet_v7.data unavailable: %s", exc)
-
-        train_ds = TarShardOMRDataset(
-            shard_dir=train_dir,
-            tile_size=tile_size,
-            num_classes=num_classes,
-            multilabel=multilabel,
-            with_geom=with_geom,
-            with_text=with_text,
-            overlap_pixel_weight=overlap_pixel_weight,
-        )
-        val_ds = TarShardOMRDataset(
-            shard_dir=val_dir,
-            tile_size=tile_size,
-            num_classes=num_classes,
-            multilabel=multilabel,
-            with_geom=with_geom,
-            with_text=with_text,
-            overlap_pixel_weight=overlap_pixel_weight,
-        )
-
+    val_ds = ChoralOmrDataset(
+        tar_paths=val_tars,
+        tile_size=tile_size,
+        rare_crop_prob=0.0,
+        multilabel=multilabel,
+        augment=False,
+        overlap_weight=overlap_pixel_weight,
+        text_top_pad_il=text_top_pad_il,
+    )
     pin = torch.cuda.is_available()
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin,
-        collate_fn=_collate_omr_batch,
+    return (
+        DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin,
+            collate_fn=choral_collate_fn,
+        ),
+        DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin,
+            collate_fn=choral_collate_fn,
+        ),
     )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin,
-        collate_fn=_collate_omr_batch,
-    )
-    return train_loader, val_loader
+
+
+def _make_holdout_canary_callback(holdout_dir: Path, cfg: dict[str, Any]):
+    """Run lightweight real-scan canary segmentation every visual_every epochs (U-25)."""
+    multilabel = str(cfg.get("model", {}).get("activation", "softmax")).lower() == "sigmoid"
+    tile_size = int(cfg.get("data", {}).get("tile_size", 768))
+    img_exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
+    scan_files = [
+        p for p in sorted(holdout_dir.rglob("*")) if p.is_file() and p.suffix.lower() in img_exts
+    ][:8]
+
+    rng = np.random.default_rng(17)
+    palette = rng.integers(40, 235, size=(max(len(V7_CLASSES), 64), 3), dtype=np.uint8)
+    palette[0] = np.array([255, 255, 255], dtype=np.uint8)
+
+    @torch.no_grad()
+    def _canary(
+        ema_model: nn.Module,
+        epoch: int,
+        out_dir: Path,
+        val_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not scan_files:
+            return {}
+        canary_dir = out_dir / "canary" / f"epoch_{epoch + 1:03d}"
+        canary_dir.mkdir(parents=True, exist_ok=True)
+        device = next(ema_model.parameters()).device
+        ema_model.eval()
+        entropies: list[float] = []
+        fg_fracs: list[float] = []
+
+        for fp in scan_files:
+            arr = np.asarray(Image.open(fp).convert("L"), dtype=np.float32) / 255.0
+            h, w = arr.shape
+            y0, x0 = max(0, (h - tile_size) // 2), max(0, (w - tile_size) // 2)
+            crop = np.ones((tile_size, tile_size), dtype=np.float32)
+            ch, cw = min(h, tile_size), min(w, tile_size)
+            crop[:ch, :cw] = arr[y0 : y0 + ch, x0 : x0 + cw]
+
+            inp = torch.from_numpy(crop)[None, None, :, :].to(device)
+            logits = ema_model(inp)["logits"][0].float().cpu()
+            if multilabel:
+                probs = torch.sigmoid(logits)
+                p = probs.clamp(1e-6, 1.0 - 1e-6)
+                ent = float(-(p * p.log() + (1.0 - p) * (1.0 - p).log()).mean().item())
+                max_fg, arg_fg = probs[1:].max(dim=0)
+                cls_map = torch.where(max_fg >= 0.5, arg_fg + 1, torch.zeros_like(arg_fg)).numpy()
+            else:
+                probs = torch.softmax(logits, dim=0)
+                p = probs.clamp(1e-6, 1.0)
+                ent = float(-(p * p.log()).sum(dim=0).mean().item())
+                cls_map = probs.argmax(dim=0).numpy()
+
+            entropies.append(ent)
+            fg_fracs.append(float(np.mean(cls_map > 0)))
+            gray = (crop.clip(0.0, 1.0) * 255.0).astype(np.uint8)
+            rgb = np.stack([gray, gray, gray], axis=-1)
+            color_mask = palette[np.clip(cls_map, 0, len(palette) - 1)]
+            overlay = rgb.copy()
+            fg = cls_map > 0
+            overlay[fg] = (0.45 * rgb[fg] + 0.55 * color_mask[fg]).astype(np.uint8)
+            Image.fromarray(np.concatenate([rgb, overlay], axis=1)).save(canary_dir / f"{fp.stem}.png")
+
+        return {
+            "num_scans": len(scan_files),
+            "mean_entropy": round(float(np.mean(entropies)), 5),
+            "mean_fg_fraction": round(float(np.mean(fg_fracs)), 5),
+        }
+
+    return _canary
 
 
 def _make_visual_callback(val_loader: DataLoader, cfg: dict[str, Any]):
@@ -665,7 +561,10 @@ def export_best_checkpoint_to_onnx(
 
     dynamic_axes: dict[str, dict[int, str]] = {"input": {0: "batch", 2: "height", 3: "width"}}
     for name in output_names:
-        dynamic_axes[name] = {0: "batch", 2: "out_h", 3: "out_w"}
+        if name == "f4":
+            dynamic_axes[name] = {0: "batch", 2: "h4", 3: "w4"}
+        else:
+            dynamic_axes[name] = {0: "batch", 2: "height", 3: "width"}
 
     dummy_x = torch.randn(1, in_channels, 128, 128, dtype=torch.float32)
 
@@ -743,6 +642,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-dir", type=Path, default=None, help="Directory with validation .tar shards")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for checkpoints & logs")
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint path (.pt) to resume from")
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Warm-start model weights from a prior phase checkpoint (.pt) without restoring optimizer/epoch (U-18)",
+    )
+    parser.add_argument(
+        "--gcs-sync-dir",
+        type=str,
+        default=None,
+        help="Optional gs://bucket/runs/<name> (or mirror dir) for async checkpoint sync & Spot SIGTERM flush (U-19)",
+    )
+    parser.add_argument(
+        "--holdout-scans-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of real holdout scan PNG/JPGs for periodic canary monitoring (U-25)",
+    )
+    parser.add_argument(
+        "--real-train-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of Phase 4 real pseudo-labeled/CVAT .tar shards (MixedSyntheticRealDataset, U-20)",
+    )
+    parser.add_argument(
+        "--mid-epoch-ckpt-every",
+        type=int,
+        default=0,
+        help="Optional step interval for mid-epoch checkpoint saving on Spot VMs (0 = epoch-end only)",
+    )
+    parser.add_argument(
+        "--crops-per-page",
+        type=int,
+        default=1,
+        help="Random crops drawn per page per epoch (default: 1; use 2-4 with LRU page cache, U-05)",
+    )
     parser.add_argument("--epochs", type=int, default=None, help="Override epoch count from config")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch size from config")
     parser.add_argument("--grad-accum", type=int, default=None, help="Override gradient accumulation steps")
@@ -792,6 +727,26 @@ def main(argv: list[str] | None = None) -> int:
         num_workers=args.num_workers,
         smoke_synthetic=args.smoke_synthetic,
         tile_size_override=args.tile_size,
+        real_train_dir=args.real_train_dir,
+        crops_per_page=args.crops_per_page,
+    )
+
+    syncer: GCSCheckpointSyncer | None = None
+    if args.gcs_sync_dir:
+        syncer = GCSCheckpointSyncer(args.gcs_sync_dir)
+
+    def _ckpt_callback(last_path: Path, is_best: bool, epoch: int, record: dict[str, Any]) -> None:
+        if syncer is not None:
+            syncer.sync_checkpoint_async(
+                last_path,
+                is_best=is_best,
+                history_path=Path(args.out_dir) / "history.jsonl",
+            )
+
+    canary_cb = (
+        _make_holdout_canary_callback(args.holdout_scans_dir, cfg)
+        if args.holdout_scans_dir is not None and args.holdout_scans_dir.exists()
+        else None
     )
 
     model = build_model_from_config(cfg)
@@ -804,27 +759,65 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         visual_callback=_make_visual_callback(val_loader, cfg),
         visual_every=args.visual_every,
+        checkpoint_callback=_ckpt_callback if syncer is not None else None,
+        canary_callback=canary_cb,
+        mid_epoch_ckpt_every=args.mid_epoch_ckpt_every,
     )
 
-    if args.resume is not None and args.resume.exists():
-        print(f"[dieza-v7] Resuming from checkpoint: {args.resume}")
+    # Register SIGTERM/SIGINT handler for Spot preemption safety (<30s grace period, U-19)
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        print(f"\n[dieza-v7] Received signal {signum}; requesting clean stop & checkpoint flush...", flush=True)
+        trainer.request_stop()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_stop_signal)
+            except (ValueError, OSError):
+                pass
+
+    if args.resume is not None:
+        if not args.resume.is_file():
+            raise FileNotFoundError(f"--resume checkpoint does not exist: {args.resume}")
+        print(f"[dieza-v7] Resuming from checkpoint: {args.resume}", flush=True)
         trainer.resume_from(args.resume)
+    elif args.init_from is not None:
+        if not args.init_from.is_file():
+            raise FileNotFoundError(f"--init-from checkpoint does not exist: {args.init_from}")
+        transfer = trainer.load_pretrained_weights(args.init_from, prefer_ema=True)
+        print(
+            f"[dieza-v7] Warm-started from {args.init_from}: "
+            f"loaded_keys={transfer['loaded_keys']} expanded={transfer['expanded_keys']} "
+            f"transfer={transfer['transfer_ratio'] * 100:.2f}%",
+            flush=True,
+        )
 
     print(
         f"[dieza-v7] Starting training | experiment={cfg.get('experiment', 'unnamed')} | "
         f"device={trainer.device} | amp={trainer.use_amp} ({trainer.amp_dtype}) | "
-        f"epochs={trainer.epochs} | grad_accum={trainer.grad_accum}"
+        f"epochs={trainer.epochs} | grad_accum={trainer.grad_accum}",
+        flush=True,
     )
 
-    summary = trainer.fit(
-        epochs=args.epochs,
-        max_train_steps=args.smoke_steps,
-        max_val_steps=args.smoke_steps,
-    )
+    try:
+        summary = trainer.fit(
+            epochs=args.epochs,
+            max_train_steps=args.smoke_steps,
+            max_val_steps=args.smoke_steps,
+        )
+    finally:
+        if syncer is not None:
+            syncer.close(timeout_sec=25.0)
+
     print(
         f"[dieza-v7] Finished | best_score={summary['best_score']:.4f} | "
-        f"best_ckpt={summary['best_checkpoint']}"
+        f"best_ckpt={summary['best_checkpoint']} | interrupted={summary.get('interrupted', False)}",
+        flush=True,
     )
+
+    if summary.get("interrupted", False):
+        return 143
 
     if args.export_onnx:
         best_ckpt = Path(summary["best_checkpoint"])

@@ -11,11 +11,15 @@ import torch
 
 from dieza_unet_v7.constants import CHORAL_ALPHABET, GEOM_CHANNELS, V6_CLASSES, V7_CLASSES
 from dieza_unet_v7.models import (
+    GRN,
     DiezaUNetV7,
     DiezaUNetV7TextHead,
     DiezaUNetV7Vision,
+    LayerNorm2d,
     RepConvBlock,
+    StripConvNeXtBlock,
     build_model_from_config,
+    extract_bucketed_rois_numpy,
     load_config,
 )
 
@@ -24,6 +28,7 @@ CONFIG_DIR = REPO_ROOT / "configs"
 ALL_CONFIGS = [
     ("v7_0_base_dropin.yaml", len(V6_CLASSES), False, False),
     ("v7_5_multilabel_base.yaml", len(V7_CLASSES), True, False),
+    ("v7_5_multilabel_large.yaml", len(V7_CLASSES), True, False),
     ("v7_8_multitask_large.yaml", len(V7_CLASSES), True, True),
 ]
 
@@ -93,7 +98,9 @@ def test_all_configs_build_forward_and_backward(
     assert ("char_logits" in out) is has_text
     if has_text:
         assert out["f4"].shape == (2, model.vision.f4_channels, 16, 16)
-        assert out["char_logits"].shape == (3, 40, len(CHORAL_ALPHABET))
+        assert out["char_logits"].shape[0] == 3
+        assert out["char_logits"].shape[2] == len(CHORAL_ALPHABET)
+        assert out["text_input_lengths"].shape == (3,)
 
     assert "ds_logits" in out
     assert len(out["ds_logits"]) == 3
@@ -131,7 +138,7 @@ def test_dynamic_hw_shapes() -> None:
             x = torch.randn(1, 1, h, w)
             out = tiny(x)
             assert out["logits"].shape == (1, 32, h, w)
-            assert out["geom"].shape == (1, 6, h, w)
+            assert out["geom"].shape == (1, 8, h, w)
             if h % 4 == 0 and w % 4 == 0:
                 assert out["f4"].shape == (1, tiny.f4_channels, h // 4, w // 4)
 
@@ -269,11 +276,11 @@ def test_export_wrapper_contracts(geom_head: bool, text_head: bool, expected_kin
     elif expected_kind == "tuple2_geom":
         assert isinstance(res, tuple) and len(res) == 2
         assert res[0].shape == (1, 32, 64, 64)
-        assert res[1].shape == (1, 6, 64, 64)
+        assert res[1].shape == (1, 8, 64, 64)
     elif expected_kind == "tuple3":
         assert isinstance(res, tuple) and len(res) == 3
         assert res[0].shape == (1, 32, 64, 64)
-        assert res[1].shape == (1, 6, 64, 64)
+        assert res[1].shape == (1, 8, 64, 64)
         assert res[2].shape == (1, vision.f4_channels, 16, 16)
     else:
         assert isinstance(res, tuple) and len(res) == 2
@@ -291,25 +298,76 @@ def test_text_head_boxes_and_empty() -> None:
         num_layers=2,
         nhead=4,
         roi_size=(16, 160),
+        roi_buckets=(48, 96, 192, 384),
         feature_stride=4,
     )
+    # conv_encoder must use per-pixel LayerNorm2d (zero BatchNorm2d/GroupNorm right-pad leak, U-15 / #6)
+    assert not any(isinstance(m, (torch.nn.BatchNorm2d, torch.nn.GroupNorm)) for m in text_head.conv_encoder.modules())
+    assert any(isinstance(m, LayerNorm2d) for m in text_head.conv_encoder.modules())
+
     f4 = torch.randn(2, 128, 32, 48, requires_grad=True)
     boxes = torch.tensor(
         [
-            [0.0, 8.0, 12.0, 120.0, 40.0],
-            [0.0, 20.0, 60.0, 180.0, 96.0],
-            [1.0, 4.0, 16.0, 150.0, 52.0],
-            [1.0, 10.0, 80.0, 170.0, 120.0],
+            [0.0, 8.0, 12.0, 120.0, 40.0],    # aspect 4.0 -> w_valid=64 -> bucket 96 (T=24, valid=16)
+            [0.0, 20.0, 60.0, 180.0, 96.0],   # aspect 4.44 -> w_valid=72 -> bucket 96 (T=24, valid=18)
+            [1.0, 4.0, 16.0, 28.0, 40.0],     # aspect 1.0 -> w_valid=16 -> bucket 48 (T=12, valid=4)
+            [1.0, 10.0, 80.0, 170.0, 100.0],  # aspect 8.0 -> w_valid=128 -> bucket 192 (T=48, valid=32)
         ],
         dtype=torch.float32,
     )
 
-    char_logits = text_head(f4, boxes)
+    char_logits, in_lens, kpm = text_head.forward_with_lengths(f4, boxes)
     assert char_logits.dtype == torch.float32
-    assert char_logits.shape == (4, 40, 263)
+    assert char_logits.shape == (4, 48, 263)
+    assert in_lens.tolist() == [16, 18, 4, 32]
+    assert kpm.dtype == torch.bool and kpm.shape == (4, 48)
+    assert bool(kpm[2, 3].item()) is False and bool(kpm[2, 4].item()) is True
 
     char_logits.mean().backward()
     assert f4.grad is not None and f4.grad.abs().sum().item() > 0.0
+
+    # Verify LayerNorm2d + key_padding_mask completely isolate ALL valid tokens t=0..15
+    # from extreme right-pad mutations outside the 11-px conv halo (x >= 76) AND direct Transformer masking (U-15)
+    text_head.eval()
+    roi_a = torch.randn(1, 128, 16, 96)
+    roi_b = roi_a.clone()
+    roi_b[:, :, :, 76:] = 50.0  # outside conv receptive field of t=0..15 (max x = 4*15 + 11 = 71)
+    kpm_ab = torch.zeros((1, 24), dtype=torch.bool)
+    kpm_ab[0, 16:] = True
+    with torch.no_grad():
+        out_a = text_head.forward_from_roi(roi_a, key_padding_mask=kpm_ab)
+        out_b = text_head.forward_from_roi(roi_b, key_padding_mask=kpm_ab)
+    assert (out_a[:, :16, :] - out_b[:, :16, :]).abs().max().item() < 1e-5
+
+    # Direct TransformerEncoderLayer isolation test: mutating any masked token t=16..23 has 0 effect on t=0..15
+    seq_a = torch.randn(1, 24, 128)
+    seq_b = seq_a.clone()
+    seq_b[:, 16:, :] = 50.0
+    with torch.no_grad():
+        tr_a = text_head.transformer[0](seq_a, key_padding_mask=kpm_ab)
+        tr_b = text_head.transformer[0](seq_b, key_padding_mask=kpm_ab)
+    assert (tr_a[:, :16, :] - tr_b[:, :16, :]).abs().max().item() < 1e-5
+    # All-masked row must NOT produce NaN (#7)
+    all_kpm = torch.ones((1, 24), dtype=torch.bool)
+    with torch.no_grad():
+        out_all_masked = text_head.forward_from_roi(roi_a, key_padding_mask=all_kpm)
+    assert torch.isfinite(out_all_masked).all()
+
+    # Verify NumPy external RoIAlign matches PyTorch roi_align (half_pixel, sampling_ratio=0, #22)
+    buckets_np = extract_bucketed_rois_numpy(
+        f4.detach().numpy(), boxes.numpy(), roi_h=16, roi_buckets=(48, 96, 192, 384), feature_stride=4
+    )
+    with torch.no_grad():
+        pt_full, pt_lens, _ = text_head.forward_with_lengths(f4.detach(), boxes)
+        for b_info in buckets_np:
+            np_out = text_head.forward_from_roi(
+                torch.from_numpy(b_info["roi"]),
+                key_padding_mask=torch.from_numpy(b_info["key_padding_mask"]),
+            )
+            for local_i, orig_i in enumerate(b_info["indices"].tolist()):
+                t_val = int(pt_lens[orig_i].item())
+                diff_np = (pt_full[orig_i, :t_val] - np_out[local_i, :t_val]).abs().max().item()
+                assert diff_np < 1e-4, f"NumPy vs PyTorch RoIAlign mismatch: {diff_np:.2e}"
 
     # Empty boxes returns [0, T, 263]
     empty_boxes = torch.zeros((0, 5), dtype=torch.float32)
@@ -328,6 +386,30 @@ def test_text_head_boxes_and_empty() -> None:
     assert "char_logits" not in out_none
     assert "char_logits" not in out_empty
     assert "f4" in out_none
+
+
+def test_blocks_layernorm2d_grn_fp16_and_geom_prior_bias() -> None:
+    # U-08: StripConvNeXtBlock main norm is LayerNorm2d (RepConvBlock & CoordAtt.bn1 keep BN by design, #19)
+    blk = StripConvNeXtBlock(32, strip_kernel=7)
+    assert isinstance(blk.norm, LayerNorm2d)
+    blk_pure = StripConvNeXtBlock(32, strip_kernel=7, use_rep_blocks=False, use_coord_att=False)
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in blk_pure.modules())
+
+    # U-29: GRN must stay finite in FP16 even when |x| >= 256 (256^2 = 65536 > fp16 max 65504)
+    grn = GRN(16)
+    x_big = torch.full((1, 16, 8, 8), 300.0, dtype=torch.float16)
+    y_big = grn(x_big)
+    assert y_big.dtype == torch.float16
+    assert torch.isfinite(y_big).all()
+    y_big_half = grn.half()(x_big)
+    assert y_big_half.dtype == torch.float16
+    assert torch.isfinite(y_big_half).all()
+
+    # U-13: GeometryHead initializes heatmap prior bias[0:2] = -4.6
+    vision = _make_tiny_vision(geom_head=True, text_head=False)
+    assert vision.geom_head is not None and vision.geom_head.proj.bias is not None
+    assert vision.geom_head.proj.bias[0].item() == pytest.approx(-4.6, abs=1e-5)
+    assert vision.geom_head.proj.bias[1].item() == pytest.approx(-4.6, abs=1e-5)
 
 
 def test_parameter_counts() -> None:
@@ -384,7 +466,7 @@ def test_onnx_opset17_dynamic_hw_export_and_ort_parity(tmp_path: Path) -> None:
             diff = float(np.max(np.abs(pt_t.numpy() - ort_a)))
             assert diff < 1e-4, f"ORT parity failed for {name} on {h}x{w}: max_abs_diff={diff:.2e}"
 
-    # Export and verify DiezaUNetV7TextHead with dynamic N boxes
+    # Export and verify DiezaUNetV7TextHead via canonical external-RoI wrapper across dynamic W_roi buckets (U-15)
     text_head = DiezaUNetV7TextHead(
         in_channels=vision.f4_channels,
         d_model=64,
@@ -393,36 +475,35 @@ def test_onnx_opset17_dynamic_hw_export_and_ort_parity(tmp_path: Path) -> None:
         roi_size=(16, 160),
         feature_stride=4,
     ).eval()
+    text_wrapper = text_head.export_roi_wrapper().eval()
     text_onnx = tmp_path / "text_tiny.onnx"
-    dummy_f4 = torch.randn(1, vision.f4_channels, 24, 32)
-    dummy_boxes = torch.tensor([[0.0, 4.0, 8.0, 96.0, 40.0]], dtype=torch.float32)
+    dummy_roi = torch.randn(2, vision.f4_channels, 16, 96)
+    dummy_kpm = torch.zeros((2, 24), dtype=torch.bool)
+    dummy_kpm[0, 16:] = True
 
     torch.onnx.export(
-        text_head,
-        (dummy_f4, dummy_boxes),
+        text_wrapper,
+        (dummy_roi, dummy_kpm),
         str(text_onnx),
         opset_version=17,
-        input_names=["f4", "boxes"],
+        input_names=["roi", "key_padding_mask"],
         output_names=["char_logits"],
         dynamic_axes={
-            "f4": {0: "batch", 2: "h4", 3: "w4"},
-            "boxes": {0: "num_boxes"},
-            "char_logits": {0: "num_boxes"},
+            "roi": {0: "num_boxes", 3: "w_roi"},
+            "key_padding_mask": {0: "num_boxes", 1: "seq_len"},
+            "char_logits": {0: "num_boxes", 1: "seq_len"},
         },
         dynamo=False,
     )
 
     text_sess = ort.InferenceSession(str(text_onnx), providers=["CPUExecutionProvider"])
-    test_boxes = torch.tensor(
-        [
-            [0.0, 4.0, 8.0, 96.0, 40.0],
-            [0.0, 12.0, 44.0, 116.0, 84.0],
-        ],
-        dtype=torch.float32,
-    )
-    with torch.no_grad():
-        pt_chars = text_head(dummy_f4, test_boxes)
-    (ort_chars,) = text_sess.run(None, {"f4": dummy_f4.numpy(), "boxes": test_boxes.numpy()})
-    assert ort_chars.shape == (2, 40, len(CHORAL_ALPHABET))
-    diff_text = float(np.max(np.abs(pt_chars.numpy() - ort_chars)))
-    assert diff_text < 1e-4, f"TextHead ORT parity failed: max_abs_diff={diff_text:.2e}"
+    for n_b, w_roi, valid_t in [(3, 48, 8), (2, 192, 32)]:
+        roi_t = torch.randn(n_b, vision.f4_channels, 16, w_roi)
+        kpm_t = torch.zeros((n_b, w_roi // 4), dtype=torch.bool)
+        kpm_t[0, valid_t:] = True
+        with torch.no_grad():
+            pt_chars = text_wrapper(roi_t, kpm_t)
+        (ort_chars,) = text_sess.run(None, {"roi": roi_t.numpy(), "key_padding_mask": kpm_t.numpy()})
+        assert ort_chars.shape == (n_b, w_roi // 4, len(CHORAL_ALPHABET))
+        diff_text = float(np.max(np.abs(pt_chars.numpy() - ort_chars)))
+        assert diff_text < 1e-4, f"TextHead ORT parity failed (W_roi={w_roi}): max_abs_diff={diff_text:.2e}"

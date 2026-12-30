@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from dieza_unet_v7.constants import CHAR_TO_ID, CTC_BLANK, ID_TO_CHAR, TEXT_UNK
+from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER
 
 _CTC_BLANK_ID = CHAR_TO_ID[CTC_BLANK]
 _TEXT_UNK_ID = CHAR_TO_ID[TEXT_UNK]
@@ -43,13 +44,18 @@ def encode_text_targets(strings: Sequence[str]) -> tuple[torch.Tensor, torch.Ten
     return targets, target_lengths
 
 
-def ctc_greedy_decode(char_logits: torch.Tensor) -> list[str]:
+def ctc_greedy_decode(
+    char_logits: torch.Tensor,
+    input_lengths: torch.Tensor | Sequence[int] | None = None,
+) -> list[str]:
     """Greedy CTC decoding from batch-first character logits.
 
     Collapses consecutive repeated indices and removes blank (index 0).
+    When ``input_lengths`` is provided, timesteps ``>= input_lengths[i]`` (right-pad) are ignored.
 
     Args:
         char_logits: Tensor of shape [N, T, V] (float32/fp16/bf16).
+        input_lengths: Optional length per sequence of shape [N].
 
     Returns:
         List of N decoded strings preserving exact Unicode glyphs (ё, ѣ, ѳ, ѵ, ł, é, ...).
@@ -60,13 +66,24 @@ def ctc_greedy_decode(char_logits: torch.Tensor) -> list[str]:
         return []
 
     pred_ids = char_logits.detach().argmax(dim=-1).cpu().tolist()
+    lengths_list: list[int] | None = None
+    if input_lengths is not None:
+        if isinstance(input_lengths, torch.Tensor):
+            lengths_list = [int(v) for v in input_lengths.detach().cpu().tolist()]
+        else:
+            lengths_list = [int(v) for v in input_lengths]
+
     decoded: list[str] = []
-    for seq in pred_ids:
+    for row_idx, seq in enumerate(pred_ids):
+        limit = len(seq) if lengths_list is None else max(0, min(len(seq), lengths_list[row_idx]))
         chars: list[str] = []
         prev_idx = -1
-        for idx in seq:
+        for idx in seq[:limit]:
             if idx != prev_idx and idx != _CTC_BLANK_ID:
-                chars.append(ID_TO_CHAR.get(idx, TEXT_UNK))
+                if idx == _TEXT_UNK_ID:
+                    chars.append("\ufffd")
+                else:
+                    chars.append(ID_TO_CHAR.get(idx, "\ufffd"))
             prev_idx = idx
         decoded.append("".join(chars))
     return decoded
@@ -98,6 +115,7 @@ class FocalTverskyLoss(nn.Module):
         tversky_weight: float = 0.5,
         smooth: float = 1.0,
         eps: float = 1e-6,
+        do_bg: bool | None = None,
     ) -> None:
         super().__init__()
         if mode not in ("softmax", "sigmoid"):
@@ -110,6 +128,8 @@ class FocalTverskyLoss(nn.Module):
         self.tversky_weight = float(tversky_weight)
         self.smooth = float(smooth)
         self.eps = float(eps)
+        # Exclude BG (channel 0) from Sigmoid Tversky averaging by default (U-10)
+        self.do_bg = (mode == "softmax") if do_bg is None else bool(do_bg)
 
     def _prepare_weight(
         self,
@@ -157,28 +177,31 @@ class FocalTverskyLoss(nn.Module):
                 pt = torch.exp(-ce).clamp(min=self.eps, max=1.0)
                 focal_map = ((1.0 - pt) ** self.gamma) * ce
 
+                # Accumulate in float64 on CPU/CUDA (avoids FP32 cancellation in sum(p)-tp, U-30; MPS uses f32)
+                acc_dtype = torch.float32 if logits.device.type == "mps" else torch.float64
                 if w3 is not None:
                     focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
-                    w_flat = w3.reshape(-1)
-                    wp_sum = (probs * w4).sum(dim=(0, 2, 3))
+                    w_flat = w3.reshape(-1).to(acc_dtype)
+                    wp_sum = (probs.to(acc_dtype) * w4.to(acc_dtype)).sum(dim=(0, 2, 3))
                 else:
                     focal_loss = focal_map.mean()
                     w_flat = None
-                    wp_sum = probs.sum(dim=(0, 2, 3))
+                    wp_sum = probs.to(acc_dtype).sum(dim=(0, 2, 3))
 
                 # Memory-efficient exact Tversky without allocating [B, H, W, C] int64 one_hot
                 idx_flat = targets_idx.reshape(-1)
-                p_y = probs.gather(1, targets_idx.unsqueeze(1)).squeeze(1).reshape(-1)
-                tp = torch.zeros(c, device=logits.device, dtype=torch.float32)
-                wy = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                p_y = probs.gather(1, targets_idx.unsqueeze(1)).squeeze(1).reshape(-1).to(acc_dtype)
+                tp = torch.zeros(c, device=logits.device, dtype=acc_dtype)
+                wy = torch.zeros(c, device=logits.device, dtype=acc_dtype)
                 if w_flat is not None:
                     tp = tp.scatter_add(0, idx_flat, p_y * w_flat)
                     wy = wy.scatter_add(0, idx_flat, w_flat)
                 else:
                     tp = tp.scatter_add(0, idx_flat, p_y)
                     wy = wy.scatter_add(0, idx_flat, torch.ones_like(p_y))
-                fp = (wp_sum - tp).clamp_min(0.0)
-                fn = (wy - tp).clamp_min(0.0)
+                fp = (wp_sum - tp).clamp_min(0.0).float()
+                fn = (wy - tp).clamp_min(0.0).float()
+                tp = tp.float()
             elif targets.ndim == 4:
                 targets_oh = targets.to(device=logits.device, dtype=torch.float32)
                 ce = -(targets_oh * log_probs).sum(dim=1)
@@ -188,13 +211,13 @@ class FocalTverskyLoss(nn.Module):
                     focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
                     wp = probs * w4
                     tp = (wp * targets_oh).sum(dim=(0, 2, 3))
-                    fp = (wp.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
-                    fn = ((w4 * targets_oh).sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                    fp = (wp * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
+                    fn = ((1.0 - probs) * w4 * targets_oh).sum(dim=(0, 2, 3))
                 else:
                     focal_loss = focal_map.mean()
                     tp = (probs * targets_oh).sum(dim=(0, 2, 3))
-                    fp = (probs.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
-                    fn = (targets_oh.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                    fp = (probs * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
+                    fn = ((1.0 - probs) * targets_oh).sum(dim=(0, 2, 3))
             else:
                 raise ValueError(f"Expected softmax targets [B, H, W] or [B, C, H, W], got {tuple(targets.shape)}")
         else:
@@ -211,31 +234,35 @@ class FocalTverskyLoss(nn.Module):
             bce = F.binary_cross_entropy_with_logits(logits_f32, targets_oh, reduction="none")
             pt = torch.exp(-bce).clamp(min=self.eps, max=1.0)
             focal_map = ((1.0 - pt) ** self.gamma) * bce
+            # Compute fp and fn directly (eliminates ~3.19% FP32 cancellation error from sum(p)-tp, U-30)
             if w4 is not None:
                 focal_loss = (focal_map * w4).sum() / (w4.sum() * c).clamp_min(self.eps)
                 wp = probs * w4
                 tp = (wp * targets_oh).sum(dim=(0, 2, 3))
-                fp = (wp.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
-                fn = ((w4 * targets_oh).sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                fp = (wp * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
+                fn = ((1.0 - probs) * w4 * targets_oh).sum(dim=(0, 2, 3))
             else:
                 focal_loss = focal_map.mean()
                 tp = (probs * targets_oh).sum(dim=(0, 2, 3))
-                fp = (probs.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
-                fn = (targets_oh.sum(dim=(0, 2, 3)) - tp).clamp_min(0.0)
+                fp = (probs * (1.0 - targets_oh)).sum(dim=(0, 2, 3))
+                fn = ((1.0 - probs) * targets_oh).sum(dim=(0, 2, 3))
 
         tversky = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
+        if not self.do_bg and c > 1:
+            tversky = tversky[1:]
         tversky_loss = (1.0 - tversky).mean()
 
         return self.focal_weight * focal_loss + self.tversky_weight * tversky_loss
 
 
 class GeometryHeadLoss(nn.Module):
-    """Multi-channel loss for Head 2 (Geometry & Association, 6 channels).
+    """Multi-channel loss for Head 2 (Geometry & Association, 8 channels, U-12/U-13/U-14).
 
     Channels:
-        0, 1 (slur_start, slur_end): CenterNet penalty-reduced focal heatmap loss.
-        2, 3 (slur_offset_x, slur_offset_y): Masked SmoothL1Loss using geom_mask.
-        4, 5 (stem_up, stem_down): BCEWithLogitsLoss.
+        0, 1 (slur_start, slur_end): CenterNet penalty-reduced focal heatmap loss (atomic neg_loss.sum()).
+        2, 3 (slur_start_dx, slur_start_dy): Masked SmoothL1Loss using geom_mask[:, 0:1].
+        4, 5 (slur_end_dx, slur_end_dy): Masked SmoothL1Loss using geom_mask[:, 1:2].
+        6, 7 (stem_up, stem_down): BCEWithLogitsLoss with positive-class weight (stems < 0.5% px).
     """
 
     def __init__(
@@ -245,7 +272,8 @@ class GeometryHeadLoss(nn.Module):
         heatmap_weight: float = 1.0,
         offset_weight: float = 1.0,
         stem_weight: float = 1.0,
-        smooth_l1_beta: float = 1.0,
+        smooth_l1_beta: float = 0.1,
+        stem_pos_weight: float = 15.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -255,6 +283,7 @@ class GeometryHeadLoss(nn.Module):
         self.offset_weight = float(offset_weight)
         self.stem_weight = float(stem_weight)
         self.smooth_l1_beta = float(smooth_l1_beta)
+        self.stem_pos_weight = float(stem_pos_weight)
         self.eps = float(eps)
 
     def _centernet_focal_loss(self, hm_logits: torch.Tensor, hm_gt: torch.Tensor) -> torch.Tensor:
@@ -271,20 +300,36 @@ class GeometryHeadLoss(nn.Module):
         num_pos = pos_mask.float().sum()
         if num_pos > 0:
             return (pos_loss.sum() + neg_loss.sum()) / num_pos
-        return neg_loss.mean()
+        # Standard CenterNet empty-tile loss: sum() paired atomically with bias=-4.6 init (U-13)
+        return neg_loss.sum()
 
     def forward(
         self,
         geom_logits: torch.Tensor,
         geom_targets: torch.Tensor,
         geom_mask: torch.Tensor | None = None,
+        has_geom_gt: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if geom_logits.ndim != 4 or geom_logits.shape[1] != 6:
-            raise ValueError(f"Expected geom_logits of shape [B, 6, H, W], got {tuple(geom_logits.shape)}")
+        if geom_logits.ndim != 4 or geom_logits.shape[1] != 8:
+            raise ValueError(f"Expected geom_logits of shape [B, 8, H, W], got {tuple(geom_logits.shape)}")
         if geom_targets.shape != geom_logits.shape:
             raise ValueError(
                 f"geom_targets shape {tuple(geom_targets.shape)} != geom_logits shape {tuple(geom_logits.shape)}"
             )
+
+        # Gate ENTIRE GeometryHeadLoss (including neg_loss & stem_loss) by has_geom_gt (U-20 / #12)
+        if has_geom_gt is not None:
+            valid = has_geom_gt.to(device=geom_logits.device, dtype=torch.bool).reshape(-1)
+            if valid.shape[0] != geom_logits.shape[0]:
+                raise ValueError(
+                    f"has_geom_gt length {valid.shape[0]} != batch size {geom_logits.shape[0]}"
+                )
+            if not bool(valid.any().item()):
+                return geom_logits.float().sum() * 0.0
+            geom_logits = geom_logits[valid]
+            geom_targets = geom_targets[valid]
+            if geom_mask is not None:
+                geom_mask = geom_mask[valid]
 
         logits_f32 = geom_logits.float()
         targets_f32 = geom_targets.to(device=geom_logits.device, dtype=torch.float32)
@@ -292,30 +337,50 @@ class GeometryHeadLoss(nn.Module):
         # Channels 0, 1: CenterNet focal heatmap loss
         hm_loss = self._centernet_focal_loss(logits_f32[:, 0:2], targets_f32[:, 0:2])
 
-        # Channels 2, 3: Masked SmoothL1Loss for 2D offsets
-        off_pred = logits_f32[:, 2:4]
-        off_gt = targets_f32[:, 2:4]
+        # Channels 2:4 (start offsets) and 4:6 (end offsets): Masked SmoothL1Loss
         if geom_mask is None:
-            mask = (targets_f32[:, 0:2].max(dim=1, keepdim=True).values > 0.5).float()
+            start_mask = (targets_f32[:, 0:1] > 0.5).float()
+            end_mask = (targets_f32[:, 1:2] > 0.5).float()
         else:
             mask = geom_mask.to(device=geom_logits.device, dtype=torch.float32)
             if mask.ndim == 3:
-                mask = mask.unsqueeze(1)
-            elif mask.ndim != 4 or mask.shape[1] not in (1, 2):
+                start_mask = mask.unsqueeze(1)
+                end_mask = start_mask
+            elif mask.ndim == 4 and mask.shape[1] == 1:
+                start_mask = mask
+                end_mask = mask
+            elif mask.ndim == 4 and mask.shape[1] == 2:
+                start_mask = mask[:, 0:1]
+                end_mask = mask[:, 1:2]
+            else:
                 raise ValueError(
                     f"Expected geom_mask [B, H, W], [B, 1, H, W], or [B, 2, H, W], got {tuple(mask.shape)}"
                 )
 
-        mask_exp = mask.expand_as(off_pred)
-        sl1 = F.smooth_l1_loss(off_pred, off_gt, reduction="none", beta=self.smooth_l1_beta)
-        denom = mask_exp.sum()
+        start_mask_exp = start_mask.expand_as(logits_f32[:, 2:4])
+        end_mask_exp = end_mask.expand_as(logits_f32[:, 4:6])
+        sl1_start = F.smooth_l1_loss(
+            logits_f32[:, 2:4], targets_f32[:, 2:4], reduction="none", beta=self.smooth_l1_beta
+        )
+        sl1_end = F.smooth_l1_loss(
+            logits_f32[:, 4:6], targets_f32[:, 4:6], reduction="none", beta=self.smooth_l1_beta
+        )
+        denom = start_mask_exp.sum() + end_mask_exp.sum()
         if denom > 0:
-            offset_loss = (sl1 * mask_exp).sum() / denom
+            offset_loss = ((sl1_start * start_mask_exp).sum() + (sl1_end * end_mask_exp).sum()) / denom
         else:
-            offset_loss = off_pred.sum() * 0.0
+            offset_loss = logits_f32[:, 2:6].sum() * 0.0
 
-        # Channels 4, 5: Stem direction BCEWithLogitsLoss
-        stem_loss = F.binary_cross_entropy_with_logits(logits_f32[:, 4:6], targets_f32[:, 4:6])
+        # Channels 6, 7: Stem direction BCEWithLogitsLoss with pos_weight (stems < 0.5% px, U-14)
+        pos_w = torch.full(
+            (2, 1, 1),
+            self.stem_pos_weight,
+            device=logits_f32.device,
+            dtype=torch.float32,
+        )
+        stem_loss = F.binary_cross_entropy_with_logits(
+            logits_f32[:, 6:8], targets_f32[:, 6:8], pos_weight=pos_w
+        )
 
         return (
             self.heatmap_weight * hm_loss
@@ -432,19 +497,95 @@ class DiezaMultiTaskLoss(nn.Module):
             train_cfg.get("text_loss_weight", 0.8 if model_cfg.get("text_head", False) else 0.0)
         )
 
-        self.geom_loss = GeometryHeadLoss()
+        self.geom_loss = GeometryHeadLoss(
+            smooth_l1_beta=float(train_cfg.get("smooth_l1_beta", 0.1)),
+            stem_pos_weight=float(train_cfg.get("stem_pos_weight", 15.0)),
+        )
         self.text_loss = ChoralCTCLoss(
             label_smoothing=float(train_cfg.get("text_label_smoothing", 0.0))
         )
 
     @staticmethod
-    def _resize_mask_nearest(tensor: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
-        if tensor.shape[-2:] == size:
-            return tensor
-        if tensor.ndim == 3:
-            out = F.interpolate(tensor.unsqueeze(1).float(), size=size, mode="nearest").squeeze(1)
-            return out.to(dtype=tensor.dtype)
-        return F.interpolate(tensor.float(), size=size, mode="nearest").to(dtype=tensor.dtype)
+    def _downsample_targets_for_ds(
+        targets: torch.Tensor,
+        size: tuple[int, int],
+        num_classes: int,
+        scale_idx: int,
+    ) -> torch.Tensor:
+        """Stroke-preserving Deep Supervision downsampling (U-09).
+
+        - Softmax 3D int64 [B, H, W]: per-class binary adaptive_max_pool2d projected via V6_PRIORITY_ORDER
+          so 1-2px staff lines, dots, and accidentals survive without Other(23) overwriting them.
+        - Sigmoid 4D float32 [B, C, H, W]: adaptive_max_pool2d on FG channels 1..C-1 for 1/2 & 1/4
+          (adaptive_avg_pool2d thresholded at 0.25 for 1/8 so 2.5px staff spacing doesn't merge),
+          with BG channel 0 strictly recomputed as ``1 - max(fg_ds)``.
+        """
+        if targets.shape[-2:] == size:
+            return targets
+
+        if targets.ndim == 3:
+            b = targets.shape[0]
+            device = targets.device
+            out = torch.zeros((b, size[0], size[1]), dtype=targets.dtype, device=device)
+            # Apply in V6_PRIORITY_ORDER (lowest -> highest) so higher-priority thin symbols win
+            priority = [c for c in V6_PRIORITY_ORDER if 0 < c < num_classes]
+            remaining = [c for c in range(1, num_classes) if c not in priority]
+            for cid in priority + remaining:
+                cls_bin = (targets == cid).unsqueeze(1).float()
+                if scale_idx < 2:
+                    pooled = F.adaptive_max_pool2d(cls_bin, size).squeeze(1) > 0.5
+                else:
+                    pooled = F.adaptive_avg_pool2d(cls_bin, size).squeeze(1) >= 0.25
+                out = torch.where(pooled, torch.full_like(out, cid), out)
+            return out
+
+        # 4D multi-label [B, C, H, W]
+        t_f = targets.float()
+        if t_f.shape[1] <= 1:
+            return F.adaptive_max_pool2d(t_f, size).to(dtype=targets.dtype)
+
+        fg = t_f[:, 1:]
+        if scale_idx < 2:
+            fg_ds = F.adaptive_max_pool2d(fg, size)
+        else:
+            # On 1/8 scale (2.5px staff spacing), avoid max_pool merging adjacent staff lines
+            fg_ds = (F.adaptive_avg_pool2d(fg, size) >= 0.25).float()
+        bg_ds = (1.0 - fg_ds.max(dim=1, keepdim=True).values).clamp(0.0, 1.0)
+        return torch.cat([bg_ds, fg_ds], dim=1).to(dtype=targets.dtype)
+
+    @staticmethod
+    def _downsample_weights_for_ds(
+        overlap_weight: torch.Tensor | None,
+        confidence_weight: torch.Tensor | None,
+        size: tuple[int, int],
+    ) -> torch.Tensor | None:
+        """Pool overlap_weight and confidence_weight SEPARATELY before multiplying (U-09 / U-20).
+
+        Prevents max_pool from pulling an uncertain (0.0) cell up to 3.0 via a single confident pixel.
+        """
+        ds_ow: torch.Tensor | None = None
+        if overlap_weight is not None:
+            ow_4d = overlap_weight.unsqueeze(1).float() if overlap_weight.ndim == 3 else overlap_weight.float()
+            ds_ow = F.adaptive_avg_pool2d(ow_4d, size)
+            if overlap_weight.ndim == 3:
+                ds_ow = ds_ow.squeeze(1)
+
+        ds_conf: torch.Tensor | None = None
+        if confidence_weight is not None:
+            cw_4d = (
+                confidence_weight.unsqueeze(1).float()
+                if confidence_weight.ndim == 3
+                else confidence_weight.float()
+            )
+            avg_c = F.adaptive_avg_pool2d(cw_4d, size)
+            # Conservative gate: cells dominated by uncertain pixels (< 0.75 avg confidence) drop to 0.0
+            ds_conf = torch.where(avg_c >= 0.75, avg_c, torch.zeros_like(avg_c))
+            if confidence_weight.ndim == 3:
+                ds_conf = ds_conf.squeeze(1)
+
+        if ds_ow is not None and ds_conf is not None:
+            return ds_ow * ds_conf
+        return ds_ow if ds_ow is not None else ds_conf
 
     def _resolve_overlap_weight(
         self,
@@ -481,26 +622,35 @@ class DiezaMultiTaskLoss(nn.Module):
             raise KeyError("Batch must contain 'mask', 'masks', or 'target' for OMR loss")
 
         overlap_weight = self._resolve_overlap_weight(batch, targets)
-        loss_omr = self.omr_loss(logits, targets, overlap_weight=overlap_weight)
+        confidence_weight = batch.get("confidence_weight")
+        if overlap_weight is not None and confidence_weight is not None:
+            full_weight: torch.Tensor | None = overlap_weight.float() * confidence_weight.to(
+                device=overlap_weight.device, dtype=torch.float32
+            )
+        elif overlap_weight is not None:
+            full_weight = overlap_weight
+        else:
+            full_weight = confidence_weight
 
-        # Deep Supervision with 0.4 geometric decay across scales
+        loss_omr = self.omr_loss(logits, targets, overlap_weight=full_weight)
+
+        # Deep Supervision with 0.4 geometric decay across scales (stroke-preserving + separate conf_w pooling)
         loss_ds = zero
         ds_logits = outputs.get("ds_logits")
         if ds_logits:
             ds_accum = zero
+            num_classes = int(logits.shape[1])
             for idx, ds_pred in enumerate(ds_logits):
                 weight = self.ds_decay ** (idx + 1)
                 ds_size = (ds_pred.shape[-2], ds_pred.shape[-1])
-                ds_target = self._resize_mask_nearest(targets, ds_size)
-                ds_ow = (
-                    self._resize_mask_nearest(overlap_weight, ds_size)
-                    if overlap_weight is not None
-                    else None
+                ds_target = self._downsample_targets_for_ds(
+                    targets, ds_size, num_classes=num_classes, scale_idx=idx
                 )
+                ds_ow = self._downsample_weights_for_ds(overlap_weight, confidence_weight, ds_size)
                 ds_accum = ds_accum + weight * self.omr_loss(ds_pred, ds_target, overlap_weight=ds_ow)
             loss_ds = ds_accum
 
-        # Head 2: Geometry loss
+        # Head 2: Geometry loss (gated per-sample by has_geom_gt so pseudo-labeled scans skip it, U-20)
         loss_geom = zero
         geom_targets = batch.get("geom")
         if geom_targets is None:
@@ -510,9 +660,10 @@ class DiezaMultiTaskLoss(nn.Module):
                 outputs["geom"],
                 geom_targets,
                 geom_mask=batch.get("geom_mask"),
+                has_geom_gt=batch.get("has_geom_gt"),
             )
 
-        # Head 3: Choral CTC text loss
+        # Head 3: Choral CTC text loss (uses width-bucketed text_input_lengths when available, U-15)
         loss_text = zero
         text_targets = batch.get("text_targets")
         if text_targets is None:
@@ -526,11 +677,14 @@ class DiezaMultiTaskLoss(nn.Module):
             and text_targets is not None
             and len(text_targets) > 0
         ):
+            in_lengths = outputs.get("text_input_lengths")
+            if in_lengths is None:
+                in_lengths = batch.get("text_input_lengths")
             loss_text = self.text_loss(
                 outputs["char_logits"],
                 text_targets,
                 target_lengths=batch.get("text_target_lengths"),
-                input_lengths=batch.get("text_input_lengths"),
+                input_lengths=in_lengths,
             )
 
         total = (

@@ -310,6 +310,50 @@ def test_pdmx_leak_free_split_and_blocklist():
     assert "split" in curated.columns and "stratum" in curated.columns
 
 
+def test_pdmx_openscore_lieder_holdout_and_union_find_keys():
+    """Regression coverage for U-24: 26 OpenScore Lieder IDs + song_id/best_arrangement/artist_name union."""
+    from dieza_unet_v7.data.pdmx_filter import (
+        DEFAULT_HOLDOUT_JSON_PATH,
+        OPENSCORE_LIEDER_HOLDOUT_IDS,
+        load_holdout_spec,
+    )
+
+    assert len(OPENSCORE_LIEDER_HOLDOUT_IDS) == 26
+    assert DEFAULT_HOLDOUT_JSON_PATH.exists()
+    json_ids, _ = load_holdout_spec(DEFAULT_HOLDOUT_JSON_PATH)
+    assert set(json_ids) == set(OPENSCORE_LIEDER_HOLDOUT_IDS)
+
+    # Every single one of the 26 Lieder IDs must be blocklisted (whether in song_id or mxl path)
+    for lid in OPENSCORE_LIEDER_HOLDOUT_IDS:
+        assert is_blocklisted_row(pd.Series({"song_id": lid, "composer_name": "Schubert", "title": "Lied"}))
+        assert is_blocklisted_row(pd.Series({"song_id": "other", "mxl": f"0/{lid}.mxl", "title": "Lied"}))
+
+    # Connected component union across song_id, best_arrangement, and artist_name
+    rows = []
+    for i in range(40):
+        rows.append(
+            {
+                "song_id": f"s_{i}",
+                "best_arrangement": f"arr_{i}",
+                "composer_name": f"Comp {i}",
+                "artist_name": f"Artist {i}",
+                "title": f"Work {i}",
+                "mxl": f"{i}.mxl",
+            }
+        )
+    # Chain 3 rows: row A shares best_arrangement with B, row B shares artist_name with C
+    rows.extend(
+        [
+            {"song_id": "chain_a", "best_arrangement": "shared_arr", "composer_name": "C1", "artist_name": "A1", "title": "T1", "mxl": "a.mxl"},
+            {"song_id": "chain_b", "best_arrangement": "shared_arr", "composer_name": "C2", "artist_name": "SharedArtist", "title": "T2", "mxl": "b.mxl"},
+            {"song_id": "chain_c", "best_arrangement": "other_arr", "composer_name": "C3", "artist_name": "SharedArtist", "title": "T3", "mxl": "c.mxl"},
+        ]
+    )
+    sp = split_train_val_test(pd.DataFrame(rows), val_frac=0.25, test_frac=0.25, seed=7)
+    chain_splits = sp.loc[sp["song_id"].isin(["chain_a", "chain_b", "chain_c"]), "split"]
+    assert chain_splits.nunique() == 1, f"Chain leaked across splits: {chain_splits.tolist()}"
+
+
 def test_pdmx_real_schema_and_dedup_backfill():
     """Verify real PDMX.csv schema (subset:valid_mxl_pdf, path/song_name, tracks/n_tracks/complexity)
     and priority tiering from subset:rated_deduplicated -> subset:deduplicated backfill."""
@@ -765,32 +809,49 @@ def test_masks_overlap_weights_and_geom_targets():
     # Overlap of Staff + Slur + Dynamic -> 3.0
     assert float(weights[20, 20]) == 3.0
 
-    # CenterNet geometry targets
+    # CenterNet geometry targets (8 channels, TARGET_INTERLINE=20.0, integer peaks == 1.0, 2-ch mask)
     stem_up = np.zeros((h, w), dtype=np.uint8)
     stem_down = np.zeros((h, w), dtype=np.uint8)
     stem_up[10:25, 10] = 1
     stem_down[30:45, 40] = 1
     slurs = [
         {
-            "start": [12.0, 20.0],
+            "kind": "slur",
+            "start": [12.3, 20.4],  # sub-pixel -> integer peak MUST still be exactly 1.0 (U-12)
             "end": [44.0, 24.0],
-            "start_note": [12.0, 28.0],
+            "start_note": [12.3, 28.4],
             "end_note": [44.0, 32.0],
-        }
+        },
+        {
+            # Adjacent slur starting at the exact end of the first slur (start+end junction, U-14)
+            "kind": "slur",
+            "start": [44.0, 24.0],
+            "end": [63.7, 24.0],  # border sx = w - 0.3 must clamp safely to w - 1 (#30)
+            "start_note": [44.0, 34.0],
+            "end_note": [63.7, 34.0],
+            "end_valid": False,  # spanning endpoint -> offset_valid_mask[1] must stay 0 (#2)
+        },
     ]
     geom, valid = build_geom_targets(h, w, slurs, stem_up_mask=stem_up, stem_down_mask=stem_down, sigma=3.0)
-    assert geom.shape == (6, h, w) and geom.dtype == np.float32
-    assert valid.shape == (h, w) and valid.dtype == np.float32
-    # Gaussian peaks at start & end endpoints
+    assert geom.shape == (8, h, w) and geom.dtype == np.float32
+    assert valid.shape == (2, h, w) and valid.dtype == np.float32
+    # Integer-centered Gaussian peaks == 1.0 even for subpixel (12.3, 20.4) and border (63.7, 24.0)
     assert pytest.approx(float(geom[0, 20, 12]), abs=1e-5) == 1.0
     assert pytest.approx(float(geom[1, 24, 44]), abs=1e-5) == 1.0
-    # Normalized offset at start point: dx=0, dy=(28-20)/64 = 0.125
-    assert float(valid[20, 12]) == 1.0
+    assert pytest.approx(float(geom[1, 24, 63]), abs=1e-5) == 1.0
+    # Normalized offset by TARGET_INTERLINE=20.0 at start point: dx=0, dy=(28.4-20.4)/20.0 = 0.4
+    assert float(valid[0, 20, 12]) == 1.0
     assert pytest.approx(float(geom[2, 20, 12]), abs=1e-5) == 0.0
-    assert pytest.approx(float(geom[3, 20, 12]), abs=1e-5) == 8.0 / 64.0
-    # Stem direction channels
-    np.testing.assert_array_equal(geom[4], stem_up.astype(np.float32))
-    np.testing.assert_array_equal(geom[5], stem_down.astype(np.float32))
+    assert pytest.approx(float(geom[3, 20, 12]), abs=1e-5) == 8.0 / 20.0
+    # Adjacent start+end junction at (44, 24) keeps BOTH start_dy (10/20) and end_dy (8/20) separate!
+    assert float(valid[0, 24, 44]) == 1.0 and float(valid[1, 24, 44]) == 1.0
+    assert pytest.approx(float(geom[3, 24, 44]), abs=1e-5) == 10.0 / 20.0
+    assert pytest.approx(float(geom[5, 24, 44]), abs=1e-5) == 8.0 / 20.0
+    # Spanning endpoint at (63, 24) has heatmap peak == 1.0, but end offset mask == 0.0
+    assert float(valid[1, 24, 63]) == 0.0
+    # Stem direction channels (6, 7)
+    np.testing.assert_array_equal(geom[6], stem_up.astype(np.float32))
+    np.testing.assert_array_equal(geom[7], stem_down.astype(np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -892,8 +953,8 @@ def test_webdataset_dataset_and_collate_end_to_end(tmp_path: pathlib.Path):
     assert 0.0 <= float(batch["image"].min()) and float(batch["image"].max()) <= 1.0
     assert batch["mask"].shape == (2, 32, 512, 512) and batch["mask"].dtype == torch.float32
     assert batch["overlap_weight"].shape == (2, 512, 512) and batch["overlap_weight"].dtype == torch.float32
-    assert batch["geom"].shape == (2, 6, 512, 512) and batch["geom"].dtype == torch.float32
-    assert batch["geom_mask"].shape == (2, 512, 512) and batch["geom_mask"].dtype == torch.float32
+    assert batch["geom"].shape == (2, 8, 512, 512) and batch["geom"].dtype == torch.float32
+    assert batch["geom_mask"].shape == (2, 2, 512, 512) and batch["geom_mask"].dtype == torch.float32
 
     n_boxes = batch["text_boxes"].shape[0]
     assert n_boxes > 0

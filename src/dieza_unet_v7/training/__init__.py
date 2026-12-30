@@ -16,6 +16,9 @@ from dieza_unet_v7.training.metrics import (
     compute_class_iou,
     compute_rare_miou,
     edit_distance,
+    evaluate_geometry_predictions,
+    evaluate_predicted_box_ocr,
+    measure_system_tile_coverage,
 )
 from dieza_unet_v7.training.trainer import DiezaTrainer
 
@@ -34,4 +37,7 @@ __all__ = [
     "ctc_greedy_decode",
     "edit_distance",
     "encode_text_targets",
+    "evaluate_geometry_predictions",
+    "evaluate_predicted_box_ocr",
+    "measure_system_tile_coverage",
 ]

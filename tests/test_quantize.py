@@ -20,10 +20,12 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from dieza_unet_v7.export import (
     benchmark_onnx_model,
+    collect_sensitive_nodes,
     convert_onnx_to_fp16,
     export_text_onnx,
     export_vision_onnx,
     quantize_onnx_int8_dynamic,
+    quantize_onnx_int8_static,
 )
 from dieza_unet_v7.models import build_model_from_config
 from dieza_unet_v7.training.ema import ModelEMA
@@ -45,7 +47,7 @@ def _tiny_v7_config(text_head: bool = True, geom_head: bool = True) -> dict:
             "bottleneck_attention_layers": 1,
             "deep_supervision": True,
             "geom_head": geom_head,
-            "geom_channels": 6,
+            "geom_channels": 8,
             "text_head": text_head,
             "text_d_model": 32,
             "text_decoder_layers": 1,
@@ -117,7 +119,7 @@ def test_convert_onnx_to_fp16_keep_io_types_on_tiny_v7(tmp_path: pathlib.Path) -
     text_res = convert_onnx_to_fp16(text_fp32, text_fp16, keep_io_types=True)
     assert text_res["passed"] is True
     assert text_res["fp16_size_bytes"] < text_res["fp32_size_bytes"]
-    assert text_res["input_types"] == {"f4": "tensor(float)", "boxes": "tensor(float)"}
+    assert text_res["input_types"] == {"roi": "tensor(float)", "key_padding_mask": "tensor(bool)"}
     assert text_res["output_types"] == {"char_logits": "tensor(float)"}
     assert text_res["max_abs_diff"] < 5e-2
 
@@ -167,6 +169,65 @@ def test_quantize_onnx_int8_dynamic_and_benchmark(tmp_path: pathlib.Path) -> Non
         assert bench["file_size_mb"] > 0.0
         assert "CPUExecutionProvider" in bench["providers"]
     assert bench_int8["file_size_mb"] < bench_fp32["file_size_mb"]
+
+
+def test_quantize_onnx_int8_static_qdq_and_sensitive_nodes(tmp_path: pathlib.Path) -> None:
+    torch.manual_seed(101)
+    cfg = _tiny_v7_config(text_head=False, geom_head=False)
+    model = build_model_from_config(cfg)
+
+    vision_fp32 = tmp_path / "tiny_static_fp32.onnx"
+    vision_int8 = tmp_path / "tiny_static_int8_qdq.onnx"
+    export_vision_onnx(
+        model,
+        vision_fp32,
+        opset=17,
+        fuse=True,
+        verify_shapes=((1, 1, 64, 64),),
+        atol=1e-4,
+    )
+
+    # Sensitive nodes must come strictly from real node names present in the graph (U-21)
+    sensitive = collect_sensitive_nodes(vision_fp32)
+    graph_node_names = {n.name for n in onnx.load(str(vision_fp32)).graph.node if n.name}
+    assert len(sensitive) > 0
+    assert set(sensitive).issubset(graph_node_names)
+
+    rng = np.random.default_rng(77)
+    calib_feeds = [
+        {"input": rng.uniform(0.0, 1.0, size=(1, 1, 64, 64)).astype(np.float32)}
+        for _ in range(4)
+    ]
+    q_res = quantize_onnx_int8_static(
+        vision_fp32,
+        vision_int8,
+        calib_feeds=calib_feeds,
+        tile_size=64,
+        sample_inputs=calib_feeds[0],
+        op_types_to_quantize=("Conv",),
+        check_speed=True,
+        max_latency_ratio=10.0,  # generous threshold for tiny 64x64 test; real gate records ratio
+        benchmark_warmup=1,
+        benchmark_runs=2,
+    )
+    assert vision_int8.exists()
+    assert q_res["quant_mode"] == "static_qdq"
+    assert q_res["per_channel"] is True
+    assert q_res["op_types_to_quantize"] == ["Conv"]
+    assert q_res["excluded_nodes_count"] == len(sensitive)
+    assert q_res["calib_samples"] == 4
+    assert q_res["quality_gate_passed"] is True
+    assert "latency_ratio" in q_res["speed_gate"]
+    assert q_res["passed"] is True
+    assert np.isfinite(q_res["max_abs_diff"])
+
+    # Verify QDQ graph contains QuantizeLinear/DequantizeLinear and runs on dynamic shape
+    q_ops = {n.op_type for n in onnx.load(str(vision_int8)).graph.node}
+    assert "QuantizeLinear" in q_ops and "DequantizeLinear" in q_ops
+    sess = ort.InferenceSession(str(vision_int8), providers=["CPUExecutionProvider"])
+    out = sess.run(["logits"], {"input": rng.uniform(0.0, 1.0, size=(1, 1, 96, 96)).astype(np.float32)})[0]
+    assert out.shape == (1, 24, 96, 96)
+    assert np.all(np.isfinite(out))
 
 
 def test_export_model_cli_end_to_end(tmp_path: pathlib.Path) -> None:

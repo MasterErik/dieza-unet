@@ -41,8 +41,18 @@ def test_choral_alphabet_coverage_and_uniqueness():
 
 
 def test_geom_channels():
-    assert len(GEOM_CHANNELS) == 6
-    assert len(set(GEOM_CHANNELS)) == 6
+    assert len(GEOM_CHANNELS) == 8
+    assert len(set(GEOM_CHANNELS)) == 8
+    assert GEOM_CHANNELS == (
+        "slur_start",
+        "slur_end",
+        "slur_start_dx",
+        "slur_start_dy",
+        "slur_end_dx",
+        "slur_end_dy",
+        "stem_up",
+        "stem_down",
+    )
 
 
 if __name__ == "__main__":

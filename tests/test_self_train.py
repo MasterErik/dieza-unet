@@ -25,6 +25,7 @@ from dieza_unet_v7.models import DiezaUNetV7, DiezaUNetV7TextHead, build_model_f
 from dieza_unet_v7.training.self_train import (
     MixedSyntheticRealDataset,
     export_cvat_package,
+    extract_candidate_text_boxes,
     generate_pseudo_label_from_logits,
     rank_hardest_pages,
 )
@@ -91,14 +92,14 @@ def test_generate_pseudo_label_softmax_confidence_and_entropy() -> None:
 
 
 def test_generate_pseudo_label_sigmoid_multilabel_overlap_and_uncertainty() -> None:
-    # 32 classes sigmoid, 4x4 grid:
-    #   row 0: confident BG (p[0] ~0.99, all FG ~0.002)
+    # 32 classes sigmoid, 4x4 grid (U-10 / #12 / #23):
+    #   row 0: confident BG even when probs[0] drifted to ~0.30 (all FG ~0.002 -> bg_prob=1-max_fg=0.998 >= 0.90)
     #   row 1: confident overlapping FG: Staff(1) + Slur(24) + Dynamic(27) all ~0.99
     #   row 2: partial uncertain overlap: Staff(1) ~0.99, Sharp(9) ~0.55 -> weight MUST be 0.0
-    #   row 3: uncertain BG: p[0] ~0.73 < 0.90, all FG ~0.002 -> weight MUST be 0.0
+    #   row 3: uncertain BG: max_fg = sigmoid(-1.1) ~= 0.25 -> bg_prob ~= 0.75 < 0.90 -> weight MUST be 0.0
     logits = np.full((32, 4, 4), -6.0, dtype=np.float32)
 
-    logits[0, 0, :] = 5.0
+    logits[0, 0, :] = -0.85  # probs[0] ~= 0.30, all FG ~= 0.0025 -> still confident BG!
     logits[1, 1, :] = 5.0
     logits[24, 1, :] = 5.0
     logits[27, 1, :] = 5.0
@@ -106,7 +107,8 @@ def test_generate_pseudo_label_sigmoid_multilabel_overlap_and_uncertainty() -> N
     logits[1, 2, :] = 5.0
     logits[9, 2, :] = 0.2  # sigmoid(0.2) ~= 0.55 -> uncertain!
 
-    logits[0, 3, :] = 1.0  # sigmoid(1.0) ~= 0.73 < 0.90 -> uncertain BG!
+    logits[0, 3, :] = 5.0
+    logits[1, 3, :] = -1.1  # max_fg ~= 0.25 -> bg_prob ~= 0.75 < 0.90 -> uncertain BG!
 
     res = generate_pseudo_label_from_logits(
         logits,
@@ -129,6 +131,12 @@ def test_generate_pseudo_label_sigmoid_multilabel_overlap_and_uncertainty() -> N
     assert np.all(res["mask_u32"][2, :] == np.uint32(0))
     assert np.all(res["mask_u32"][3, :] == np.uint32(0))
     assert res["uncertain_fraction"] == pytest.approx(0.5, abs=1e-6)
+
+    # U-20 / #12: extract_candidate_text_boxes reads bit 22 directly from uint32 even when Slur(24) overlaps!
+    u32_overlap = np.zeros((48, 64), dtype=np.uint32)
+    u32_overlap[20:32, 10:40] = np.uint32((1 << 22) | (1 << 24))
+    boxes_u32 = extract_candidate_text_boxes(u32_overlap)
+    assert len(boxes_u32) == 1 and boxes_u32[0]["bbox"] == [10.0, 20.0, 40.0, 32.0]
 
 
 def test_rank_hardest_pages_orders_by_uncertainty_and_entropy() -> None:
@@ -215,10 +223,26 @@ def test_export_cvat_package_structure_and_json_validity(tmp_path: Path) -> None
     assert len(page_meta["text_boxes"]) >= 1
     assert page_meta["text_boxes"][0]["label"] == "Text"
 
-    # Indexed PNG preserves exact V7 class IDs (including Slur=24 and Text=22)
+    # Indexed PNG preserves exact V7 class IDs (including Slur=24 and Text=22) AND lossless u32 saved (#12)
     mask_png = np.asarray(Image.open(out_dir / page_meta["mask"]), dtype=np.uint8)
     assert mask_png.shape == (h, w)
     assert 1 in mask_png and 22 in mask_png and 24 in mask_png
+    assert "mask_u32" in page_meta and (out_dir / page_meta["mask_u32"]).exists()
+
+    # Roundtrip through scripts/import_cvat.py -> WebDataset shard (U-20)
+    ann["pages"][0]["text_boxes"][0]["text"] = "Слава"
+    ann_path.write_text(json.dumps(ann, ensure_ascii=False, indent=2), encoding="utf-8")
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import import_cvat
+
+    imported_dir = tmp_path / "cvat_shards"
+    imp_rep = import_cvat.import_cvat_package(out_dir, imported_dir)
+    assert imp_rep["num_pages"] == 1 and imp_rep["num_text_boxes"] == 1
+    ds_cvat = ChoralOmrDataset(imp_rep["shards"], tile_size=64, multilabel=True, augment=False)
+    cvat_item = ds_cvat[0]
+    assert cvat_item["has_geom_gt"] is False
+    assert cvat_item["text_strings"] == ["Слава"]
+    assert float(cvat_item["confidence_weight"].min()) == pytest.approx(1.0)
 
 
 def _make_shard(tar_path: Path, count: int, tag: str, h: int = 64, w: int = 64) -> Path:
@@ -290,13 +314,13 @@ def test_mixed_synthetic_real_dataset_ratio_and_collate(tmp_path: Path) -> None:
     assert batch["mask"].shape == (8, len(V7_CLASSES), 64, 64)
     assert batch["overlap_weight"].shape == (8, 64, 64)
     assert batch["geom"].shape == (8, len(GEOM_CHANNELS), 64, 64)
-    assert batch["geom_mask"].shape == (8, 64, 64)
+    assert batch["geom_mask"].shape == (8, 2, 64, 64)
     assert batch["text_boxes"].ndim == 2 and batch["text_boxes"].shape[1] == 5
     assert len(batch["text_strings"]) == batch["text_boxes"].shape[0]
     assert batch["text_targets"].ndim == 1
     assert batch["text_target_lengths"].shape[0] == len(batch["text_strings"])
 
-    # Verify confidence_weight from real pseudo-labeled samples folds into overlap_weight
+    # U-09 / U-20 (#8): confidence_weight MUST remain separate from overlap_weight for separate DS pooling!
     class _ConfRealWrapper:
         def __len__(self) -> int:
             return 1
@@ -316,8 +340,9 @@ def test_mixed_synthetic_real_dataset_ratio_and_collate(tmp_path: Path) -> None:
         seed=7,
     )
     sample_cw = mixed_cw[0]
-    assert float(sample_cw["overlap_weight"][:32, :].max()) == 0.0
-    assert float(sample_cw["overlap_weight"][32:, :].min()) >= 1.0
+    assert float(sample_cw["confidence_weight"][:32, :].max()) == 0.0
+    assert float(sample_cw["confidence_weight"][32:, :].min()) == 1.0
+    assert float(sample_cw["overlap_weight"][:32, :].min()) >= 1.0
 
 
 def test_v8_0_realscan_large_config_builds_valid_model() -> None:
@@ -328,7 +353,7 @@ def test_v8_0_realscan_large_config_builds_valid_model() -> None:
     assert cfg["model"]["num_classes"] == 32
     assert cfg["model"]["activation"] == "sigmoid"
     assert cfg["model"]["geom_head"] is True
-    assert cfg["model"]["geom_channels"] == 6
+    assert cfg["model"]["geom_channels"] == 8
     assert cfg["model"]["text_head"] is True
     assert cfg["data"]["tile_size"] == 1024
     assert cfg["data"]["synthetic_ratio"] == pytest.approx(0.70)
@@ -351,8 +376,8 @@ def test_v8_0_realscan_large_config_builds_valid_model() -> None:
     with torch.no_grad():
         out = model(x, boxes=boxes)
     assert out["logits"].shape == (1, 32, 64, 64)
-    assert out["geom"].shape == (1, 6, 64, 64)
-    assert out["char_logits"].shape == (1, 40, len(CHORAL_ALPHABET))
+    assert out["geom"].shape == (1, 8, 64, 64)
+    assert out["char_logits"].shape[0] == 1 and out["char_logits"].shape[2] == len(CHORAL_ALPHABET)
 
 
 @pytest.mark.skipif(
@@ -402,10 +427,13 @@ def test_pseudo_label_cli_smoke_v6_on_viskov_pdf() -> None:
     assert all(p.exists() for p in shard_paths)
 
     ds = ChoralOmrDataset(shard_paths, tile_size=256, multilabel=False, augment=False, seed=42)
-    assert len(ds) == 4
+    # 2 hardest pages were excluded into CVAT package BEFORE shard flush -> 4 - 2 = 2 pages in pseudo_shards
+    assert len(ds) == 2
     loader = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=choral_collate_fn)
     batch = next(iter(loader))
     assert batch["image"].shape == (2, 1, 256, 256)
     assert batch["mask"].shape == (2, 256, 256)
     assert batch["mask"].dtype == torch.int64
+    assert "confidence_weight" in batch
+    assert not bool(batch["has_geom_gt"].any())
     assert int(batch["mask"].max()) > 0

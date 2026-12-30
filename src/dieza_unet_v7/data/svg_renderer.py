@@ -13,10 +13,14 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import pathlib
 import random
 import re
 import unicodedata
 import zipfile
+from collections.abc import Sequence
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -37,21 +41,45 @@ verovio.enableLog(verovio.LOG_OFF)
 
 CLASS_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
 
+# Vendored open-license TTF/OTF directory (Tinos, PT Serif, DejaVu Serif, Charis SIL, Leipzig, Bravura)
+DEFAULT_FONT_DIR: pathlib.Path = pathlib.Path(__file__).resolve().parents[3] / "assets" / "fonts"
+
 # Supported SMuFL engraving fonts in Verovio
 MUSIC_FONTS: tuple[str, ...] = ("Leipzig", "Bravura", "Leland", "Gootville", "Petaluma")
 BUNDLED_MUSIC_FONTS: tuple[str, ...] = ("Leipzig", "Bravura")
+_MUSIC_FONT_NAMES_LOWER: frozenset[str] = frozenset(f.lower() for f in MUSIC_FONTS)
 
-# Text font variations for choral typography diversity
+# Open-license vendored text font variations for deterministic choral typography diversity (U-01)
 TEXT_FONT_PRESETS: tuple[str | None, ...] = (
     None,
-    "Times New Roman",
-    "Georgia",
+    "Tinos",
+    "PT Serif",
     "DejaVu Serif",
-    "Liberation Serif",
-    "Times New Roman italic",
-    "Georgia bold",
+    "Charis SIL",
+    "Tinos italic",
+    "PT Serif bold",
     "DejaVu Serif italic",
-    "Liberation Serif bold",
+    "Charis SIL bold",
+    "Tinos bold italic",
+    "PT Serif italic",
+    "DejaVu Serif bold",
+)
+
+# Map legacy/proprietary serif requests to metric-compatible vendored OFL fallbacks
+_FONT_FAMILY_FALLBACKS: dict[str, str] = {
+    "times new roman": "Tinos",
+    "times": "Tinos",
+    "liberation serif": "Tinos",
+    "georgia": "PT Serif",
+    "serif": "Tinos",
+}
+
+DEFAULT_SVG_ADDITIONAL_ATTRIBUTES: tuple[str, ...] = (
+    "slur@startid",
+    "slur@endid",
+    "tie@startid",
+    "tie@endid",
+    "staff@n",
 )
 
 # Elements that are non-drawing containers/metadata (skip entire subtree)
@@ -207,8 +235,74 @@ def _apply_transform(
     return tx + sx * x, ty + sy * y
 
 
+@lru_cache(maxsize=4)
+def get_available_verovio_fonts(resource_path: str | None = None) -> frozenset[str]:
+    """Discover SMuFL music fonts actually bundled with the installed Verovio resource directory."""
+    roots: list[pathlib.Path] = []
+    if resource_path:
+        roots.append(pathlib.Path(resource_path))
+    roots.append(pathlib.Path(verovio.__file__).resolve().parent / "data")
+
+    found: set[str] = set()
+    for base in roots:
+        fonts_dir = base / "fonts"
+        if not fonts_dir.is_dir():
+            continue
+        for p in fonts_dir.iterdir():
+            if not p.is_file():
+                continue
+            stem = p.stem
+            if (
+                p.suffix.lower() == ".woff2"
+                and not stem.endswith("_subset")
+                and not stem.lower().startswith("tinos")
+            ):
+                found.add(stem)
+    if not found:
+        return frozenset(BUNDLED_MUSIC_FONTS)
+    return frozenset(found)
+
+
+def resolve_font_dirs(font_dirs: Sequence[str | pathlib.Path] | None = None) -> list[str]:
+    """Return existing font directories containing .ttf/.otf files (env override -> explicit -> vendored)."""
+    candidates: list[pathlib.Path] = []
+    if font_dirs is not None:
+        candidates.extend(pathlib.Path(d) for d in font_dirs)
+    else:
+        env_dir = os.environ.get("DIEZA_FONT_DIR", "").strip()
+        if env_dir:
+            candidates.append(pathlib.Path(env_dir))
+        candidates.append(DEFAULT_FONT_DIR)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for d in candidates:
+        if not d.is_dir():
+            continue
+        has_fonts = any(p.suffix.lower() in (".ttf", ".otf") for p in d.iterdir() if p.is_file())
+        if not has_fonts:
+            continue
+        norm = str(d.resolve())
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+    return resolved
+
+
+def _is_smufl_pua_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0xE000 <= code <= 0xF8FF
+
+
+def _is_smufl_font_family(font_family: str | None) -> bool:
+    if not font_family:
+        return False
+    first = font_family.split(",", 1)[0].strip().strip("'\"").lower()
+    return first in _MUSIC_FONT_NAMES_LOWER
+
+
 def _parse_text_font_spec(text_font: str) -> tuple[str, str | None, str | None]:
-    """Parse e.g. 'Georgia bold italic' -> ('Georgia', 'bold', 'italic')."""
+    """Parse e.g. 'PT Serif bold italic' -> ('PT Serif', 'bold', 'italic')."""
     spec = text_font.strip()
     weight: str | None = None
     style: str | None = None
@@ -224,40 +318,67 @@ def _parse_text_font_spec(text_font: str) -> tuple[str, str | None, str | None]:
             pass
         else:
             kept.append(tok)
-    family = " ".join(kept).strip() or "Times New Roman"
+    family = " ".join(kept).strip() or "Tinos"
     return family, weight, style
 
 
-def _inject_text_font_css(svg_str: str, text_font: str) -> str:
-    """Inject CSS font-family/weight/style rules into a Verovio SVG for text typography diversity."""
-    family, weight, style = _parse_text_font_spec(text_font)
-    css_family = f"'{family}', serif" if "," not in family else family
-    decls = [f"font-family: {css_family} !important;"]
-    if weight:
-        decls.append(f"font-weight: {weight} !important;")
-    if style:
-        decls.append(f"font-style: {style} !important;")
-    css_rule = f"text, tspan {{ {' '.join(decls)} }}"
+def _build_css_font_family(family: str) -> str:
+    if "," in family:
+        return family
+    mapped = _FONT_FAMILY_FALLBACKS.get(family.strip().lower())
+    chain: list[str] = []
+    if mapped and mapped.lower() != family.strip().lower():
+        chain.append(f"'{mapped}'")
+    chain.append(f"'{family}'")
+    for fb in ("Tinos", "DejaVu Serif"):
+        if fb.lower() not in {c.strip("'\"").lower() for c in chain}:
+            chain.append(f"'{fb}'")
+    chain.append("serif")
+    return ", ".join(chain)
 
+
+def _inject_text_font_css(svg_str: str, text_font: str | None) -> str:
+    """Apply choral text typography to non-SMuFL text elements without clobbering Leipzig/Bravura tspans."""
     root = etree.fromstring(svg_str.encode("utf-8"))
-    # Update definition-scale font-family attribute as well
+    if text_font:
+        family, weight, style = _parse_text_font_spec(text_font)
+        css_family = _build_css_font_family(family)
+    else:
+        css_family = "'Tinos', 'DejaVu Serif', serif"
+        weight, style = None, None
+
+    # Update definition-scale default font-family so resvg_py with skip_system_fonts=True finds Tinos
     for el in root.iter():
         if _local_name(el.tag) == "svg" and "definition-scale" in (el.get("class") or "").split():
             el.set("font-family", css_family)
             break
 
-    # Append/create <style type="text/css">
-    style_el = None
-    for child in root:
-        if _local_name(child.tag) == "style":
-            style_el = child
-            break
-    if style_el is None:
-        style_el = etree.Element(f"{{{_SVG_NS}}}style", attrib={"type": "text/css"})
-        root.insert(0, style_el)
-        style_el.text = css_rule
-    else:
-        style_el.text = (style_el.text or "") + "\n" + css_rule
+    # Apply explicit typography directly on non-SMuFL <text>/<tspan> elements (never override Leipzig/Bravura!)
+    if text_font:
+        def _apply(el: etree._Element, in_smufl: bool) -> None:
+            tag = _local_name(el.tag)
+            if tag in _SKIP_TAGS:
+                return
+            el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+            if not el_smufl and el.text and any(_is_smufl_pua_char(ch) for ch in el.text):
+                el_smufl = True
+            if tag in ("text", "tspan") and not el_smufl:
+                has_smufl_child = any(
+                    _is_smufl_font_family(sub.get("font-family"))
+                    or (sub.text and any(_is_smufl_pua_char(ch) for ch in sub.text))
+                    for sub in el.iter()
+                    if sub is not el
+                )
+                if not has_smufl_child:
+                    el.set("font-family", css_family)
+                    if weight:
+                        el.set("font-weight", weight)
+                    if style:
+                        el.set("font-style", style)
+            for child in el:
+                _apply(child, el_smufl)
+
+        _apply(root, False)
 
     return etree.tostring(root, encoding="unicode")
 
@@ -276,28 +397,29 @@ def render_musicxml_to_svgs(
     font: str = "Leipzig",
     scale: int = 100,
     spacing_staff: int = 12,
+    spacing_system: int | None = None,
     page_width: int = 2100,
     page_height: int = 2970,
     max_pages: int = 4,
     text_font: str | None = None,
+    svg_additional_attributes: Sequence[str] | None = None,
+    resource_path: str | None = None,
 ) -> list[bytes]:
     """Render MusicXML (.xml or .mxl) bytes to per-page Verovio SVG bytes.
 
-    Args:
-        xml_bytes: Raw MusicXML or zipped .mxl bytes.
-        font: SMuFL engraving font name (Leipzig, Bravura, Leland, Gootville, Petaluma).
-        scale: Verovio scaling percentage (typical range 75..125).
-        spacing_staff: Verovio spacingStaff parameter.
-        page_width: Page width in Verovio units.
-        page_height: Page height in Verovio units.
-        max_pages: Maximum number of pages to render.
-        text_font: Optional CSS text font specification (e.g. 'Georgia', 'Times New Roman italic').
-
-    Returns:
-        List of UTF-8 encoded SVG byte strings (one per page, up to ``max_pages``).
+    Validates ``font`` against installed Verovio SMuFL fonts (no silent fallback under LOG_OFF)
+    and requests ``slur@startid``, ``slur@endid``, ``tie@startid``, ``tie@endid``, ``staff@n``
+    so Head 2 slur endpoints bind to exact note/chord IDs and staff numbers.
     """
     if max_pages <= 0:
         return []
+
+    avail_fonts = get_available_verovio_fonts(resource_path)
+    if font not in avail_fonts:
+        raise ValueError(
+            f"SMuFL font {font!r} is not installed in Verovio (available: {sorted(avail_fonts)}). "
+            "Vendor additional SMuFL resources or use one of the installed fonts."
+        )
 
     raw_xml = _unpack_musicxml_bytes(xml_bytes)
     try:
@@ -306,6 +428,14 @@ def render_musicxml_to_svgs(
         xml_str = raw_xml.decode("latin-1", errors="replace")
 
     tk = verovio.toolkit()
+    if resource_path:
+        tk.setResourcePath(str(resource_path))
+
+    attrs = (
+        list(svg_additional_attributes)
+        if svg_additional_attributes is not None
+        else list(DEFAULT_SVG_ADDITIONAL_ATTRIBUTES)
+    )
     options: dict[str, Any] = {
         "inputFrom": "musicxml",
         "font": font,
@@ -313,12 +443,16 @@ def render_musicxml_to_svgs(
         "spacingStaff": max(1, int(spacing_staff)),
         "pageWidth": max(400, int(page_width)),
         "pageHeight": max(400, int(page_height)),
+        # Keep header/footer disabled until pgHead/pgFoot parser is implemented (U-28)
         "header": "none",
         "footer": "none",
         "smuflTextFont": "none",
         "adjustPageHeight": True,
         "mnumInterval": 1,
+        "svgAdditionalAttribute": attrs,
     }
+    if spacing_system is not None:
+        options["spacingSystem"] = max(1, int(spacing_system))
     tk.setOptions(options)
 
     if not tk.loadData(xml_str):
@@ -330,8 +464,7 @@ def render_musicxml_to_svgs(
         svg_str = tk.renderToSVG(page_idx)
         if not svg_str or "<svg" not in svg_str:
             continue
-        if text_font:
-            svg_str = _inject_text_font_css(svg_str, text_font)
+        svg_str = _inject_text_font_css(svg_str, text_font)
         svgs.append(svg_str.encode("utf-8"))
 
     return svgs
@@ -439,6 +572,9 @@ def _classify_svg_leaf(tag: str, href: str, class_stack: list[frozenset[str]]) -
         if "artic" in classes or "fermata" in classes:
             return CLASS_TO_ID["Accent"]
         if "mNum" in classes or "reh" in classes:
+            # Decorative rehearsal-box border <rect> in <g class="reh"> is NOT BarNumber glyph ink
+            if "reh" in classes and tag == "rect":
+                return CLASS_TO_ID["Other"]
             return CLASS_TO_ID["BarNumber"]
 
         # Text-bearing groups (lyrics, tempo, directions, labels, fingerings)
@@ -718,16 +854,71 @@ def _extract_slur_endpoints(
     return p0, p1
 
 
+_WIDE_CHARS: frozenset[str] = frozenset("шщжмюыфдШЩЖМЮЫФДWMm")
+_NARROW_CHARS: frozenset[str] = frozenset("iIl1.,;:'!| ")
+
+
+def _estimate_text_width_vb(text: str, fs_vb: float) -> float:
+    """Estimate text advance width in viewBox units, accounting for wide Cyrillic glyphs (U-07)."""
+    if not text:
+        return fs_vb * 0.7
+    total = 0.0
+    for ch in text:
+        if ch in _WIDE_CHARS:
+            total += 0.90
+        elif ch in _NARROW_CHARS:
+            total += 0.36
+        elif ch.isupper() or ("\u0400" <= ch <= "\u04ff"):
+            total += 0.70
+        else:
+            total += 0.60
+    return max(fs_vb * total, fs_vb * 0.65 * len(text), fs_vb * 0.70)
+
+
 def _extract_font_size(text_elem: etree._Element, default_vb: float = 405.0) -> float:
-    """Extract effective non-zero font-size in viewBox units from a <text> or its <tspan> descendants."""
+    """Extract effective non-zero font-size in viewBox units, excluding SMuFL glyph tspans (U-27)."""
     sizes: list[float] = []
-    for el in text_elem.iter():
-        fs = el.get("font-size")
-        if fs:
-            val = _parse_length(fs)
-            if val > 1.0:
-                sizes.append(val)
+
+    def _walk_fs(el: etree._Element, in_smufl: bool) -> None:
+        is_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+        if not is_smufl and el.text and any(_is_smufl_pua_char(ch) for ch in el.text):
+            is_smufl = True
+        if not is_smufl:
+            fs = el.get("font-size")
+            if fs:
+                val = _parse_length(fs)
+                if val > 1.0:
+                    sizes.append(val)
+        for child in el:
+            _walk_fs(child, is_smufl)
+
+    _walk_fs(text_elem, False)
     return max(sizes) if sizes else default_vb
+
+
+def _split_text_and_smufl_segments(text_elem: etree._Element) -> list[tuple[bool, str]]:
+    """Split a <text> element into ordered (is_smufl, text) segments separating SMuFL PUA glyphs from prose."""
+    raw_parts: list[tuple[bool, str]] = []
+
+    def _emit_chars(s: str | None, force_smufl: bool) -> None:
+        if not s:
+            return
+        for ch in s:
+            is_sm = force_smufl or _is_smufl_pua_char(ch)
+            if raw_parts and raw_parts[-1][0] == is_sm:
+                raw_parts[-1] = (is_sm, raw_parts[-1][1] + ch)
+            else:
+                raw_parts.append((is_sm, ch))
+
+    def _walk_seg(el: etree._Element, in_smufl: bool) -> None:
+        is_sm = in_smufl or _is_smufl_font_family(el.get("font-family"))
+        _emit_chars(el.text, is_sm)
+        for child in el:
+            _walk_seg(child, is_sm)
+            _emit_chars(child.tail, is_sm)
+
+    _walk_seg(text_elem, False)
+    return raw_parts
 
 
 def _extract_text_group_info(
@@ -764,9 +955,62 @@ def _extract_text_group_info(
 
     items: list[dict[str, Any]] = []
 
-    # 1. Check <text> children (lyrics, directions, tempo, mNum, label, text-based dynamics)
+    # 1. Check <text> children (lyrics, directions, tempo, mNum, label, text/mixed dynamics)
     text_els = [ch for ch in group_elem if _local_name(ch.tag) == "text"]
     for te in text_els:
+        segments = _split_text_and_smufl_segments(te)
+        has_smufl_seg = any(is_sm for is_sm, _ in segments)
+        te_t = _compose_transform(group_t, _parse_transform(te.get("transform")))
+        tx = _parse_length(te.get("x"))
+        ty = _parse_length(te.get("y"))
+        ax, ay = _apply_transform(te_t, tx, ty)
+        fs_vb = _extract_font_size(te)
+        anchor = (te.get("text-anchor") or "start").strip().lower()
+
+        if has_smufl_seg:
+            # Split mixed <words>+<dynamics> inside <g class="dynam"><text> (U-27)
+            parsed_segs: list[tuple[str, str, float]] = []
+            for is_sm, seg_txt in segments:
+                if is_sm:
+                    decoded = "".join(
+                        _SMUFL_DYNAMIC_TEXT.get(f"{ord(ch):04X}", "")
+                        for ch in seg_txt
+                        if _is_smufl_pua_char(ch)
+                    )
+                    decoded = _normalize_text_for_choral(decoded)
+                    if decoded:
+                        parsed_segs.append(("dynamic", decoded, max(fs_vb * 0.9 * len(decoded), fs_vb)))
+                else:
+                    norm_seg = _normalize_text_for_choral(seg_txt)
+                    if norm_seg:
+                        seg_kind = "other" if kind == "dynamic" else kind
+                        parsed_segs.append((seg_kind, norm_seg, _estimate_text_width_vb(norm_seg, fs_vb)))
+
+            total_w = sum(w for _, _, w in parsed_segs)
+            if anchor == "middle":
+                cursor_x = ax - 0.5 * total_w
+            elif anchor == "end":
+                cursor_x = ax - total_w
+            else:
+                cursor_x = ax
+
+            vy1 = ay - 0.95 * fs_vb
+            vy2 = ay + 0.30 * fs_vb
+            for seg_kind, seg_str, seg_w in parsed_segs:
+                px1, py1 = _vb_to_px(cursor_x, vy1)
+                px2, py2 = _vb_to_px(cursor_x + seg_w, vy2)
+                items.append(
+                    {
+                        "text": seg_str,
+                        "kind": seg_kind,
+                        "est_bbox": [min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2)],
+                        "font_size_px": fs_vb * vb_to_px_y,
+                        "source_cid": source_cid,
+                    }
+                )
+                cursor_x += seg_w
+            continue
+
         raw_str = "".join(te.itertext())
         norm_str = _normalize_text_for_choral(raw_str)
         if not norm_str:
@@ -781,13 +1025,7 @@ def _extract_text_group_info(
             if not has_text_tspan:
                 continue
 
-        te_t = _compose_transform(group_t, _parse_transform(te.get("transform")))
-        tx = _parse_length(te.get("x"))
-        ty = _parse_length(te.get("y"))
-        ax, ay = _apply_transform(te_t, tx, ty)
-        fs_vb = _extract_font_size(te)
-        est_w_vb = max(fs_vb * 0.55 * max(len(norm_str), 1), fs_vb * 0.6)
-        anchor = (te.get("text-anchor") or "start").strip().lower()
+        est_w_vb = _estimate_text_width_vb(norm_str, fs_vb)
         if anchor == "middle":
             vx1, vx2 = ax - 0.5 * est_w_vb, ax + 0.5 * est_w_vb
         elif anchor == "end":
@@ -871,7 +1109,7 @@ def _snap_bbox_to_mask(
     if mask_bool is None or cx2 <= cx1 or cy2 <= cy1:
         return [cx1, cy1, max(cx2, cx1 + 1.0), max(cy2, cy1 + 1.0)]
 
-    pad_x = max(2, round(0.25 * font_size_px))
+    pad_x = max(3, round(0.45 * font_size_px))
     pad_y = max(3, round(0.35 * font_size_px))
     sx1 = max(0, math.floor(cx1) - pad_x)
     sy1 = max(0, math.floor(cy1) - pad_y)
@@ -894,9 +1132,26 @@ def _snap_bbox_to_mask(
     return [tx1, ty1, tx2, ty2]
 
 
-def _render_svg_rgba(svg_str: str, zoom: float) -> np.ndarray:
-    """Rasterize SVG string to straight-alpha RGBA uint8 [H, W, 4] via resvg_py."""
-    png_bytes = resvg_py.svg_to_bytes(svg_string=svg_str, zoom=float(zoom))
+def _render_svg_rgba(
+    svg_str: str,
+    zoom: float,
+    font_dirs: Sequence[str | pathlib.Path] | None = None,
+    skip_system_fonts: bool | None = None,
+) -> np.ndarray:
+    """Rasterize SVG string to straight-alpha RGBA uint8 [H, W, 4] via resvg_py with vendored TTF fonts."""
+    dirs = resolve_font_dirs(font_dirs)
+    skip_sys = bool(dirs) if skip_system_fonts is None else bool(skip_system_fonts)
+    kwargs: dict[str, Any] = {
+        "svg_string": svg_str,
+        "zoom": float(zoom),
+        "skip_system_fonts": skip_sys,
+    }
+    if dirs:
+        kwargs["font_dirs"] = dirs
+        kwargs["font_family"] = "Tinos"
+        kwargs["serif_family"] = "Tinos"
+        kwargs["sans_serif_family"] = "DejaVu Serif"
+    png_bytes = resvg_py.svg_to_bytes(**kwargs)
     with Image.open(io.BytesIO(png_bytes)) as im:
         rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
     return rgba
@@ -960,16 +1215,9 @@ def _extract_diacritic_mask(
                     diac_mask[dy1:dy2, cx1:cx2] |= ink_patch
                     marked_any = True
 
-        # Fallback to full upper ink band of the word, or upper diacritic zone rectangle
-        if not marked_any:
-            if text_ink is not None and np.any(text_ink[dy1:dy2, ix1:ix2]):
-                diac_mask[dy1:dy2, ix1:ix2] |= text_ink[dy1:dy2, ix1:ix2]
-            else:
-                for c_idx in diac_indices:
-                    cx1 = max(ix1, math.floor(ix1 + c_idx * char_w))
-                    cx2 = min(ix2, math.ceil(ix1 + (c_idx + 1) * char_w))
-                    if cx2 > cx1:
-                        diac_mask[dy1:dy2, cx1:cx2] = True
+        # Fallback ONLY to actual rasterized ink in upper band of the word (never fill blank paper, U-07)
+        if not marked_any and text_ink is not None and np.any(text_ink[dy1:dy2, ix1:ix2]):
+            diac_mask[dy1:dy2, ix1:ix2] |= text_ink[dy1:dy2, ix1:ix2]
 
     return diac_mask
 
@@ -979,29 +1227,14 @@ def rasterize_svg_to_multilabel(
     dpi_scale: float = 1.0,
     normalize_interline: bool = True,
     target_interline: float = TARGET_INTERLINE,
+    font_dirs: Sequence[str | pathlib.Path] | None = None,
+    skip_system_fonts: bool | None = None,
+    fail_on_empty_text: bool = True,
 ) -> dict[str, Any]:
     """Rasterize a Verovio SVG into grayscale image, 32-class uint32 bitmask, geometry, and text boxes.
 
     Uses leaf-element ``display="none"`` isolation (matching ``synthsvg.go``) so overlapping
     musical symbols each set their own bit ``1 << class_id`` in ``mask_u32``.
-
-    Args:
-        svg_bytes: UTF-8 encoded Verovio SVG bytes.
-        dpi_scale: Additional resolution multiplier applied on top of interline normalization.
-        normalize_interline: If True, scales vector rasterization so staff interline matches
-            ``target_interline`` (20.0 px, matching ``dieza-omr`` TargetIL).
-        target_interline: Target staff-line spacing in pixels (default 20.0).
-
-    Returns:
-        Dict with keys:
-          - ``image``: uint8 [H, W] grayscale engraving (white=255, black=0)
-          - ``mask_u32``: uint32 [H, W] 32-class multi-label bitmask (bit 0 = BG)
-          - ``slurs``: list[dict] with ``start_xy``, ``end_xy``, ``target_start_xy``,
-            ``target_end_xy``, ``kind`` (plus ``start``, ``end``, ``start_note``, ``end_note`` aliases)
-          - ``stem_up_mask``: bool [H, W]
-          - ``stem_down_mask``: bool [H, W]
-          - ``text_boxes``: list[dict] with ``bbox`` ([x1, y1, x2, y2]), ``text``, ``kind``
-          - ``interline_px``: float estimated staff-line spacing in output pixels
     """
     root = etree.fromstring(svg_bytes)
     svg_w, svg_h, vb_x, vb_y, vb_w, vb_h = _extract_svg_viewport(root)
@@ -1022,7 +1255,9 @@ def rasterize_svg_to_multilabel(
 
     # 1. Render full grayscale engraving first so exact raster (out_h, out_w) is authoritative
     full_svg_str = etree.tostring(root, encoding="unicode")
-    full_rgba = _render_svg_rgba(full_svg_str, zoom=zoom)
+    full_rgba = _render_svg_rgba(
+        full_svg_str, zoom=zoom, font_dirs=font_dirs, skip_system_fonts=skip_system_fonts
+    )
     out_h, out_w = int(full_rgba.shape[0]), int(full_rgba.shape[1])
     gray_u8 = _composite_rgba_on_white(full_rgba)
 
@@ -1038,8 +1273,14 @@ def rasterize_svg_to_multilabel(
     stem_up_leaves: list[etree._Element] = []
     stem_down_leaves: list[etree._Element] = []
     notehead_centers: list[tuple[float, float]] = []
-    raw_slurs: list[tuple[tuple[float, float], tuple[float, float], str]] = []
+    noteheads_by_staff: dict[str, list[tuple[float, float]]] = {}
+    noteheads_by_id: dict[str, list[tuple[float, float]]] = {}
+    note_id_to_staff: dict[str, str] = {}
+    staff_y_ranges: dict[str, list[float]] = {}
+    raw_slurs: list[dict[str, Any]] = []
     raw_text_items: list[dict[str, Any]] = []
+    has_visible_text_element = False
+    visible_text_cids: set[int] = set()
 
     text_group_classes = frozenset({"syl", "dir", "tempo", "dynam", "mNum", "reh", "label", "labelAbbr"})
 
@@ -1050,8 +1291,13 @@ def rasterize_svg_to_multilabel(
         elem: etree._Element,
         parent: etree._Element | None,
         parent_t: tuple[float, float, float, float],
+        grandparent_t: tuple[float, float, float, float],
         class_stack: list[frozenset[str]],
+        current_staff_n: str | None,
+        note_id_stack: list[str],
+        slur_meta: dict[str, Any] | None,
     ) -> None:
+        nonlocal has_visible_text_element
         tag = _local_name(elem.tag)
         if not tag or tag in _SKIP_TAGS:
             return
@@ -1059,20 +1305,47 @@ def rasterize_svg_to_multilabel(
         cur_t = _compose_transform(parent_t, _parse_transform(elem.get("transform")))
         cur_classes = frozenset((elem.get("class") or "").split())
 
+        next_staff_n = current_staff_n
+        if tag == "g" and "staff" in cur_classes:
+            sn = elem.get("data-n") or elem.get("id")
+            if sn:
+                next_staff_n = str(sn)
+
+        pushed_id = False
+        if tag == "g" and (cur_classes & {"note", "chord"}):
+            el_id = elem.get("id")
+            if el_id:
+                note_id_stack.append(el_id)
+                pushed_id = True
+
+        next_slur_meta = slur_meta
+        if tag == "g" and (cur_classes & {"slur", "tie"}):
+            next_slur_meta = {
+                "startid": (elem.get("data-startid") or "").lstrip("#"),
+                "endid": (elem.get("data-endid") or "").lstrip("#"),
+                "spanning": "spanning" in cur_classes,
+                "staff": next_staff_n,
+            }
+
         if tag in _DRAW_TAGS:
             cid = _classify_svg_leaf(tag, _get_href(elem), class_stack)
             draw_leaves.append((elem, cid))
 
-            # Track stem up/down direction from sibling notehead Y-center
+            if tag == "text":
+                txt_content = "".join(elem.itertext()).strip()
+                if txt_content and elem.get("display") != "none":
+                    has_visible_text_element = True
+                    visible_text_cids.add(cid)
+
+            # Track stem up/down direction from sibling notehead Y-center (using grandparent_t!)
             if cid == CLASS_TO_ID["Stem"] and parent is not None:
-                # parent is <g class="stem">; grandparent is <g class="note"> or <g class="chord">
                 grandparent = parent.getparent()
                 is_up = _extract_stem_direction(
                     stem_elem=parent,
                     stem_path=elem,
                     parent_elem=grandparent,
                     stem_t=cur_t,
-                    parent_t=parent_t,
+                    parent_t=grandparent_t,
                     defs_bboxes=defs_bboxes,
                 )
                 if is_up:
@@ -1080,7 +1353,7 @@ def rasterize_svg_to_multilabel(
                 else:
                     stem_down_leaves.append(elem)
 
-            # Track notehead centers
+            # Track notehead centers indexed by note/chord XML ID and staff number
             if tag == "use" and class_stack and "notehead" in class_stack[-1]:
                 gid = _get_href(elem).lstrip("#")
                 if gid in defs_bboxes:
@@ -1090,18 +1363,38 @@ def rasterize_svg_to_multilabel(
                     cx_vb, cy_vb = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
                 else:
                     cx_vb, cy_vb = cur_t[0] + 0.5 * native_interline_vb, cur_t[1]
-                notehead_centers.append(_vb_to_px(cx_vb, cy_vb))
+                pt_px = _vb_to_px(cx_vb, cy_vb)
+                notehead_centers.append(pt_px)
+                if next_staff_n is not None:
+                    noteheads_by_staff.setdefault(next_staff_n, []).append(pt_px)
+                    staff_y_ranges.setdefault(next_staff_n, []).append(pt_px[1])
+                for nid in note_id_stack:
+                    noteheads_by_id.setdefault(nid, []).append(pt_px)
+                    if next_staff_n is not None:
+                        note_id_to_staff.setdefault(nid, next_staff_n)
 
-            # Track slur / tie Bezier endpoints
+            # Track slur / tie Bezier endpoints with DOM @startid/@endid and staff context
             if tag == "path" and cid in (CLASS_TO_ID["Slur"], CLASS_TO_ID["Tie"]):
                 ep = _extract_slur_endpoints(elem, cur_t)
                 if ep is not None:
                     p0_px = _vb_to_px(ep[0][0], ep[0][1])
                     p1_px = _vb_to_px(ep[1][0], ep[1][1])
                     kind = "slur" if cid == CLASS_TO_ID["Slur"] else "tie"
-                    raw_slurs.append((p0_px, p1_px, kind))
+                    sm = next_slur_meta or {}
+                    raw_slurs.append(
+                        {
+                            "p0": p0_px,
+                            "p1": p1_px,
+                            "kind": kind,
+                            "startid": sm.get("startid", ""),
+                            "endid": sm.get("endid", ""),
+                            "spanning": bool(sm.get("spanning", False)),
+                            "staff": sm.get("staff", next_staff_n),
+                        }
+                    )
 
-            # Leaf drawing elements (including <text> containing <tspan>) do not recurse further
+            if pushed_id:
+                note_id_stack.pop()
             return
 
         # Extract text-box metadata on semantic text container groups
@@ -1121,10 +1414,12 @@ def rasterize_svg_to_multilabel(
 
         class_stack.append(cur_classes)
         for child in elem:
-            _walk(child, elem, cur_t, class_stack)
+            _walk(child, elem, cur_t, parent_t, class_stack, next_staff_n, note_id_stack, next_slur_meta)
         class_stack.pop()
+        if pushed_id:
+            note_id_stack.pop()
 
-    _walk(root, None, (0.0, 0.0, 1.0, 1.0), [])
+    _walk(root, None, (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), [], None, [], None)
 
     # 2. Isolate & rasterize each active class via leaf display="none"
     mask_u32 = np.zeros((out_h, out_w), dtype=np.uint32)
@@ -1148,7 +1443,9 @@ def rasterize_svg_to_multilabel(
                     el.set("display", "none")
 
             iso_svg = etree.tostring(root, encoding="unicode")
-            iso_rgba = _render_svg_rgba(iso_svg, zoom=zoom)
+            iso_rgba = _render_svg_rgba(
+                iso_svg, zoom=zoom, font_dirs=font_dirs, skip_system_fonts=skip_system_fonts
+            )
             active = iso_rgba[..., 3] > 0
             if np.any(active):
                 mask_u32[active] |= np.uint32(1) << np.uint32(cid)
@@ -1165,7 +1462,12 @@ def rasterize_svg_to_multilabel(
                         del el.attrib["display"]
                 else:
                     el.set("display", "none")
-            up_rgba = _render_svg_rgba(etree.tostring(root, encoding="unicode"), zoom=zoom)
+            up_rgba = _render_svg_rgba(
+                etree.tostring(root, encoding="unicode"),
+                zoom=zoom,
+                font_dirs=font_dirs,
+                skip_system_fonts=skip_system_fonts,
+            )
             stem_up_mask = up_rgba[..., 3] > 0
 
         stem_down_mask = np.zeros((out_h, out_w), dtype=bool)
@@ -1177,16 +1479,39 @@ def rasterize_svg_to_multilabel(
                         del el.attrib["display"]
                 else:
                     el.set("display", "none")
-            down_rgba = _render_svg_rgba(etree.tostring(root, encoding="unicode"), zoom=zoom)
+            down_rgba = _render_svg_rgba(
+                etree.tostring(root, encoding="unicode"),
+                zoom=zoom,
+                font_dirs=font_dirs,
+                skip_system_fonts=skip_system_fonts,
+            )
             stem_down_mask = down_rgba[..., 3] > 0
     finally:
-        # Restore original display attributes
         for el, orig in saved_display:
             if orig is None:
                 if "display" in el.attrib:
                     del el.attrib["display"]
             else:
                 el.set("display", orig)
+
+    # Combined ink mask across Text | Dynamic | BarNumber (fixes U-01 check and U-07 diacritics)
+    combined_text_ink = np.zeros((out_h, out_w), dtype=bool)
+    for cid_t in text_like_cids:
+        m = layer_masks_for_text.get(cid_t)
+        if m is not None:
+            combined_text_ink |= m
+
+    # Fail-fast check (U-01): if visible <text> exists, verify real text ink was actually rendered
+    # (check Text class specifically when present so SMuFL <use> paths in Dynamic cannot mask 0-ink fonts)
+    text_cid = CLASS_TO_ID["Text"]
+    text_layer_empty = text_cid in visible_text_cids and not np.any(
+        layer_masks_for_text.get(text_cid, False)
+    )
+    if fail_on_empty_text and has_visible_text_element and (text_layer_empty or not np.any(combined_text_ink)):
+        raise RuntimeError(
+            "Font rendering failed (0 text ink pixels for non-empty SVG <text> elements). "
+            f"Check vendored .ttf/.otf fonts in {resolve_font_dirs(font_dirs) or [str(DEFAULT_FONT_DIR)]}."
+        )
 
     # 4. Snap text bounding boxes tightly to rasterized Text/Dynamic/BarNumber masks
     text_boxes: list[dict[str, Any]] = []
@@ -1207,9 +1532,8 @@ def rasterize_svg_to_multilabel(
                 }
             )
 
-    # 5. Class 31: TextDiacritic supervision above Cyrillic 'ё'/'й' and Latin accented chars
-    text_ink = layer_masks_for_text.get(CLASS_TO_ID["Text"])
-    diac_mask = _extract_diacritic_mask(text_boxes, text_ink, height=out_h, width=out_w)
+    # 5. Class 31: TextDiacritic supervision over union of Text | Dynamic | BarNumber ink (U-07)
+    diac_mask = _extract_diacritic_mask(text_boxes, combined_text_ink, height=out_h, width=out_w)
     if np.any(diac_mask):
         mask_u32[diac_mask] |= np.uint32(1) << np.uint32(CLASS_TO_ID["TextDiacritic"])
 
@@ -1217,31 +1541,86 @@ def rasterize_svg_to_multilabel(
     bg = mask_u32 == 0
     mask_u32[bg] = np.uint32(1)
 
-    # 7. Pair slur/tie endpoints with nearest notehead centers
+    # 7. Pair slur/tie endpoints with noteheads via @startid/@endid, else same-staff fallback (U-02)
     slurs: list[dict[str, Any]] = []
-    nh_arr = np.asarray(notehead_centers, dtype=np.float64) if notehead_centers else None
+    nh_arr_all = np.asarray(notehead_centers, dtype=np.float64) if notehead_centers else None
+    nh_arr_by_staff: dict[str, np.ndarray] = {
+        st: np.asarray(pts, dtype=np.float64) for st, pts in noteheads_by_staff.items() if pts
+    }
 
-    def _nearest_notehead(px: float, py: float) -> list[float]:
-        if nh_arr is None or len(nh_arr) == 0:
-            return [float(px), float(py)]
-        dists = (nh_arr[:, 0] - px) ** 2 + (nh_arr[:, 1] - py) ** 2
+    def _nearest_in_pool(px: float, py: float, pool: np.ndarray | None) -> list[float] | None:
+        if pool is None or len(pool) == 0:
+            return None
+        dists = (pool[:, 0] - px) ** 2 + (pool[:, 1] - py) ** 2
         idx = int(np.argmin(dists))
-        return [float(nh_arr[idx, 0]), float(nh_arr[idx, 1])]
+        return [float(pool[idx, 0]), float(pool[idx, 1])]
 
-    for p0, p1, kind in raw_slurs:
+    def _resolve_endpoint(
+        px: float,
+        py: float,
+        ref_id: str,
+        staff_n: str | None,
+        is_spanning: bool,
+    ) -> tuple[list[float], bool]:
+        if ref_id:
+            id_pts = noteheads_by_id.get(ref_id)
+            if id_pts:
+                pool = np.asarray(id_pts, dtype=np.float64)
+                hit = _nearest_in_pool(px, py, pool)
+                if hit is not None:
+                    return hit, True
+            # Referenced notehead is on another page/system -> mark offset invalid (geom_mask = 0)
+            return [float(px), float(py)], False
+
+        if is_spanning:
+            return [float(px), float(py)], False
+
+        if staff_n is not None and staff_n in nh_arr_by_staff:
+            hit = _nearest_in_pool(px, py, nh_arr_by_staff[staff_n])
+            if hit is not None:
+                return hit, True
+            return [float(px), float(py)], False
+
+        hit = _nearest_in_pool(px, py, nh_arr_all)
+        if hit is not None:
+            return hit, True
+        return [float(px), float(py)], False
+
+    staff_median_y: dict[str, float] = {
+        st: float(np.median(ys)) for st, ys in staff_y_ranges.items() if ys
+    }
+
+    def _infer_slur_staff(rs: dict[str, Any], sy: float, ey: float) -> str | None:
+        if rs["staff"] is not None:
+            return rs["staff"]
+        if rs["startid"] and rs["startid"] in note_id_to_staff:
+            return note_id_to_staff[rs["startid"]]
+        if rs["endid"] and rs["endid"] in note_id_to_staff:
+            return note_id_to_staff[rs["endid"]]
+        if staff_median_y:
+            mid_y = 0.5 * (sy + ey)
+            return min(staff_median_y, key=lambda st: abs(staff_median_y[st] - mid_y))
+        return None
+
+    for rs in raw_slurs:
+        p0, p1 = rs["p0"], rs["p1"]
         sx = float(np.clip(p0[0], 0.0, out_w - 1.0))
         sy = float(np.clip(p0[1], 0.0, out_h - 1.0))
         ex = float(np.clip(p1[0], 0.0, out_w - 1.0))
         ey = float(np.clip(p1[1], 0.0, out_h - 1.0))
-        t_start = _nearest_notehead(sx, sy)
-        t_end = _nearest_notehead(ex, ey)
+        inferred_staff = _infer_slur_staff(rs, sy, ey)
+        t_start, start_valid = _resolve_endpoint(sx, sy, rs["startid"], inferred_staff, rs["spanning"])
+        t_end, end_valid = _resolve_endpoint(ex, ey, rs["endid"], inferred_staff, rs["spanning"])
         slurs.append(
             {
                 "start_xy": [sx, sy],
                 "end_xy": [ex, ey],
                 "target_start_xy": t_start,
                 "target_end_xy": t_end,
-                "kind": kind,
+                "start_valid": bool(start_valid),
+                "end_valid": bool(end_valid),
+                "staff": inferred_staff,
+                "kind": rs["kind"],
                 # Aliases for ChoralOmrDataset, ScanAugmentor, and build_geom_targets
                 "start": [sx, sy],
                 "end": [ex, ey],
@@ -1281,11 +1660,16 @@ def render_mxl_bytes_to_samples(
     inject_cyrillic_prob: float = 0.5,
     max_pages: int = 4,
     normalize_interline: bool = True,
+    target_interline: float = TARGET_INTERLINE,
+    verovio_fonts: Sequence[str] | None = None,
+    font_dirs: Sequence[str | pathlib.Path] | None = None,
+    skip_system_fonts: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Render an .mxl or .xml score into WebDataset-ready sample dicts for ``write_webdataset_shard``.
 
-    Randomly varies Verovio engraving parameters (font, scale, staff spacing, text typography)
-    and injects Russian/Church Slavonic/European choral lyrics with probability ``inject_cyrillic_prob``.
+    Randomly varies Verovio engraving parameters (font, scale 75..125, staff & system spacing,
+    vendored text typography) and injects Russian/Church Slavonic/European choral lyrics with
+    probability ``inject_cyrillic_prob``.
     """
     gen = _coerce_rng(rng)
     work_bytes = mxl_bytes
@@ -1300,9 +1684,21 @@ def render_mxl_bytes_to_samples(
         )
         injected_cyrillic = True
 
-    font = BUNDLED_MUSIC_FONTS[int(gen.integers(0, len(BUNDLED_MUSIC_FONTS)))]
-    scale = int(gen.integers(85, 116))
+    avail_fonts = get_available_verovio_fonts()
+    if verovio_fonts:
+        font_pool = [f for f in verovio_fonts if f in avail_fonts]
+        if not font_pool:
+            raise ValueError(
+                f"None of requested verovio_fonts={list(verovio_fonts)} are installed "
+                f"(available: {sorted(avail_fonts)})."
+            )
+    else:
+        font_pool = sorted(avail_fonts)
+
+    font = font_pool[int(gen.integers(0, len(font_pool)))]
+    scale = int(gen.integers(75, 126))
     spacing_staff = int(gen.integers(10, 17))
+    spacing_system = int(gen.integers(6, 15))
     text_font = TEXT_FONT_PRESETS[int(gen.integers(0, len(TEXT_FONT_PRESETS)))]
 
     svgs = render_musicxml_to_svgs(
@@ -1310,6 +1706,7 @@ def render_mxl_bytes_to_samples(
         font=font,
         scale=scale,
         spacing_staff=spacing_staff,
+        spacing_system=spacing_system,
         max_pages=max_pages,
         text_font=text_font,
     )
@@ -1321,6 +1718,9 @@ def render_mxl_bytes_to_samples(
             svg_bytes,
             dpi_scale=1.0,
             normalize_interline=normalize_interline,
+            target_interline=target_interline,
+            font_dirs=font_dirs,
+            skip_system_fonts=skip_system_fonts,
         )
         mask_u32 = rendered["mask_u32"]
         # Skip blank pages containing only background bits
@@ -1355,6 +1755,7 @@ def render_mxl_bytes_to_samples(
                     "font": font,
                     "scale": scale,
                     "spacing_staff": spacing_staff,
+                    "spacing_system": spacing_system,
                     "text_font": text_font,
                     "injected_cyrillic": injected_cyrillic,
                     "text_kinds": wds_kinds,

@@ -325,8 +325,8 @@ def test_cyrillic_injection_and_webdataset_roundtrip(tmp_path: pathlib.Path):
     assert batch["image"].shape == (2, 1, 512, 512)
     assert batch["mask"].shape == (2, 32, 512, 512)
     assert batch["overlap_weight"].shape == (2, 512, 512)
-    assert batch["geom"].shape == (2, 6, 512, 512)
-    assert batch["geom_mask"].shape == (2, 512, 512)
+    assert batch["geom"].shape == (2, 8, 512, 512)
+    assert batch["geom_mask"].shape == (2, 2, 512, 512)
     assert float(batch["overlap_weight"].max()) == 3.0
 
     # Verify CTC targets pass cleanly through torch.nn.CTCLoss (zero <unk>, zero blank in targets)
@@ -417,3 +417,99 @@ def test_prepare_pdmx_build_shards_mode(tmp_path: pathlib.Path):
     item = ds[0]
     assert item["image"].shape == (1, 512, 512)
     assert item["mask"].shape == (32, 512, 512)
+
+
+def test_pdmx_gate_fonts_smufl_mixed_dynamics_and_diacritics(tmp_path: pathlib.Path):
+    """Regression coverage for U-01, U-02, U-03, U-07, U-27."""
+    from dieza_unet_v7.data.svg_renderer import resolve_font_dirs
+
+    # U-01: Vendored open-license TTF/OTF fonts resolve cleanly
+    font_dirs = resolve_font_dirs()
+    assert len(font_dirs) >= 1
+
+    # U-03: Unavailable SMuFL font raises ValueError instead of silent fallback to Leipzig
+    xml_basic = _build_rich_choral_musicxml(cyrillic_lyrics=True)
+    with pytest.raises(ValueError, match="not installed"):
+        render_musicxml_to_svgs(xml_basic, font="Leland")
+
+    # U-01: Fail-fast when rendering non-empty <text> with empty font_dirs & skip_system_fonts=True
+    svgs_basic = render_musicxml_to_svgs(xml_basic, font="Leipzig", text_font="Tinos")
+    empty_dir = tmp_path / "empty_fonts"
+    empty_dir.mkdir()
+    with pytest.raises(RuntimeError, match="0 text ink pixels"):
+        rasterize_svg_to_multilabel(
+            svgs_basic[0],
+            dpi_scale=1.0,
+            normalize_interline=True,
+            font_dirs=[empty_dir],
+            skip_system_fonts=True,
+        )
+
+    # U-02 + U-07 + U-27: Mixed <words>+<dynamics>, rehearsal mark 'Ё', wide Cyrillic 'щщшшжж'
+    mixed_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type><rehearsal enclosure="rectangle">Ё</rehearsal></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><words>Più mosso</words></direction-type>
+        <direction-type><dynamics><mf/></dynamics></direction-type>
+      </direction>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>4</duration><voice>1</voice><type>half</type><stem>down</stem>
+        <notations><slur type="start" number="1"/></notations>
+        <lyric number="1"><syllabic>single</syllabic><text>щщшшжж</text></lyric>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>4</duration><voice>1</voice><type>half</type><stem>down</stem>
+        <notations><slur type="stop" number="1"/></notations>
+        <lyric number="1"><syllabic>single</syllabic><text>ёжъ</text></lyric>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+""".encode()
+
+    svgs = render_musicxml_to_svgs(mixed_xml, font="Leipzig", text_font="Tinos")
+    assert b"data-startid=" in svgs[0] and b"data-endid=" in svgs[0]
+    assert b'data-n="1"' in svgs[0]
+
+    res = rasterize_svg_to_multilabel(
+        svgs[0],
+        dpi_scale=1.0,
+        normalize_interline=True,
+        font_dirs=font_dirs,
+        skip_system_fonts=True,
+    )
+    mask_u32 = res["mask_u32"]
+    texts = {tb["text"] for tb in res["text_boxes"]}
+
+    # U-27: Mixed <words>Più mosso + <dynamics><mf/> preserves BOTH text and Leipzig dynamic ink
+    assert "Più mosso" in texts, f"Mixed words dropped: {texts}"
+    assert "щщшшжж" in texts
+    assert _bit_count(mask_u32, "Dynamic") > 0, "SMuFL mf glyph lost ink under skip_system_fonts=True"
+
+    # U-07: TextDiacritic MUST NEVER paint blank paper (every pixel overlaps Text | Dynamic | BarNumber)
+    dia_mask = (mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["TextDiacritic"]))) != 0
+    txt_union = (
+        ((mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["Text"]))) != 0)
+        | ((mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["Dynamic"]))) != 0)
+        | ((mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["BarNumber"]))) != 0)
+    )
+    assert int(dia_mask.sum()) > 0
+    assert int((dia_mask & ~txt_union).sum()) == 0, "TextDiacritic painted blank paper outside Text|Dynamic|BarNumber"
+
+    # U-02: Slur linked via @startid/@endid produces valid start/end targets
+    assert len(res["slurs"]) >= 1
+    assert res["slurs"][0].get("start_valid", True) and res["slurs"][0].get("end_valid", True)
+

@@ -193,7 +193,14 @@ class ScanAugmentor:
 
         # Warp image (bilinear) and masks (strict integer nearest-neighbor)
         warped_img = _warp_image_bilinear(img, src_y, src_x, cval=255.0)
-        warped_mask = _warp_mask_nearest_exact(mask_u32, src_y, src_x, fill=0) if mask_u32 is not None else None
+        if mask_u32 is not None:
+            uses_bg_bit = bool(np.any((mask_u32 & np.uint32(1)) != 0))
+            warped_mask = _warp_mask_nearest_exact(mask_u32, src_y, src_x, fill=0)
+            if uses_bg_bit:
+                # Restore BG bit (bit 0) on warped white margins with no active FG bits (U-04)
+                warped_mask[(warped_mask & np.uint32(0xFFFFFFFE)) == 0] |= np.uint32(1)
+        else:
+            warped_mask = None
         warped_aux = [
             _warp_mask_nearest_exact(m, src_y, src_x, fill=0) if m is not None else None
             for m in aux_masks
@@ -234,11 +241,22 @@ class ScanAugmentor:
             else np.zeros((0, 4), dtype=np.float32)
         )
 
-        # Forward-transform slur endpoints & note targets
+        # Forward-transform slur endpoints & note targets (including *_xy aliases)
         new_slurs: list[dict] = []
         for slur in slurs:
             sc = copy.deepcopy(slur)
-            for key in ("start", "end", "start_note", "end_note", "start_target", "end_target"):
+            for key in (
+                "start",
+                "end",
+                "start_note",
+                "end_note",
+                "start_target",
+                "end_target",
+                "start_xy",
+                "end_xy",
+                "target_start_xy",
+                "target_end_xy",
+            ):
                 if key in sc and sc[key] is not None:
                     pt = np.array([[float(sc[key][0]), float(sc[key][1])]], dtype=np.float64)
                     mp = _map_forward_points(pt)[0]

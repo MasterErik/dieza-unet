@@ -6,10 +6,11 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
-from dieza_unet_v7.constants import RARE_TRACKED_CLASSES, V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.constants import RARE_TRACKED_CLASSES, TARGET_INTERLINE, V6_CLASSES, V7_CLASSES
 
 
 def _resolve_class_names(num_classes: int, class_names: Sequence[str] | None = None) -> tuple[str, ...]:
@@ -252,3 +253,274 @@ def composite_checkpoint_score(miou_rare: float, cer_text: float | None = None) 
     if cer_text is None:
         return float(miou_rare)
     return float(0.6 * float(miou_rare) + 0.4 * (1.0 - float(cer_text)))
+
+
+def _extract_peaks_2d(hm: torch.Tensor, thresh: float = 0.3) -> list[tuple[int, int, float]]:
+    """Extract 3x3 local-maxima peaks above ``thresh`` from a 2D heatmap ``[H, W]``."""
+    h4 = hm.unsqueeze(0).unsqueeze(0)
+    pooled = F.max_pool2d(h4, kernel_size=3, stride=1, padding=1).squeeze(0).squeeze(0)
+    is_peak = (hm == pooled) & (hm >= thresh)
+    ys, xs = torch.nonzero(is_peak, as_tuple=True)
+    if ys.numel() == 0:
+        return []
+    scores = hm[ys, xs]
+    order = torch.argsort(scores, descending=True)
+    return [
+        (int(xs[i].item()), int(ys[i].item()), float(scores[i].item()))
+        for i in order.tolist()
+    ]
+
+
+def _greedy_match_points(
+    pred_pts: Sequence[tuple[float, float]],
+    gt_pts: Sequence[tuple[float, float]],
+    max_dist: float,
+) -> tuple[int, int, int]:
+    """Greedy bipartite point matching within ``max_dist`` pixels -> (tp, fp, fn)."""
+    used_gt: set[int] = set()
+    tp = 0
+    for px, py in pred_pts:
+        best_j = -1
+        best_d = max_dist + 1e-6
+        for j, (gx, gy) in enumerate(gt_pts):
+            if j in used_gt:
+                continue
+            d = math.hypot(px - gx, py - gy)
+            if d <= max_dist and d < best_d:
+                best_d = d
+                best_j = j
+        if best_j >= 0:
+            used_gt.add(best_j)
+            tp += 1
+    fp = len(pred_pts) - tp
+    fn = len(gt_pts) - tp
+    return tp, fp, fn
+
+
+@torch.no_grad()
+def evaluate_geometry_predictions(
+    geom_logits: torch.Tensor,
+    geom_targets: torch.Tensor,
+    geom_mask: torch.Tensor | None = None,
+    has_geom_gt: torch.Tensor | None = None,
+    *,
+    peak_thresh: float = 0.3,
+    match_dist_px: float = 6.0,
+    interline: float = TARGET_INTERLINE,
+) -> dict[str, float]:
+    """Evaluate Head 2 (8-ch) predictions: endpoint F1, pair-target F1, offset MAE (px), stem IoU (U-25)."""
+    logits_f32 = geom_logits.detach().float().cpu()
+    targets_f32 = geom_targets.detach().float().cpu()
+    if has_geom_gt is not None:
+        valid = has_geom_gt.detach().cpu().bool().reshape(-1)
+        if not bool(valid.any().item()):
+            return {}
+        logits_f32 = logits_f32[valid]
+        targets_f32 = targets_f32[valid]
+        if geom_mask is not None:
+            geom_mask = geom_mask.detach().cpu()[valid]
+    elif geom_mask is not None:
+        geom_mask = geom_mask.detach().cpu()
+
+    b = logits_f32.shape[0]
+    ep_tp = ep_fp = ep_fn = 0
+    pair_tp = pair_fp = pair_fn = 0
+
+    hm_probs = torch.sigmoid(logits_f32[:, 0:2])
+    for bi in range(b):
+        for ch_idx, off_slice in ((0, slice(2, 4)), (1, slice(4, 6))):
+            pred_peaks = _extract_peaks_2d(hm_probs[bi, ch_idx], thresh=peak_thresh)
+            gt_peaks = _extract_peaks_2d(targets_f32[bi, ch_idx], thresh=0.999)
+
+            tp, fp, fn = _greedy_match_points(
+                [(x, y) for x, y, _ in pred_peaks],
+                [(x, y) for x, y, _ in gt_peaks],
+                max_dist=match_dist_px,
+            )
+            ep_tp += tp
+            ep_fp += fp
+            ep_fn += fn
+
+            # Pair-of-endpoints evaluation: both endpoint AND predicted target notehead match within match_dist_px
+            pred_pairs: list[tuple[float, float, float, float]] = []
+            for px, py, _ in pred_peaks:
+                dx = float(logits_f32[bi, off_slice.start, py, px].item()) * interline
+                dy = float(logits_f32[bi, off_slice.start + 1, py, px].item()) * interline
+                pred_pairs.append((px, py, px + dx, py + dy))
+
+            gt_pairs: list[tuple[float, float, float, float]] = []
+            for gx, gy, _ in gt_peaks:
+                if geom_mask is not None:
+                    m_val = (
+                        float(geom_mask[bi, ch_idx, gy, gx].item())
+                        if geom_mask.ndim == 4 and geom_mask.shape[1] == 2
+                        else float(geom_mask[bi, gy, gx].item() if geom_mask.ndim == 3 else geom_mask[bi, 0, gy, gx].item())
+                    )
+                    if m_val < 0.5:
+                        continue
+                gdx = float(targets_f32[bi, off_slice.start, gy, gx].item()) * interline
+                gdy = float(targets_f32[bi, off_slice.start + 1, gy, gx].item()) * interline
+                gt_pairs.append((gx, gy, gx + gdx, gy + gdy))
+
+            used_gt: set[int] = set()
+            p_tp = 0
+            for px, py, ptx, pty in pred_pairs:
+                best_j = -1
+                best_d = match_dist_px + 1e-6
+                for j, (gx, gy, gtx, gty) in enumerate(gt_pairs):
+                    if j in used_gt:
+                        continue
+                    d_ep = math.hypot(px - gx, py - gy)
+                    d_tgt = math.hypot(ptx - gtx, pty - gty)
+                    d_max = max(d_ep, d_tgt)
+                    if d_max <= match_dist_px and d_max < best_d:
+                        best_d = d_max
+                        best_j = j
+                if best_j >= 0:
+                    used_gt.add(best_j)
+                    p_tp += 1
+            pair_tp += p_tp
+            pair_fp += max(0, len(pred_pairs) - p_tp)
+            pair_fn += max(0, len(gt_pairs) - p_tp)
+
+    # Offset MAE in pixels over masked pixels
+    if geom_mask is None:
+        start_m = (targets_f32[:, 0:1] > 0.5).float()
+        end_m = (targets_f32[:, 1:2] > 0.5).float()
+    elif geom_mask.ndim == 4 and geom_mask.shape[1] == 2:
+        start_m = geom_mask[:, 0:1].float()
+        end_m = geom_mask[:, 1:2].float()
+    else:
+        m = geom_mask.unsqueeze(1).float() if geom_mask.ndim == 3 else geom_mask.float()
+        start_m = m
+        end_m = m
+
+    err_start = (logits_f32[:, 2:4] - targets_f32[:, 2:4]).abs() * start_m.expand_as(logits_f32[:, 2:4])
+    err_end = (logits_f32[:, 4:6] - targets_f32[:, 4:6]).abs() * end_m.expand_as(logits_f32[:, 4:6])
+    mask_sum = float((start_m.expand_as(logits_f32[:, 2:4]).sum() + end_m.expand_as(logits_f32[:, 4:6]).sum()).item())
+    offset_mae_px = (
+        float((err_start.sum() + err_end.sum()).item()) / mask_sum * float(interline)
+        if mask_sum > 0.0
+        else 0.0
+    )
+
+    # Stem up/down IoU
+    stem_pred = torch.sigmoid(logits_f32[:, 6:8]) >= 0.5
+    stem_gt = targets_f32[:, 6:8] >= 0.5
+    stem_ious: list[float] = []
+    per_stem: dict[str, float] = {}
+    for idx, name in ((0, "geom_stem_up_iou"), (1, "geom_stem_down_iou")):
+        inter = float((stem_pred[:, idx] & stem_gt[:, idx]).sum().item())
+        union = float((stem_pred[:, idx] | stem_gt[:, idx]).sum().item())
+        if union > 0.0:
+            iou_v = inter / union
+            per_stem[name] = iou_v
+            stem_ious.append(iou_v)
+
+    def _f1(tp_v: int, fp_v: int, fn_v: int) -> float:
+        denom = 2 * tp_v + fp_v + fn_v
+        return float(2 * tp_v / denom) if denom > 0 else 1.0
+
+    return {
+        "geom_endpoint_f1": _f1(ep_tp, ep_fp, ep_fn),
+        "geom_pair_f1": _f1(pair_tp, pair_fp, pair_fn),
+        "geom_offset_mae_px": float(offset_mae_px),
+        "geom_stem_miou": float(sum(stem_ious) / len(stem_ious)) if stem_ious else 0.0,
+        **per_stem,
+    }
+
+
+def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
+    ix1 = max(float(a[0]), float(b[0]))
+    iy1 = max(float(a[1]), float(b[1]))
+    ix2 = min(float(a[2]), float(b[2]))
+    iy2 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2]) - float(a[0])) * max(0.0, float(a[3]) - float(a[1]))
+    area_b = max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0.0 else 0.0
+
+
+def evaluate_predicted_box_ocr(
+    pred_boxes: Sequence[Sequence[float]],
+    pred_texts: Sequence[str],
+    gt_boxes: Sequence[Sequence[float]],
+    gt_texts: Sequence[str],
+    *,
+    iou_thresh: float = 0.4,
+) -> dict[str, float]:
+    """Evaluate full-page predicted-box OCR (separate from oracle-box CER, U-25).
+
+    Matches predicted text boxes to GT boxes by IoU >= ``iou_thresh``; unmatched GT boxes count
+    as empty predictions (full deletions) and unmatched predicted boxes count as insertions.
+    """
+    used_pred: set[int] = set()
+    aligned_preds: list[str] = []
+    aligned_gts: list[str] = []
+    matched = 0
+
+    for g_box, g_text in zip(gt_boxes, gt_texts):
+        best_i = -1
+        best_iou = iou_thresh - 1e-9
+        for i, p_box in enumerate(pred_boxes):
+            if i in used_pred:
+                continue
+            iou = _box_iou(p_box, g_box)
+            if iou >= iou_thresh and iou > best_iou:
+                best_iou = iou
+                best_i = i
+        if best_i >= 0:
+            used_pred.add(best_i)
+            matched += 1
+            aligned_preds.append(str(pred_texts[best_i]))
+            aligned_gts.append(str(g_text))
+        else:
+            aligned_preds.append("")
+            aligned_gts.append(str(g_text))
+
+    # Count false-positive predicted boxes as insertions against empty GT strings
+    for i, p_text in enumerate(pred_texts):
+        if i not in used_pred and str(p_text).strip():
+            aligned_preds.append(str(p_text))
+            aligned_gts.append("")
+
+    ocr = compute_cer_wer(aligned_preds, aligned_gts)
+    recall = float(matched / len(gt_boxes)) if gt_boxes else 1.0
+    precision = float(matched / len(pred_boxes)) if pred_boxes else (1.0 if not gt_boxes else 0.0)
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
+    return {
+        "pred_box_cer": ocr["cer"],
+        "pred_box_wer": ocr["wer"],
+        "box_precision": precision,
+        "box_recall": recall,
+        "box_f1": f1,
+    }
+
+
+def measure_system_tile_coverage(
+    system_heights_px: Sequence[float],
+    tile_sizes: Sequence[int] = (768, 1024),
+) -> dict[str, Any]:
+    """Measure what fraction of choral system heights fit inside each candidate tile size (U-25)."""
+    arr = np.asarray([float(v) for v in system_heights_px if float(v) > 0.0], dtype=np.float64)
+    if arr.size == 0:
+        return {
+            "num_systems": 0,
+            "p50_height_px": 0.0,
+            "p90_height_px": 0.0,
+            "p95_height_px": 0.0,
+            "fit_fraction": {str(int(ts)): 1.0 for ts in tile_sizes},
+        }
+    return {
+        "num_systems": int(arr.size),
+        "p50_height_px": round(float(np.percentile(arr, 50)), 2),
+        "p90_height_px": round(float(np.percentile(arr, 90)), 2),
+        "p95_height_px": round(float(np.percentile(arr, 95)), 2),
+        "max_height_px": round(float(arr.max()), 2),
+        "fit_fraction": {
+            str(int(ts)): round(float(np.mean(arr <= float(ts))), 4) for ts in tile_sizes
+        },
+    }

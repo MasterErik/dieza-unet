@@ -36,6 +36,7 @@ from dieza_unet_v7.export import (
     export_text_onnx,
     export_vision_onnx,
     quantize_onnx_int8_dynamic,
+    quantize_onnx_int8_static,
 )
 from dieza_unet_v7.models import RepConvBlock, build_model_from_config, load_config
 
@@ -99,8 +100,20 @@ def _make_text_sample_inputs(
     h4: int = 32,
     w4: int = 48,
     seed: int = 43,
+    mode: str = "roi",
+    roi_h: int = 16,
+    roi_w: int = 96,
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
+    if mode == "roi":
+        t_len = max(1, int(roi_w) // 4)
+        kpm = np.zeros((2, t_len), dtype=np.bool_)
+        if t_len > 4:
+            kpm[0, (t_len * 2) // 3 :] = True
+        return {
+            "roi": rng.standard_normal((2, int(f4_channels), int(roi_h), int(roi_w))).astype(np.float32),
+            "key_padding_mask": kpm,
+        }
     return {
         "f4": rng.standard_normal((1, int(f4_channels), int(h4), int(w4))).astype(np.float32),
         "boxes": np.array(
@@ -137,13 +150,16 @@ def export_pipeline(
     name_prefix: str = "dieza-v7",
     fp16: bool = False,
     int8: bool = False,
+    int8_mode: str = "auto",
+    calib_dir: str | Path | None = None,
+    calib_samples: int = 64,
     benchmark: bool = False,
     atol: float = 1e-4,
     opset: int | None = None,
     prefer_ema: bool = True,
     benchmark_warmup: int = 2,
     benchmark_runs: int = 5,
-    benchmark_size: int = 128,
+    benchmark_size: int | None = None,
 ) -> dict[str, Any]:
     """Run full production ONNX export, parity check, optional FP16/INT8, and benchmarking."""
     cfg_path = Path(config_path)
@@ -153,7 +169,11 @@ def export_pipeline(
     cfg = load_config(cfg_path)
     export_cfg = cfg.get("export", {})
     model_cfg = cfg.get("model", {})
+    data_cfg = cfg.get("data", {})
 
+    resolved_bench_size = int(
+        benchmark_size if benchmark_size is not None else data_cfg.get("tile_size", 768)
+    )
     resolved_opset = int(opset if opset is not None else export_cfg.get("opset", 17))
     model = build_model_from_config(cfg)
 
@@ -197,7 +217,7 @@ def export_pipeline(
         verify_shapes=vision_verify_shapes,
         atol=atol,
     )
-    vision_bench_inputs = _make_vision_sample_inputs(in_channels, tile_size=benchmark_size)
+    vision_bench_inputs = _make_vision_sample_inputs(in_channels, tile_size=resolved_bench_size)
 
     vision_fp32_rec = _artifact_base_record(vision_fp32_path, component="vision", precision="fp32")
     vision_fp32_rec.update(
@@ -242,14 +262,31 @@ def export_pipeline(
             )
         artifacts["vision_fp16"] = vision_fp16_rec
 
-    # Optional Vision INT8 dynamic
+    # Optional Vision INT8 (Static QDQ when --calib-dir provided, dynamic fallback otherwise, U-21)
     if int8:
         vision_int8_path = out_path / f"{name_prefix}-vision_int8.onnx"
-        int8_info = quantize_onnx_int8_dynamic(
-            vision_fp32_path,
-            vision_int8_path,
-            sample_inputs=vision_bench_inputs,
-        )
+        use_static = (int8_mode == "static") or (int8_mode == "auto" and calib_dir is not None)
+        if use_static:
+            if calib_dir is None:
+                raise ValueError("--int8-mode static requires --calib-dir with validation .tar shards")
+            int8_info = quantize_onnx_int8_static(
+                vision_fp32_path,
+                vision_int8_path,
+                calib_dir=calib_dir,
+                tile_size=resolved_bench_size,
+                max_calib_samples=calib_samples,
+                sample_inputs=vision_bench_inputs,
+                check_speed=benchmark,
+                benchmark_warmup=benchmark_warmup,
+                benchmark_runs=benchmark_runs,
+            )
+        else:
+            int8_info = quantize_onnx_int8_dynamic(
+                vision_fp32_path,
+                vision_int8_path,
+                sample_inputs=vision_bench_inputs,
+                check_speed=False,
+            )
         vision_int8_rec = _artifact_base_record(vision_int8_path, component="vision", precision="int8")
         vision_int8_rec["quantization"] = int8_info
         if benchmark:
@@ -271,7 +308,12 @@ def export_pipeline(
             opset=resolved_opset,
             atol=atol,
         )
-        text_bench_inputs = _make_text_sample_inputs(f4_channels=model.vision.f4_channels)
+        text_bench_inputs = _make_text_sample_inputs(
+            f4_channels=model.vision.f4_channels,
+            mode=str(text_export_info.get("mode", "roi")),
+            roi_h=int(getattr(model.text_head, "roi_h", 16)),
+            roi_w=96,
+        )
 
         text_fp32_rec = _artifact_base_record(text_fp32_path, component="text", precision="fp32")
         text_fp32_rec.update(
@@ -395,7 +437,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--int8",
         action="store_true",
-        help="Emit INT8 dynamic QUInt8 ONNX models (*_int8.onnx)",
+        help="Emit INT8 ONNX models (*_int8.onnx); uses static QDQ when --calib-dir is provided",
+    )
+    parser.add_argument(
+        "--int8-mode",
+        choices=("auto", "static", "dynamic"),
+        default="auto",
+        help="INT8 quantization strategy (default: auto = static QDQ if --calib-dir else dynamic)",
+    )
+    parser.add_argument(
+        "--calib-dir",
+        type=Path,
+        default=None,
+        help="Directory with validation .tar shards for static INT8 QDQ calibration (U-21)",
+    )
+    parser.add_argument(
+        "--calib-samples",
+        type=int,
+        default=64,
+        help="Number of calibration tiles for static INT8 QDQ (default: 64)",
     )
     parser.add_argument(
         "--benchmark",
@@ -417,8 +477,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--benchmark-size",
         type=int,
-        default=128,
-        help="Spatial H=W size for vision ORT benchmark input (default: 128)",
+        default=None,
+        help="Spatial H=W size for vision ORT benchmark input (default: config data.tile_size)",
     )
     parser.add_argument(
         "--atol",
@@ -438,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
         name_prefix=args.name_prefix,
         fp16=args.fp16,
         int8=args.int8,
+        int8_mode=args.int8_mode,
+        calib_dir=args.calib_dir,
+        calib_samples=args.calib_samples,
         benchmark=args.benchmark,
         atol=args.atol,
         opset=args.opset,

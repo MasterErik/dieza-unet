@@ -33,6 +33,9 @@ data = [
     "verovio>=6.0",
     "resvg-py>=0.6",
 ]
+vertex = [
+    "google-cloud-storage>=2.16",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

@@ -7,11 +7,13 @@ import json
 import logging
 import math
 import os
+import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
@@ -25,18 +27,85 @@ from dieza_unet_v7.training.metrics import (
     composite_checkpoint_score,
     compute_cer_wer,
     compute_rare_miou,
+    evaluate_geometry_predictions,
 )
+
+# Priority glyphs for quota-based RoI subsampling when a batch exceeds max_text_rois_per_batch (U-17)
+_PRIORITY_GLYPHS = frozenset("ёЁйЙѣѢіІѳѲѵѴѕЅєЄїЇўЎàáâãäåæçèéêëìíîïñòóôõöøùúûüýþÿąąććččďďęęěěłłńńňňřřśśššťťůůźźżżžž")
+_DYNAMIC_TOKENS = frozenset({"p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "rfz"})
+
+
+def _is_priority_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.lower() in _DYNAMIC_TOKENS:
+        return True
+    return any(ch in _PRIORITY_GLYPHS for ch in stripped)
+
+
+def _select_text_rois_with_quota(
+    boxes: torch.Tensor,
+    texts: list[str] | None,
+    max_rois: int,
+    *,
+    priority_quota: float = 0.5,
+    rng: np.random.Generator | None = None,
+) -> tuple[torch.Tensor, list[str] | None, torch.Tensor]:
+    """Subsample text RoIs up to ``max_rois`` using a balanced quota (<=50% priority, rest random, U-17)."""
+    n = int(boxes.shape[0])
+    if max_rois <= 0 or n <= max_rois:
+        idx = torch.arange(n, device=boxes.device, dtype=torch.long)
+        return boxes, texts, idx
+
+    gen = rng if rng is not None else np.random.default_rng()
+    if texts is None or len(texts) != n:
+        chosen = np.sort(gen.choice(n, size=max_rois, replace=False))
+    else:
+        prio_idx = [i for i, t in enumerate(texts) if _is_priority_text(t)]
+        norm_idx = [i for i, t in enumerate(texts) if not _is_priority_text(t)]
+        max_prio = min(len(prio_idx), max(1, round(max_rois * priority_quota)))
+        take_prio = (
+            gen.choice(prio_idx, size=max_prio, replace=False).tolist()
+            if max_prio > 0 and prio_idx
+            else []
+        )
+        rem = max_rois - len(take_prio)
+        take_norm: list[int] = []
+        if rem > 0 and norm_idx:
+            take_norm = gen.choice(norm_idx, size=min(rem, len(norm_idx)), replace=False).tolist()
+        rem2 = max_rois - len(take_prio) - len(take_norm)
+        extra_prio: list[int] = []
+        if rem2 > 0:
+            leftover = [i for i in prio_idx if i not in set(take_prio)]
+            if leftover:
+                extra_prio = gen.choice(leftover, size=min(rem2, len(leftover)), replace=False).tolist()
+        chosen = np.sort(np.asarray(take_prio + take_norm + extra_prio, dtype=np.int64))
+
+    idx_t = torch.from_numpy(chosen).to(device=boxes.device, dtype=torch.long)
+    sel_boxes = boxes.index_select(0, idx_t)
+    sel_texts = [texts[int(i)] for i in chosen.tolist()] if texts is not None else None
+    return sel_boxes, sel_texts, idx_t
 
 
 def _resolve_precision(device: torch.device, requested: str) -> tuple[torch.dtype, bool, bool]:
     """Resolve AMP dtype, enabled flag, and GradScaler enabled flag from hardware + config.
 
     Rules:
-        - CUDA + bf16 requested + bf16 supported -> (bfloat16, amp=True, scaler=False) [L4/A100]
+        - CUDA + bf16 requested + bf16 supported -> (bfloat16, amp=True, scaler=False) [L4/A100/H100]
         - CUDA + fp16 (or bf16 fallback on T4)   -> (float16,  amp=True, scaler=True)  [T4]
-        - CUDA + fp32 or CPU                     -> (float32,  amp=False, scaler=False)
+        - XPU  + bf16 requested                  -> (bfloat16, amp=True, scaler=False) [Intel Arc/Max, U-31]
+        - XPU  + fp16 requested                  -> (float16,  amp=True, scaler=True)
+        - fp32 / CPU / MPS                       -> (float32,  amp=False, scaler=False)
     """
     req = str(requested).lower().strip()
+    if device.type == "xpu":
+        if req == "bf16":
+            return torch.bfloat16, True, False
+        if req == "fp16":
+            return torch.float16, True, True
+        return torch.float32, False, False
+
     if device.type != "cuda":
         return torch.float32, False, False
 
@@ -135,6 +204,9 @@ class DiezaTrainer:
         device: torch.device | str | None = None,
         visual_callback: Callable[[nn.Module, int, Path, dict[str, Any]], None] | None = None,
         visual_every: int = 5,
+        checkpoint_callback: Callable[[Path, bool, int, dict[str, Any]], None] | None = None,
+        canary_callback: Callable[[nn.Module, int, Path, dict[str, Any]], dict[str, Any] | None] | None = None,
+        mid_epoch_ckpt_every: int = 0,
     ) -> None:
         self.cfg = cfg
         self.train_loader = train_loader
@@ -143,6 +215,10 @@ class DiezaTrainer:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.visual_callback = visual_callback
         self.visual_every = max(1, int(visual_every))
+        self.checkpoint_callback = checkpoint_callback
+        self.canary_callback = canary_callback
+        self.mid_epoch_ckpt_every = max(0, int(mid_epoch_ckpt_every))
+        self._stop_requested = False
 
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -157,6 +233,8 @@ class DiezaTrainer:
         self.epochs = int(train_cfg.get("epochs", 40))
         self.grad_accum = max(1, int(train_cfg.get("grad_accum", 1)))
         self.max_grad_norm = float(train_cfg.get("max_grad_norm", 1.0))
+        self.max_text_rois_per_batch = int(train_cfg.get("max_text_rois_per_batch", 256))
+        self._roi_rng = np.random.default_rng(int(train_cfg.get("seed", 42)))
 
         self.amp_dtype, self.use_amp, self.use_scaler = _resolve_precision(
             self.device,
@@ -182,7 +260,8 @@ class DiezaTrainer:
             min_lr_ratio=min_lr_ratio,
         )
 
-        self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.use_scaler)
+        scaler_dev = self.device.type if self.use_scaler else "cpu"
+        self.scaler = torch.amp.GradScaler(scaler_dev, enabled=self.use_scaler)
 
         ema_decay = float(train_cfg.get("ema_decay", 0.999))
         self.ema = ModelEMA(self.model, decay=ema_decay, device=self.device)
@@ -191,6 +270,38 @@ class DiezaTrainer:
         self.global_step = 0
         self.best_score = float("-inf")
         self.history: list[dict[str, Any]] = []
+
+    def request_stop(self) -> None:
+        """Signal the trainer to stop cleanly at the next safe checkpoint boundary (SIGTERM, U-19)."""
+        self._stop_requested = True
+
+    def _prepare_train_text_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Apply quota-based max_text_rois_per_batch subsampling during training to prevent OOM (U-17)."""
+        boxes = _extract_boxes(batch)
+        if boxes is None or boxes.numel() == 0 or self.max_text_rois_per_batch <= 0:
+            return batch
+        if boxes.shape[0] <= self.max_text_rois_per_batch:
+            return batch
+
+        texts = _extract_texts(batch)
+        sel_boxes, sel_texts, _ = _select_text_rois_with_quota(
+            boxes,
+            texts,
+            max_rois=self.max_text_rois_per_batch,
+            priority_quota=0.5,
+            rng=self._roi_rng,
+        )
+        out_batch = dict(batch)
+        for key in ("boxes", "text_boxes"):
+            if key in out_batch:
+                out_batch[key] = sel_boxes
+        if sel_texts is not None:
+            for key in ("text_strings", "texts"):
+                if key in out_batch:
+                    out_batch[key] = sel_texts
+            out_batch["text_targets"] = sel_texts
+            out_batch.pop("text_target_lengths", None)
+        return out_batch
 
     def _forward_model(self, module: nn.Module, batch: dict[str, Any]) -> dict[str, torch.Tensor]:
         images = _extract_images(batch)
@@ -238,10 +349,13 @@ class DiezaTrainer:
         t_epoch = time.perf_counter()
 
         for step_idx, raw_batch in enumerate(self.train_loader):
+            if self._stop_requested:
+                break
             if max_steps is not None and step_idx >= max_steps:
                 break
 
             batch = _move_batch_to_device(raw_batch, self.device)
+            batch = self._prepare_train_text_batch(batch)
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=self.amp_dtype,
@@ -264,6 +378,17 @@ class DiezaTrainer:
             if pending_accum >= self.grad_accum:
                 self._optimizer_step()
                 pending_accum = 0
+                if (
+                    self.mid_epoch_ckpt_every > 0
+                    and self.global_step % self.mid_epoch_ckpt_every == 0
+                ):
+                    ckpt_path = self.save_checkpoint(
+                        self.out_dir / "last.pt",
+                        epoch=epoch - 1,
+                        metrics={"mid_epoch": epoch, "global_step": self.global_step},
+                    )
+                    if self.checkpoint_callback is not None:
+                        self.checkpoint_callback(ckpt_path, False, epoch - 1, {"mid_epoch": epoch})
 
             if num_batches % log_every == 0 or (total_steps > 0 and num_batches == total_steps):
                 avg_loss = running["loss"] / num_batches
@@ -286,32 +411,83 @@ class DiezaTrainer:
         eval_model.eval()
 
         iou_acc = IoUAccumulator(num_classes=self.num_classes, multilabel=self.multilabel)
-        val_loss_sum = 0.0
+        val_losses = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
         num_batches = 0
 
         pred_texts: list[str] = []
         gt_texts: list[str] = []
+        geom_stats_list: list[dict[str, float]] = []
 
         for step_idx, raw_batch in enumerate(self.val_loader):
             if max_steps is not None and step_idx >= max_steps:
                 break
 
             batch = _move_batch_to_device(raw_batch, self.device)
+            boxes = _extract_boxes(batch)
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=self.amp_dtype,
                 enabled=self.use_amp,
             ):
-                outputs = self._forward_model(eval_model, batch)
+                # Chunk validation text RoIs when a batch exceeds max_text_rois_per_batch (U-17)
+                if (
+                    self._accepts_boxes
+                    and boxes is not None
+                    and self.max_text_rois_per_batch > 0
+                    and boxes.shape[0] > self.max_text_rois_per_batch
+                    and hasattr(eval_model, "vision")
+                    and getattr(eval_model, "text_head", None) is not None
+                ):
+                    images = _extract_images(batch)
+                    outputs = eval_model.vision(images, return_f4=True)
+                    f4 = outputs["f4"]
+                    text_head = eval_model.text_head
+                    chunks_logits: list[torch.Tensor] = []
+                    chunks_lengths: list[torch.Tensor] = []
+                    step = self.max_text_rois_per_batch
+                    for s0 in range(0, boxes.shape[0], step):
+                        sub_boxes = boxes[s0 : s0 + step]
+                        if hasattr(text_head, "forward_with_lengths"):
+                            c_log, c_len, _ = text_head.forward_with_lengths(f4, sub_boxes)
+                            chunks_logits.append(c_log)
+                            chunks_lengths.append(c_len)
+                        else:
+                            c_log = text_head(f4, sub_boxes)
+                            chunks_logits.append(c_log)
+                            chunks_lengths.append(
+                                torch.full((c_log.shape[0],), c_log.shape[1], dtype=torch.long, device=c_log.device)
+                            )
+                    max_t = max(c.shape[1] for c in chunks_logits)
+                    padded = [
+                        torch.nn.functional.pad(c, (0, 0, 0, max_t - c.shape[1]))
+                        if c.shape[1] < max_t
+                        else c
+                        for c in chunks_logits
+                    ]
+                    outputs["char_logits"] = torch.cat(padded, dim=0)
+                    outputs["text_input_lengths"] = torch.cat(chunks_lengths, dim=0)
+                else:
+                    outputs = self._forward_model(eval_model, batch)
                 loss_dict = self.criterion(outputs, batch)
 
-            val_loss_sum += float(loss_dict["loss"].detach().item())
+            for k in val_losses:
+                val_losses[k] += float(loss_dict[k].detach().item())
             num_batches += 1
 
             logits = outputs["logits"]
             masks = _extract_mask(batch)
             preds = torch.sigmoid(logits) if self.multilabel else logits
             iou_acc.update(preds, masks)
+
+            if "geom" in outputs and batch.get("geom") is not None and outputs["geom"].shape[1] == 8:
+                gm = evaluate_geometry_predictions(
+                    outputs["geom"],
+                    batch["geom"],
+                    geom_mask=batch.get("geom_mask"),
+                    has_geom_gt=batch.get("has_geom_gt"),
+                )
+                if gm:
+                    geom_stats_list.append(gm)
 
             batch_texts = _extract_texts(batch)
             if (
@@ -320,7 +496,10 @@ class DiezaTrainer:
                 and batch_texts is not None
                 and len(batch_texts) > 0
             ):
-                decoded = ctc_greedy_decode(outputs["char_logits"])
+                decoded = ctc_greedy_decode(
+                    outputs["char_logits"],
+                    input_lengths=outputs.get("text_input_lengths"),
+                )
                 n_cmp = min(len(decoded), len(batch_texts))
                 pred_texts.extend(decoded[:n_cmp])
                 gt_texts.extend(batch_texts[:n_cmp])
@@ -336,13 +515,25 @@ class DiezaTrainer:
             wer = ocr_metrics["wer"]
 
         score = composite_checkpoint_score(miou_rare, cer)
+        denom = max(1, num_batches)
+        geom_summary: dict[str, float] = {}
+        if geom_stats_list:
+            for key in ("geom_endpoint_f1", "geom_pair_f1", "geom_offset_mae_px", "geom_stem_miou"):
+                vals = [d[key] for d in geom_stats_list if key in d]
+                if vals:
+                    geom_summary[key] = float(sum(vals) / len(vals))
         return {
-            "val_loss": val_loss_sum / max(1, num_batches),
+            "val_loss": val_losses["loss"] / denom,
+            "val_loss_omr": val_losses["loss_omr"] / denom,
+            "val_loss_ds": val_losses["loss_ds"] / denom,
+            "val_loss_geom": val_losses["loss_geom"] / denom,
+            "val_loss_text": val_losses["loss_text"] / denom,
             "miou_rare": miou_rare,
             "class_ious": class_ious,
             "cer": cer,
             "wer": wer,
             "score": score,
+            **geom_summary,
         }
 
     def save_checkpoint(self, path: str | Path, epoch: int, metrics: dict[str, Any] | None = None) -> Path:
@@ -366,7 +557,10 @@ class DiezaTrainer:
         return ckpt_path
 
     def resume_from(self, ckpt_path: str | Path) -> dict[str, Any]:
-        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+        p = Path(ckpt_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+        ckpt = torch.load(p, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model"])
         if "ema" in ckpt and ckpt["ema"] is not None:
             self.ema.load_state_dict(ckpt["ema"])
@@ -386,6 +580,112 @@ class DiezaTrainer:
         self.best_score = float(ckpt.get("best_score", float("-inf")))
         return ckpt
 
+    def load_pretrained_weights(
+        self,
+        ckpt_path: str | Path,
+        *,
+        prefer_ema: bool = True,
+        new_class_prior_bias: float = -4.6,
+    ) -> dict[str, Any]:
+        """Warm-start weights from a previous phase checkpoint (--init-from, U-18).
+
+        Copies every matching parameter/buffer by shape, expands 24->32 classifier & DS heads
+        with prior log-odds bias ``-4.6`` on classes 24..31, resets ``ema.num_updates = 0``,
+        and leaves optimizer/scheduler/epoch fresh for the new phase.
+        """
+        p = Path(ckpt_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Pretrained checkpoint not found: {p}")
+        ckpt = torch.load(p, map_location=self.device, weights_only=False)
+
+        src_sd: dict[str, torch.Tensor] | None = None
+        if isinstance(ckpt, dict):
+            if prefer_ema and isinstance(ckpt.get("ema"), dict):
+                ema_obj = ckpt["ema"]
+                src_sd = ema_obj.get("module") if isinstance(ema_obj.get("module"), dict) else ema_obj
+            if src_sd is None and isinstance(ckpt.get("model"), dict):
+                src_sd = ckpt["model"]
+            if src_sd is None and all(isinstance(v, torch.Tensor) for v in ckpt.values()):
+                src_sd = ckpt
+        if src_sd is None:
+            raise KeyError(f"Could not extract weights from pretrained checkpoint {p}")
+
+        tgt_sd = self.model.state_dict()
+        updated_sd = dict(tgt_sd)
+
+        loaded_keys: list[str] = []
+        expanded_keys: list[str] = []
+        skipped_keys: list[str] = []
+        loaded_params = 0
+        total_params = sum(int(t.numel()) for t in tgt_sd.values())
+
+        for key, tgt_t in tgt_sd.items():
+            if key not in src_sd:
+                skipped_keys.append(key)
+                continue
+            src_t = src_sd[key].to(device=tgt_t.device, dtype=tgt_t.dtype)
+            if src_t.shape == tgt_t.shape:
+                updated_sd[key] = src_t.clone()
+                loaded_keys.append(key)
+                loaded_params += int(tgt_t.numel())
+            elif (
+                src_t.ndim == tgt_t.ndim
+                and src_t.ndim in (1, 4)
+                and src_t.shape[1:] == tgt_t.shape[1:]
+                and src_t.shape[0] < tgt_t.shape[0]
+                and (
+                    "omr_head.classifier" in key
+                    or "ds_heads." in key
+                )
+            ):
+                # 24 -> 32 class head expansion: copy [0:24] and init extra class bias to prior log-odds
+                merged = tgt_t.clone()
+                c_src = int(src_t.shape[0])
+                merged[:c_src].copy_(src_t)
+                if key.endswith(".bias"):
+                    merged[c_src:].fill_(float(new_class_prior_bias))
+                updated_sd[key] = merged
+                expanded_keys.append(key)
+                loaded_params += int(src_t.numel())
+            else:
+                skipped_keys.append(key)
+
+        self.model.load_state_dict(updated_sd, strict=True)
+
+        # Ensure newly-added GeometryHead heatmap bias starts at prior log-odds (-4.6)
+        geom_head = getattr(getattr(self.model, "vision", None), "geom_head", None)
+        if (
+            geom_head is not None
+            and hasattr(geom_head, "proj")
+            and geom_head.proj.bias is not None
+            and not any("geom_head.proj.bias" in k for k in loaded_keys)
+        ):
+            with torch.no_grad():
+                geom_head.proj.bias[:2].fill_(float(new_class_prior_bias))
+
+        # Re-sync EMA from the warm-started model with num_updates = 0
+        self.ema = ModelEMA(self.model, decay=self.ema.decay, device=self.device)
+        self.start_epoch = 0
+        self.global_step = 0
+        self.best_score = float("-inf")
+
+        transfer_ratio = loaded_params / max(1, total_params)
+        if transfer_ratio < 0.10:
+            logger.warning(
+                "Low pretrained transfer ratio %.2f%% from %s (likely width/depth mismatch, U-18)",
+                transfer_ratio * 100.0,
+                p,
+            )
+        return {
+            "source_path": str(p),
+            "loaded_keys": len(loaded_keys),
+            "expanded_keys": expanded_keys,
+            "skipped_keys": len(skipped_keys),
+            "loaded_params": loaded_params,
+            "total_params": total_params,
+            "transfer_ratio": float(transfer_ratio),
+        }
+
     def fit(
         self,
         epochs: int | None = None,
@@ -396,10 +696,28 @@ class DiezaTrainer:
         history_path = self.out_dir / "history.jsonl"
 
         for epoch in range(self.start_epoch, total_epochs):
+            if self._stop_requested:
+                break
+
+            ds = getattr(self.train_loader, "dataset", None)
+            if ds is not None and hasattr(ds, "set_epoch"):
+                ds.set_epoch(epoch)
+
             t0 = time.perf_counter()
             lr_now = float(self.optimizer.param_groups[0]["lr"])
 
             train_metrics = self.train_epoch(epoch, max_steps=max_train_steps)
+            if self._stop_requested:
+                # Emergency checkpoint on SIGTERM mid-epoch: save epoch-1 so next resume doesn't skip this epoch
+                last_path = self.save_checkpoint(
+                    self.out_dir / "last.pt",
+                    epoch=epoch - 1,
+                    metrics={"interrupted_epoch": epoch, "global_step": self.global_step},
+                )
+                if self.checkpoint_callback is not None:
+                    self.checkpoint_callback(last_path, False, epoch - 1, {"interrupted": True})
+                break
+
             val_metrics = self.validate(max_steps=max_val_steps)
             self.scheduler.step()
 
@@ -410,23 +728,38 @@ class DiezaTrainer:
                 "elapsed_sec": round(elapsed, 3),
                 **train_metrics,
                 "val_loss": val_metrics["val_loss"],
+                "val_loss_omr": val_metrics["val_loss_omr"],
+                "val_loss_ds": val_metrics["val_loss_ds"],
+                "val_loss_geom": val_metrics["val_loss_geom"],
+                "val_loss_text": val_metrics["val_loss_text"],
                 "miou_rare": val_metrics["miou_rare"],
                 "cer": val_metrics["cer"],
                 "wer": val_metrics["wer"],
                 "score": val_metrics["score"],
+                **{k: val_metrics[k] for k in ("geom_endpoint_f1", "geom_pair_f1", "geom_offset_mae_px", "geom_stem_miou") if k in val_metrics},
             }
+            if self.canary_callback is not None and ((epoch + 1) % self.visual_every == 0):
+                canary_info = self.canary_callback(self.ema.module, epoch, self.out_dir, val_metrics)
+                if canary_info:
+                    record["canary"] = canary_info
             self.history.append(record)
 
             is_best = val_metrics["score"] >= self.best_score
             if is_best:
                 self.best_score = float(val_metrics["score"])
 
-            self.save_checkpoint(self.out_dir / "last.pt", epoch=epoch, metrics=record)
+            last_path = self.save_checkpoint(self.out_dir / "last.pt", epoch=epoch, metrics=record)
             if is_best:
-                self.save_checkpoint(self.out_dir / "best.pt", epoch=epoch, metrics=record)
+                best_path = self.out_dir / "best.pt"
+                best_tmp = best_path.with_suffix(".pt.tmp")
+                shutil.copy2(last_path, best_tmp)
+                os.replace(best_tmp, best_path)
 
             with history_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+            if self.checkpoint_callback is not None:
+                self.checkpoint_callback(last_path, is_best, epoch, record)
 
             cer_part = f" cer={record['cer']:.4f}" if record["cer"] is not None else ""
             best_mark = " *BEST*" if is_best else ""
@@ -445,6 +778,7 @@ class DiezaTrainer:
             "best_score": self.best_score,
             "epochs_completed": total_epochs,
             "global_step": self.global_step,
+            "interrupted": self._stop_requested,
             "history": self.history,
             "last_checkpoint": str(self.out_dir / "last.pt"),
             "best_checkpoint": str(self.out_dir / "best.pt"),

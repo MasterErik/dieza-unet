@@ -39,7 +39,12 @@ from dieza_unet_v7.export import (
     export_text_onnx,
     export_vision_onnx,
 )
-from dieza_unet_v7.models import RepConvBlock, build_model_from_config, load_config
+from dieza_unet_v7.models import (
+    RepConvBlock,
+    build_model_from_config,
+    extract_bucketed_rois_numpy,
+    load_config,
+)
 from dieza_unet_v7.training import DiezaTrainer
 
 
@@ -310,24 +315,39 @@ def test_e2e_full_pipeline_all_phases(
         )
         assert text_onnx_path.exists()
         assert t_report["opset"] == 17
-        assert t_report["input_names"] == ["f4", "boxes"]
+        assert t_report["mode"] == "roi"
+        assert t_report["input_names"] == ["roi", "key_padding_mask"]
         assert t_report["output_names"] == ["char_logits"]
         assert t_report["max_abs_diff"] < 1e-4
         print(f"[{config_name}] text ORT max_abs_diff = {t_report['max_abs_diff']:.3e}")
 
-        # Verify chained Vision -> Text ORT inference matches PyTorch end-to-end
+        # Verify chained Vision -> external NumPy RoIAlign -> Text ORT inference matches PyTorch end-to-end
         text_sess = ort.InferenceSession(str(text_onnx_path), providers=["CPUExecutionProvider"])
         x_np = probe_batch["image"][:1].numpy()
         v_outs = sess.run(expected_outputs, {"input": x_np})
         f4_ort = v_outs[expected_outputs.index("f4")]
         boxes_np = np.array([[0.0, 8.0, 16.0, 112.0, 48.0]], dtype=np.float32)
-        char_logits_ort = text_sess.run(["char_logits"], {"f4": f4_ort, "boxes": boxes_np})[0]
-        assert char_logits_ort.shape == (1, ema_model.text_head.seq_len, len(CHORAL_ALPHABET))
+
+        buckets = extract_bucketed_rois_numpy(
+            f4_ort,
+            boxes_np,
+            roi_h=ema_model.text_head.roi_h,
+            roi_buckets=ema_model.text_head.roi_buckets,
+            feature_stride=ema_model.text_head.feature_stride,
+        )
+        assert len(buckets) == 1
+        b0 = buckets[0]
+        char_logits_ort = text_sess.run(
+            ["char_logits"],
+            {"roi": b0["roi"], "key_padding_mask": b0["key_padding_mask"]},
+        )[0]
+        t_valid = int(b0["input_lengths"][0])
+        assert char_logits_ort.shape == (1, int(b0["bucket_w"]) // 4, len(CHORAL_ALPHABET))
 
         with torch.no_grad():
             pt_chained = fused_probe(torch.from_numpy(x_np), boxes=torch.from_numpy(boxes_np))
             pt_char_logits = pt_chained["char_logits"].numpy()
-        chained_diff = float(np.max(np.abs(pt_char_logits - char_logits_ort)))
+        chained_diff = float(np.max(np.abs(pt_char_logits[:, :t_valid, :] - char_logits_ort[:, :t_valid, :])))
         print(f"[{config_name}] chained vision->text ORT max_abs_diff = {chained_diff:.3e}")
         assert chained_diff < 1e-4, f"Chained Vision->Text ORT parity failed: {chained_diff:.3e}"
 

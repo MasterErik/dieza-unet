@@ -1,4 +1,4 @@
-"""Class definitions and choral text alphabet for dieza-unet-v7+.
+r"""Class definitions and choral text alphabet for dieza-unet-v7+.
 
 Indices 0..23 MUST remain 1:1 compatible with C:\go\dieza-omr\go\internal\ml\constants.go.
 """
@@ -47,7 +47,7 @@ V7_EXTRA_CLASSES: tuple[str, ...] = (
 
 V7_CLASSES: tuple[str, ...] = V6_CLASSES + V7_EXTRA_CLASSES
 
-# Rare / problem classes tracked in mIoU_rare checkpointing metric
+# Rare / problem classes tracked in mIoU_rare checkpointing metric (BG always excluded)
 RARE_TRACKED_CLASSES: tuple[str, ...] = (
     "Sharp",
     "Flat",
@@ -56,19 +56,27 @@ RARE_TRACKED_CLASSES: tuple[str, ...] = (
     "Flag",
     "Slur",
     "Tie",
+    "Hairpin",
     "Dynamic",
     "Accent",
+    "BarNumber",
+    "ClefC",
     "TextDiacritic",
 )
 
-# --- Phase 2 (Head 2): Geometry & Association channels ---
+# Classes prioritized during 65% rare-class-centered cropping (includes Text so ordinary syllables are sampled, U-05)
+RARE_CROP_CLASSES: tuple[str, ...] = RARE_TRACKED_CLASSES + ("Text",)
+
+# --- Phase 2 (Head 2): Geometry & Association channels (8 ch, U-14) ---
 GEOM_CHANNELS: tuple[str, ...] = (
-    "slur_start",    # 0: gaussian heatmap of slur/tie start endpoints
-    "slur_end",      # 1: gaussian heatmap of slur/tie end endpoints
-    "slur_offset_x", # 2: normalized dx to target notehead center
-    "slur_offset_y", # 3: normalized dy to target notehead center
-    "stem_up",       # 4: upward-stem membership (fixes T-7, T-12, T-13)
-    "stem_down",     # 5: downward-stem membership
+    "slur_start",     # 0: gaussian heatmap of slur/tie start endpoints
+    "slur_end",       # 1: gaussian heatmap of slur/tie end endpoints
+    "slur_start_dx",  # 2: dx = (target_start_x - start_x) / TARGET_INTERLINE
+    "slur_start_dy",  # 3: dy = (target_start_y - start_y) / TARGET_INTERLINE
+    "slur_end_dx",    # 4: dx = (target_end_x - end_x) / TARGET_INTERLINE
+    "slur_end_dy",    # 5: dy = (target_end_y - end_y) / TARGET_INTERLINE
+    "stem_up",        # 6: upward-stem membership (fixes T-7, T-12, T-13)
+    "stem_down",      # 7: downward-stem membership
 )
 
 # --- Phase 3 (Head 3): Dedicated choral OCR alphabet (no byte-fallback!) ---

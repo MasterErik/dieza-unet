@@ -7,11 +7,11 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from dieza_unet_v7.constants import GEOM_CHANNELS, V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.constants import GEOM_CHANNELS, TARGET_INTERLINE, V6_CLASSES, V7_CLASSES
 
 NUM_V7_CLASSES = len(V7_CLASSES)  # 32
 NUM_V6_CLASSES = len(V6_CLASSES)  # 24
-NUM_GEOM_CHANNELS = len(GEOM_CHANNELS)  # 6
+NUM_GEOM_CHANNELS = len(GEOM_CHANNELS)  # 8
 
 # Lowest-to-highest priority order when projecting multi-label uint32 masks onto
 # single-label Phase 1 V6_CLASSES (0..23). Small/rare symbols sit at the end so they
@@ -160,23 +160,30 @@ def _draw_gaussian_2d(
     cx: float,
     cy: float,
     sigma: float,
-) -> None:
-    """In-place CenterNet-style 2D Gaussian peak (max-blended) centered at (cx, cy)."""
-    h, w = heatmap.shape
-    radius = max(1, int(np.ceil(3.0 * sigma)))
-    ix, iy = round(cx), round(cy)
-    if ix + radius < 0 or ix - radius >= w or iy + radius < 0 or iy - radius >= h:
-        return
+) -> tuple[int, int] | None:
+    """In-place CenterNet-style 2D Gaussian peak (max-blended) with integer peak == 1.0 (U-12).
 
+    Centers the Gaussian on integer pixel ``(ix, iy) = (clip(round(cx), 0, w-1), clip(round(cy), 0, h-1))``
+    so ``heatmap[iy, ix] == 1.0`` strictly satisfies ``gt >= 0.999`` in CenterNet focal loss even for
+    sub-pixel endpoint coordinates and border coordinates like ``cx = w - 0.3``.
+    """
+    h, w = heatmap.shape
+    if not (0.0 <= cx < w and 0.0 <= cy < h):
+        return None
+    ix = int(np.clip(round(cx), 0, w - 1))
+    iy = int(np.clip(round(cy), 0, h - 1))
+
+    radius = max(1, int(np.ceil(3.0 * sigma)))
     x0 = max(0, ix - radius)
     x1 = min(w, ix + radius + 1)
     y0 = max(0, iy - radius)
     y1 = min(h, iy + radius + 1)
 
-    xs = np.arange(x0, x1, dtype=np.float32) - np.float32(cx)
-    ys = np.arange(y0, y1, dtype=np.float32) - np.float32(cy)
+    xs = np.arange(x0, x1, dtype=np.float32) - np.float32(ix)
+    ys = np.arange(y0, y1, dtype=np.float32) - np.float32(iy)
     g = np.exp(-(xs[None, :] ** 2 + ys[:, None] ** 2) / (2.0 * float(sigma) ** 2)).astype(np.float32)
     np.maximum(heatmap[y0:y1, x0:x1], g, out=heatmap[y0:y1, x0:x1])
+    return ix, iy
 
 
 def _extract_xy(slur: Mapping, key: str, x_key: str, y_key: str) -> tuple[float, float] | None:
@@ -188,6 +195,20 @@ def _extract_xy(slur: Mapping, key: str, x_key: str, y_key: str) -> tuple[float,
     return None
 
 
+def _slur_priority_sort_key(slur: Mapping) -> tuple[int, float]:
+    """Deterministic ordering for same-notehead collisions (U-14): stamp long slurs first, ties/short last."""
+    kind = str(slur.get("kind", "slur")).lower()
+    is_tie = 1 if kind == "tie" else 0
+    start = _extract_xy(slur, "start", "x1", "y1") or _extract_xy(slur, "start_xy", "x1", "y1")
+    end = _extract_xy(slur, "end", "x2", "y2") or _extract_xy(slur, "end_xy", "x2", "y2")
+    if start is not None and end is not None:
+        span = float(np.hypot(end[0] - start[0], end[1] - start[1]))
+    else:
+        span = 1e6
+    # Longer phrasing slurs first (overwritten by shorter local arcs & ties on exact pixel collision)
+    return (is_tie, -span)
+
+
 def build_geom_targets(
     h: int,
     w: int,
@@ -195,88 +216,103 @@ def build_geom_targets(
     stem_up_mask: np.ndarray | None = None,
     stem_down_mask: np.ndarray | None = None,
     sigma: float = 3.0,
+    interline: float = TARGET_INTERLINE,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build Head 2 geometry targets [6, H, W] float32 and offset_valid_mask [H, W] float32.
+    """Build Head 2 geometry targets [8, H, W] float32 and offset_valid_mask [2, H, W] float32 (U-12/U-14).
 
     Channels (matching GEOM_CHANNELS):
-      0: slur_start    — Gaussian heatmap of slur/tie start endpoints
-      1: slur_end      — Gaussian heatmap of slur/tie end endpoints
-      2: slur_offset_x — normalized dx = (target_x - endpoint_x) / w
-      3: slur_offset_y — normalized dy = (target_y - endpoint_y) / h
-      4: stem_up       — upward-stem binary membership
-      5: stem_down     — downward-stem binary membership
+      0: slur_start    — integer-centered Gaussian heatmap (peak == 1.0) of slur/tie start endpoints
+      1: slur_end      — integer-centered Gaussian heatmap (peak == 1.0) of slur/tie end endpoints
+      2: slur_start_dx — dx = (target_start_x - start_x) / TARGET_INTERLINE
+      3: slur_start_dy — dy = (target_start_y - start_y) / TARGET_INTERLINE
+      4: slur_end_dx   — dx = (target_end_x - end_x) / TARGET_INTERLINE
+      5: slur_end_dy   — dy = (target_end_y - end_y) / TARGET_INTERLINE
+      6: stem_up       — upward-stem binary membership
+      7: stem_down     — downward-stem binary membership
 
-    Each slur dict supports:
-      - 'start': (x1, y1) or 'x1', 'y1'
-      - 'end':   (x2, y2) or 'x2', 'y2'
-      - optional 'start_note' / 'start_target': (tx1, ty1) (defaults to 'end')
-      - optional 'end_note'   / 'end_target':   (tx2, ty2) (defaults to 'start')
+    ``offset_valid_mask`` has shape ``[2, H, W]``: channel 0 masks ``start`` offsets (2:4),
+    channel 1 masks ``end`` offsets (4:6), cleanly separating adjacent start+end junctions
+    and masking spanning/unpaired endpoints where ``start_valid`` / ``end_valid`` is False.
     """
     geom = np.zeros((NUM_GEOM_CHANNELS, h, w), dtype=np.float32)
-    offset_valid_mask = np.zeros((h, w), dtype=np.float32)
+    offset_valid_mask = np.zeros((2, h, w), dtype=np.float32)
 
-    scale_x = float(max(w, 1))
-    scale_y = float(max(h, 1))
+    norm_scale = float(interline) if float(interline) > 0.0 else float(TARGET_INTERLINE)
     off_radius = max(1, round(sigma * 0.75))
 
-    def _stamp_offset(px: float, py: float, tx: float, ty: float) -> None:
-        ix, iy = round(px), round(py)
-        if not (0 <= ix < w and 0 <= iy < h):
+    def _stamp_offset(
+        slot: int,
+        px: float,
+        py: float,
+        tx: float,
+        ty: float,
+    ) -> None:
+        if not (0.0 <= px < w and 0.0 <= py < h):
             return
-        dx = np.float32((tx - px) / scale_x)
-        dy = np.float32((ty - py) / scale_y)
+        ix = int(np.clip(round(px), 0, w - 1))
+        iy = int(np.clip(round(py), 0, h - 1))
+        dx = np.float32((tx - px) / norm_scale)
+        dy = np.float32((ty - py) / norm_scale)
         x0 = max(0, ix - off_radius)
         x1 = min(w, ix + off_radius + 1)
         y0 = max(0, iy - off_radius)
         y1 = min(h, iy + off_radius + 1)
         yy, xx = np.ogrid[y0:y1, x0:x1]
         disk = (xx - ix) ** 2 + (yy - iy) ** 2 <= off_radius ** 2
-        geom[2, y0:y1, x0:x1][disk] = dx
-        geom[3, y0:y1, x0:x1][disk] = dy
-        offset_valid_mask[y0:y1, x0:x1][disk] = np.float32(1.0)
+        ch_dx = 2 if slot == 0 else 4
+        ch_dy = 3 if slot == 0 else 5
+        geom[ch_dx, y0:y1, x0:x1][disk] = dx
+        geom[ch_dy, y0:y1, x0:x1][disk] = dy
+        offset_valid_mask[slot, y0:y1, x0:x1][disk] = np.float32(1.0)
 
-    for slur in slurs:
-        start = _extract_xy(slur, "start", "x1", "y1")
-        end = _extract_xy(slur, "end", "x2", "y2")
+    ordered_slurs = sorted(slurs, key=_slur_priority_sort_key)
+    for slur in ordered_slurs:
+        start = _extract_xy(slur, "start", "x1", "y1") or _extract_xy(slur, "start_xy", "x1", "y1")
+        end = _extract_xy(slur, "end", "x2", "y2") or _extract_xy(slur, "end_xy", "x2", "y2")
         if start is None and end is None:
             continue
 
+        start_valid = bool(slur.get("start_valid", True))
+        end_valid = bool(slur.get("end_valid", True))
+
         start_target = (
             _extract_xy(slur, "start_note", "start_note_x", "start_note_y")
+            or _extract_xy(slur, "target_start_xy", "start_note_x", "start_note_y")
             or _extract_xy(slur, "start_target", "start_target_x", "start_target_y")
-            or end
+            or (end if start_valid else None)
         )
         end_target = (
             _extract_xy(slur, "end_note", "end_note_x", "end_note_y")
+            or _extract_xy(slur, "target_end_xy", "end_note_x", "end_note_y")
             or _extract_xy(slur, "end_target", "end_target_x", "end_target_y")
-            or start
+            or (start if end_valid else None)
         )
 
         if start is not None:
             sx, sy = start
             if 0.0 <= sx < w and 0.0 <= sy < h:
                 _draw_gaussian_2d(geom[0], sx, sy, sigma)
-                if start_target is not None:
-                    _stamp_offset(sx, sy, start_target[0], start_target[1])
+                if start_valid and start_target is not None:
+                    _stamp_offset(0, sx, sy, start_target[0], start_target[1])
 
         if end is not None:
             ex, ey = end
             if 0.0 <= ex < w and 0.0 <= ey < h:
                 _draw_gaussian_2d(geom[1], ex, ey, sigma)
-                if end_target is not None:
-                    _stamp_offset(ex, ey, end_target[0], end_target[1])
+                if end_valid and end_target is not None:
+                    _stamp_offset(1, ex, ey, end_target[0], end_target[1])
 
     if stem_up_mask is not None:
         su = np.asarray(stem_up_mask)
         if su.shape != (h, w):
             raise ValueError(f"stem_up_mask shape {su.shape} != {(h, w)}")
-        geom[4] = (su != 0).astype(np.float32)
+        geom[6] = (su != 0).astype(np.float32)
 
     if stem_down_mask is not None:
         sd = np.asarray(stem_down_mask)
         if sd.shape != (h, w):
             raise ValueError(f"stem_down_mask shape {sd.shape} != {(h, w)}")
-        geom[5] = (sd != 0).astype(np.float32)
+        geom[7] = (sd != 0).astype(np.float32)
 
     return geom, offset_valid_mask
 

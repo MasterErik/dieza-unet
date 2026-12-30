@@ -19,6 +19,8 @@ Implements the dataset curation protocol from docs/DIEZA_UNET_V7_PLAN.md:
 
 from __future__ import annotations
 
+import json
+import pathlib
 import re
 import unicodedata
 from collections.abc import Iterable
@@ -74,6 +76,90 @@ HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
     # "You Raise Me Up"
     "you raise me up",
 )
+
+# 26 closed OpenScore Lieder MuseScore IDs from ddkolja/dieza-omr/testsets/closed.json (U-24)
+OPENSCORE_LIEDER_HOLDOUT_IDS: tuple[str, ...] = (
+    "4945676",
+    "4981984",
+    "4982465",
+    "4999332",
+    "5001684",
+    "5001810",
+    "5079512",
+    "5103323",
+    "5660581",
+    "5667967",
+    "5669853",
+    "5799023",
+    "5946872",
+    "5979580",
+    "6009759",
+    "6258870",
+    "6258930",
+    "6264562",
+    "6592539",
+    "6592662",
+    "6613436",
+    "6614760",
+    "6620454",
+    "6634152",
+    "6669339",
+    "6772888",
+)
+
+DEFAULT_HOLDOUT_JSON_PATH: pathlib.Path = (
+    pathlib.Path(__file__).resolve().parents[3] / "configs" / "holdout_closed.json"
+)
+
+
+def load_holdout_spec(
+    json_path: str | pathlib.Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Load holdout IDs and text patterns from a standalone JSON file.
+
+    Supports both:
+      - dict schema: ``{"openscore_lieder_musescore_ids" | "ids": [...], "patterns": [...]}``
+      - list-of-dicts schema (``closed.json``): ``[{"id": "4945676", ...}, ...]``
+    """
+    path = pathlib.Path(json_path) if json_path is not None else DEFAULT_HOLDOUT_JSON_PATH
+    if not path.exists():
+        return OPENSCORE_LIEDER_HOLDOUT_IDS, ()
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    ids: list[str] = list(OPENSCORE_LIEDER_HOLDOUT_IDS)
+    patterns: list[str] = []
+
+    if isinstance(payload, list):
+        for entry in payload:
+            if isinstance(entry, dict):
+                raw_id = str(entry.get("id", "")).strip()
+                if raw_id:
+                    if raw_id.isdigit():
+                        ids.append(raw_id)
+                    else:
+                        patterns.append(raw_id)
+            elif isinstance(entry, (str, int)):
+                s = str(entry).strip()
+                if s.isdigit():
+                    ids.append(s)
+                elif s:
+                    patterns.append(s)
+    elif isinstance(payload, dict):
+        for key in ("openscore_lieder_musescore_ids", "ids", "musescore_ids"):
+            vals = payload.get(key)
+            if isinstance(vals, list):
+                for v in vals:
+                    s = str(v).strip()
+                    if s:
+                        ids.append(s)
+        vals = payload.get("patterns")
+        if isinstance(vals, list):
+            for v in vals:
+                s = str(v).strip()
+                if s:
+                    patterns.append(s)
+
+    return tuple(dict.fromkeys(ids)), tuple(dict.fromkeys(patterns))
 
 # Default stratification shares for stratified_sample_pdmx / curate_pdmx
 DEFAULT_STRATA_RATIOS: dict[str, float] = {
@@ -167,15 +253,42 @@ def normalize_composer_name(value: object) -> str:
     return " ".join(sorted(tokens))
 
 
+def _matches_holdout_id(raw_text: str, holdout_ids: Iterable[str]) -> bool:
+    """Return True if any numeric/token holdout ID appears with non-digit boundaries in ``raw_text``."""
+    if not raw_text:
+        return False
+    for hid in holdout_ids:
+        sid = str(hid).strip()
+        if not sid:
+            continue
+        if sid.isdigit():
+            if re.search(rf"(?<!\d){re.escape(sid)}(?!\d)", raw_text):
+                return True
+        else:
+            if normalize_text_key(sid) in normalize_text_key(raw_text):
+                return True
+    return False
+
+
 def is_blocklisted_row(
     composer: object = None,
     title: object = None,
     path: object = None,
     extra_patterns: Iterable[str] = (),
+    song_id: object = None,
+    holdout_ids: Iterable[str] | None = OPENSCORE_LIEDER_HOLDOUT_IDS,
 ) -> bool:
-    """Return True if any metadata field matches the reference holdout blocklist."""
+    """Return True if any metadata field matches the reference holdout blocklist or closed holdout IDs."""
+    raw_id_haystack = " ".join(
+        str(v)
+        for v in (song_id, path, title, composer)
+        if v is not None and not (isinstance(v, float) and np.isnan(v))
+    )
+    if holdout_ids is not None and _matches_holdout_id(raw_id_haystack, holdout_ids):
+        return True
+
     haystack = " ".join(
-        normalize_text_key(v) for v in (composer, title, path) if v is not None
+        normalize_text_key(v) for v in (composer, title, path, song_id) if v is not None
     )
     if not haystack:
         return False
@@ -496,14 +609,16 @@ def split_train_val_test(
     test_frac: float = 0.07,
     seed: int = 42,
     extra_blocklist: Iterable[str] = (),
+    holdout_ids: Iterable[str] | None = None,
+    holdout_json: str | pathlib.Path | None = None,
 ) -> pd.DataFrame:
-    """Leak-free train/val/test split grouped by BOTH song_id AND normalized composer_name.
+    """Leak-free train/val/test split grouped by song_id, best_arrangement, and normalized composer/artist.
 
     Guarantees:
-    - No song_id ever appears in more than one split.
-    - No non-generic normalized composer_name ever appears in more than one split.
-    - Any row matching HOLDOUT_BLOCKLIST_PATTERNS (and its entire connected group)
-      is forced into 'test' and strictly excluded from 'train' and 'val'.
+    - No song_id or best_arrangement ever appears in more than one split.
+    - No non-generic normalized composer_name or artist_name ever appears in more than one split.
+    - Any row matching HOLDOUT_BLOCKLIST_PATTERNS or closed OpenScore Lieder holdout IDs
+      (and its entire connected group) is forced into 'test' and strictly excluded from 'train' and 'val'.
 
     Returns a copy of ``df`` with a 'split' column ('train' | 'val' | 'test').
     """
@@ -516,43 +631,64 @@ def split_train_val_test(
         out["split"] = pd.Series(dtype=object)
         return out
 
-    song_col = next(
-        (c for c in ("song_id", "best_arrangement", "best_path", "path", "mxl", "id") if c in out.columns),
-        None,
+    loaded_ids, loaded_patterns = load_holdout_spec(holdout_json)
+    merged_holdout_ids = tuple(
+        dict.fromkeys((*loaded_ids, *(tuple(holdout_ids) if holdout_ids is not None else ())))
     )
-    composer_col = next((c for c in ("composer_name", "composer", "metadata:composer") if c in out.columns), None)
-    blocklist_comp_cols = [c for c in ("composer_name", "composer", "metadata:composer", "artist_name") if c in out.columns]
+    merged_extra_patterns = tuple(dict.fromkeys((*loaded_patterns, *tuple(extra_blocklist))))
+
+    # Union on BOTH song_id AND best_arrangement/best_path when present (falls back to path/mxl/id)
+    primary_song_cols = [c for c in ("song_id", "best_arrangement", "best_path") if c in out.columns]
+    if not primary_song_cols:
+        fallback_song = next((c for c in ("path", "mxl", "id") if c in out.columns), None)
+        primary_song_cols = [fallback_song] if fallback_song is not None else []
+
+    composer_group_cols = [
+        c for c in ("composer_name", "composer", "metadata:composer", "artist_name") if c in out.columns
+    ]
+    blocklist_comp_cols = composer_group_cols
     blocklist_title_cols = [c for c in ("title", "song_name", "metadata:title", "name", "subtitle") if c in out.columns]
-    blocklist_path_cols = [c for c in ("mxl", "path", "file_path", "filename") if c in out.columns]
+    blocklist_path_cols = [c for c in ("mxl", "path", "file_path", "filename", "best_arrangement", "url") if c in out.columns]
+    blocklist_id_cols = [c for c in ("song_id", "id", "score_id", "musescore_id", "metadata:id") if c in out.columns]
 
     uf = _UnionFind(n)
-    song_first: dict[str, int] = {}
+    song_first: dict[tuple[str, str], int] = {}
     composer_first: dict[str, int] = {}
     row_blocklisted = np.zeros(n, dtype=bool)
 
     for pos in range(n):
         row = out.iloc[pos]
 
-        song_val = row[song_col] if song_col is not None else pos
-        song_key = "" if (song_val is None or (isinstance(song_val, float) and np.isnan(song_val))) else str(song_val).strip()
-        if song_key:
-            if song_key in song_first:
-                uf.union(pos, song_first[song_key])
-            else:
-                song_first[song_key] = pos
+        for scol in primary_song_cols:
+            song_val = row[scol]
+            song_key = "" if (song_val is None or (isinstance(song_val, float) and np.isnan(song_val))) else str(song_val).strip()
+            if song_key:
+                typed_key = (scol, song_key)
+                if typed_key in song_first:
+                    uf.union(pos, song_first[typed_key])
+                else:
+                    song_first[typed_key] = pos
 
-        comp_raw = row[composer_col] if composer_col is not None else None
-        comp_key = normalize_composer_name(comp_raw)
-        if comp_key:
-            if comp_key in composer_first:
-                uf.union(pos, composer_first[comp_key])
-            else:
-                composer_first[comp_key] = pos
+        for ccol in composer_group_cols:
+            comp_key = normalize_composer_name(row[ccol])
+            if comp_key:
+                if comp_key in composer_first:
+                    uf.union(pos, composer_first[comp_key])
+                else:
+                    composer_first[comp_key] = pos
 
         comp_joined = " ".join(str(row[c]) for c in blocklist_comp_cols if pd.notna(row[c]))
         title_joined = " ".join(str(row[c]) for c in blocklist_title_cols if pd.notna(row[c]))
         path_joined = " ".join(str(row[c]) for c in blocklist_path_cols if pd.notna(row[c]))
-        if is_blocklisted_row(comp_joined, title_joined, path_joined, extra_patterns=extra_blocklist):
+        id_joined = " ".join(str(row[c]) for c in blocklist_id_cols if pd.notna(row[c]))
+        if is_blocklisted_row(
+            comp_joined,
+            title_joined,
+            path_joined,
+            extra_patterns=merged_extra_patterns,
+            song_id=id_joined,
+            holdout_ids=merged_holdout_ids,
+        ):
             row_blocklisted[pos] = True
 
     # Collect connected components
@@ -616,6 +752,9 @@ def curate_pdmx(
     seed: int = 42,
     allow_dedup_backfill: bool = True,
     ratios: dict[str, float] | None = None,
+    extra_blocklist: Iterable[str] = (),
+    holdout_ids: Iterable[str] | None = None,
+    holdout_json: str | pathlib.Path | None = None,
 ) -> pd.DataFrame:
     """Run full PDMX curation: hard filters -> tiered stratified sampling -> leak-free split."""
     filtered = filter_pdmx_dataframe(
@@ -623,4 +762,12 @@ def curate_pdmx(
         allow_dedup_backfill=allow_dedup_backfill and (target_count is not None),
     )
     sampled = stratified_sample_pdmx(filtered, target_count=target_count, ratios=ratios, seed=seed)
-    return split_train_val_test(sampled, val_frac=val_frac, test_frac=test_frac, seed=seed)
+    return split_train_val_test(
+        sampled,
+        val_frac=val_frac,
+        test_frac=test_frac,
+        seed=seed,
+        extra_blocklist=extra_blocklist,
+        holdout_ids=holdout_ids,
+        holdout_json=holdout_json,
+    )

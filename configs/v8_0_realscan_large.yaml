@@ -16,10 +16,11 @@ model:
   upsample: bilinear
   deep_supervision: true
   geom_head: true
-  geom_channels: 6
+  geom_channels: 8
   text_head: true
   text_feature_stride: 4
   text_roi_size: [16, 160]
+  text_roi_buckets: [48, 96, 192, 384]
   text_decoder: transformer_ctc # upgradeable to parseq
   text_decoder_layers: 3
   text_top_pad_il: 0.45
@@ -30,7 +31,7 @@ data:
   rare_crop_prob: 0.65
   overlap_pixel_weight: 3.0
   target_interline: 20.0
-  verovio_fonts: [Leipzig, Bravura, Leland, Gootville, Petaluma]
+  verovio_fonts: [Leipzig, Bravura]
   cyrillic_injection_prob: 0.55
   synthetic_ratio: 0.70
   real_ratio: 0.30
@@ -53,8 +54,11 @@ train:
   ema_decay: 0.999
   loss: focal_bce_plus_tversky
   geom_loss_weight: 0.5
+  smooth_l1_beta: 0.1
+  stem_pos_weight: 15.0
   text_loss_weight: 0.8
   text_label_smoothing: 0.0
+  max_text_rois_per_batch: 256
 
 export:
   opset: 17

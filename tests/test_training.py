@@ -21,10 +21,11 @@ from dieza_unet_v7.constants import (
     CHORAL_ALPHABET,
     CTC_BLANK,
     RARE_TRACKED_CLASSES,
+    TEXT_UNK,
     V6_CLASSES,
     V7_CLASSES,
 )
-from dieza_unet_v7.models import load_config
+from dieza_unet_v7.models import build_model_from_config, load_config
 from dieza_unet_v7.training import (
     ChoralCTCLoss,
     DiezaMultiTaskLoss,
@@ -39,7 +40,11 @@ from dieza_unet_v7.training import (
     ctc_greedy_decode,
     edit_distance,
     encode_text_targets,
+    evaluate_geometry_predictions,
+    evaluate_predicted_box_ocr,
+    measure_system_tile_coverage,
 )
+from dieza_unet_v7.training.trainer import _resolve_precision, _select_text_rois_with_quota
 
 # ---------------------------------------------------------------------------
 # 1. FocalTverskyLoss tests
@@ -110,46 +115,59 @@ def test_focal_tversky_sigmoid_multilabel_and_amp_stability():
 
 def test_geometry_head_loss_channels_and_masking():
     torch.manual_seed(2)
-    loss_fn = GeometryHeadLoss()
+    loss_fn = GeometryHeadLoss(smooth_l1_beta=0.1, stem_pos_weight=15.0)
 
-    geom_targets = torch.zeros(2, 6, 16, 16, dtype=torch.float32)
+    geom_targets = torch.zeros(2, 8, 16, 16, dtype=torch.float32)
     # Channel 0, 1: slur start/end peaks
     geom_targets[0, 0, 4, 4] = 1.0
     geom_targets[0, 1, 4, 12] = 1.0
     geom_targets[1, 0, 8, 3] = 1.0
-    # Channel 2, 3: 2D offsets at active endpoints
+    # Channel 2, 3: start offsets; 4, 5: end offsets
     geom_targets[0, 2, 4, 4] = 0.5
     geom_targets[0, 3, 4, 4] = -0.25
-    # Channel 4, 5: stem_up / stem_down
-    geom_targets[:, 4, 2:10, 6] = 1.0
-    geom_targets[:, 5, 6:14, 10] = 1.0
+    geom_targets[0, 4, 4, 12] = -0.5
+    geom_targets[0, 5, 4, 12] = 0.25
+    # Channel 6, 7: stem_up / stem_down
+    geom_targets[:, 6, 2:10, 6] = 1.0
+    geom_targets[:, 7, 6:14, 10] = 1.0
 
-    geom_mask = torch.zeros(2, 16, 16, dtype=torch.float32)
-    geom_mask[0, 4, 4] = 1.0
+    geom_mask = torch.zeros(2, 2, 16, 16, dtype=torch.float32)
+    geom_mask[0, 0, 4, 4] = 1.0
+    geom_mask[0, 1, 4, 12] = 1.0
 
-    geom_logits = torch.randn(2, 6, 16, 16, requires_grad=True)
+    geom_logits = torch.randn(2, 8, 16, 16, requires_grad=True)
     loss_val = loss_fn(geom_logits, geom_targets, geom_mask=geom_mask)
     assert torch.isfinite(loss_val) and loss_val.item() > 0.0
     loss_val.backward()
     assert geom_logits.grad is not None and torch.isfinite(geom_logits.grad).all()
 
-    # Modifying unmasked offset channels (2,3) MUST NOT affect the loss
+    # Modifying unmasked offset channels (2:6) MUST NOT affect the loss
     with torch.no_grad():
         perturbed = geom_logits.detach().clone()
-        perturbed[1, 2:4, :, :] += 50.0  # batch 1 has geom_mask == 0 everywhere
-        perturbed[0, 2:4, 0, 0] += 50.0  # (0, 0) is unmasked
+        perturbed[1, 2:6, :, :] += 50.0  # batch 1 has geom_mask == 0 everywhere
+        perturbed[0, 2:4, 4, 12] += 50.0  # end pixel does not affect start mask
+        perturbed[0, 4:6, 4, 4] += 50.0   # start pixel does not affect end mask
         loss_a = loss_fn(geom_logits.detach(), geom_targets, geom_mask=geom_mask)
         loss_b = loss_fn(perturbed, geom_targets, geom_mask=geom_mask)
         assert torch.isclose(loss_a, loss_b, atol=1e-6)
 
-    # Empty heatmaps & empty mask must still produce a finite loss without NaN
-    empty_targets = torch.zeros(1, 6, 8, 8)
-    empty_mask = torch.zeros(1, 8, 8)
-    empty_logits = torch.randn(1, 6, 8, 8, requires_grad=True)
+    # Empty heatmaps with bias=-4.6 init must use neg_loss.sum() cleanly without explosion (U-13)
+    empty_targets = torch.zeros(1, 8, 8, 8)
+    empty_mask = torch.zeros(1, 2, 8, 8)
+    empty_logits = torch.full((1, 8, 8, 8), -4.6, requires_grad=True)
     loss_empty = loss_fn(empty_logits, empty_targets, geom_mask=empty_mask)
-    assert torch.isfinite(loss_empty)
+    assert torch.isfinite(loss_empty) and 0.0 < loss_empty.item() < 1.0
     loss_empty.backward()
     assert empty_logits.grad is not None and torch.isfinite(empty_logits.grad).all()
+
+    # has_geom_gt=False must zero ENTIRE GeometryHeadLoss (including neg_loss & stem_loss, U-20 / #12)
+    gated_zero = loss_fn(
+        geom_logits.detach(),
+        geom_targets,
+        geom_mask=geom_mask,
+        has_geom_gt=torch.tensor([False, False]),
+    )
+    assert gated_zero.item() == pytest.approx(0.0, abs=1e-7)
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +216,15 @@ def test_choral_ctc_loss_and_greedy_decode_roundtrip():
     decoded = ctc_greedy_decode(logits)
     assert decoded == choral_strings
 
+    # U-17: TEXT_UNK decodes to single char '\ufffd' (not 5-char '<unk>') and input_lengths trims right-pad
+    unk_logits = torch.full((1, 4, vocab_size), -10.0)
+    unk_logits[0, 0, CHAR_TO_ID[TEXT_UNK]] = 10.0
+    unk_logits[0, 1, blank_id] = 10.0
+    unk_logits[0, 2, CHAR_TO_ID["ё"]] = 10.0
+    unk_logits[0, 3, CHAR_TO_ID["а"]] = 10.0
+    assert ctc_greedy_decode(unk_logits) == ["\ufffdёа"]
+    assert ctc_greedy_decode(unk_logits, input_lengths=[3]) == ["\ufffdё"]
+
     # Loss & backward pass (both string targets and encoded targets, plus FP16 input)
     logits_req = logits.clone().requires_grad_(True)
     loss_from_str = ctc(logits_req, choral_strings)
@@ -227,17 +254,17 @@ def test_multitask_loss_deep_supervision_geom_and_text():
         torch.randn(b, c, h // 2, w // 2, requires_grad=True),
         torch.randn(b, c, h // 4, w // 4, requires_grad=True),
     ]
-    geom = torch.randn(b, 6, h, w, requires_grad=True)
+    geom = torch.randn(b, 8, h, w, requires_grad=True)
     char_logits = torch.randn(2, 24, len(CHORAL_ALPHABET), requires_grad=True)
 
     mask = torch.zeros(b, c, h, w)
     mask[:, 0] = 1.0
     mask[:, 9, 4:10, 4:10] = 1.0   # Sharp
     mask[:, 24, 4:10, 4:10] = 1.0  # Slur overlapping Sharp
-    geom_gt = torch.zeros(b, 6, h, w)
+    geom_gt = torch.zeros(b, 8, h, w)
     geom_gt[0, 0, 5, 5] = 1.0
-    geom_mask = torch.zeros(b, h, w)
-    geom_mask[0, 5, 5] = 1.0
+    geom_mask = torch.zeros(b, 2, h, w)
+    geom_mask[0, 0, 5, 5] = 1.0
 
     outputs = {"logits": logits, "ds_logits": ds_logits, "geom": geom, "char_logits": char_logits}
     batch = {
@@ -253,21 +280,18 @@ def test_multitask_loss_deep_supervision_geom_and_text():
         assert torch.isfinite(v), f"{k} is not finite"
         assert v.item() > 0.0, f"{k} expected > 0"
 
-    # Verify exact 0.4 geometric decay on deep supervision
+    # Verify exact 0.4 geometric decay on deep supervision with stroke-preserving pooling
+    ow_full = criterion._resolve_overlap_weight(batch, mask)
     expected_ds = (
         0.4 * criterion.omr_loss(
             ds_logits[0],
-            criterion._resize_mask_nearest(mask, (h // 2, w // 2)),
-            overlap_weight=criterion._resize_mask_nearest(
-                criterion._resolve_overlap_weight(batch, mask), (h // 2, w // 2)
-            ),
+            criterion._downsample_targets_for_ds(mask, (h // 2, w // 2), num_classes=c, scale_idx=0),
+            overlap_weight=criterion._downsample_weights_for_ds(ow_full, None, (h // 2, w // 2)),
         )
         + 0.16 * criterion.omr_loss(
             ds_logits[1],
-            criterion._resize_mask_nearest(mask, (h // 4, w // 4)),
-            overlap_weight=criterion._resize_mask_nearest(
-                criterion._resolve_overlap_weight(batch, mask), (h // 4, w // 4)
-            ),
+            criterion._downsample_targets_for_ds(mask, (h // 4, w // 4), num_classes=c, scale_idx=1),
+            overlap_weight=criterion._downsample_weights_for_ds(ow_full, None, (h // 4, w // 4)),
         )
     )
     assert torch.isclose(res["loss_ds"], expected_ds.detach(), atol=1e-5)
@@ -275,6 +299,18 @@ def test_multitask_loss_deep_supervision_geom_and_text():
     res["loss"].backward()
     assert logits.grad is not None and geom.grad is not None and char_logits.grad is not None
     assert all(d.grad is not None for d in ds_logits)
+
+    # U-09 / U-20 (#8): separate pooling prevents 1 confident pixel (3.0) from rescuing 63 uncertain pixels (0.0)
+    ow_cell = torch.ones(1, 8, 8)
+    ow_cell[0, 0, 0] = 3.0
+    cw_cell = torch.zeros(1, 8, 8)
+    cw_cell[0, 0, 0] = 1.0
+    ds_w = criterion._downsample_weights_for_ds(ow_cell, cw_cell, (1, 1))
+    assert ds_w is not None and float(ds_w.item()) == 0.0
+
+    # U-10: sigmoid FocalTverskyLoss excludes BG from Tversky averaging by default
+    assert criterion.omr_loss.do_bg is False
+    assert FocalTverskyLoss(mode="softmax").do_bg is True
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +431,7 @@ class _TinyDummyMultiTaskModel(nn.Module):
         self.stem = nn.Sequential(nn.Conv2d(1, 16, 3, padding=1), nn.ReLU())
         self.omr_head = nn.Conv2d(16, num_classes, 1)
         self.ds_head = nn.Conv2d(16, num_classes, 1)
-        self.geom_head = nn.Conv2d(16, 6, 1) if with_geom else None
+        self.geom_head = nn.Conv2d(16, 8, 1) if with_geom else None
         self.text_proj = nn.Linear(16, len(CHORAL_ALPHABET)) if with_text else None
 
     def forward(self, x: torch.Tensor, boxes: torch.Tensor | None = None) -> dict[str, Any]:
@@ -435,11 +471,11 @@ class _TinySynthDataset(Dataset):
         else:
             mask = torch.zeros(h, w, dtype=torch.long)
             mask[2:6, 2:6] = 9
-        geom = torch.zeros(6, h, w)
+        geom = torch.zeros(8, h, w)
         geom[0, 3, 3] = 1.0
         geom[2, 3, 3] = 0.2
-        geom_mask = torch.zeros(h, w)
-        geom_mask[3, 3] = 1.0
+        geom_mask = torch.zeros(2, h, w)
+        geom_mask[0, 3, 3] = 1.0
         return {
             "image": img,
             "mask": mask,
@@ -590,6 +626,89 @@ def test_dieza_trainer_grad_accum_and_phase1_softmax_score(tmp_path: pathlib.Pat
     rec = summary["history"][0]
     assert rec["cer"] is None
     assert rec["score"] == pytest.approx(rec["miou_rare"])
+
+
+def test_pretrained_transfer_xpu_precision_and_extra_metrics(tmp_path: pathlib.Path):
+    # U-31: Intel XPU BF16 precision resolution
+    assert _resolve_precision(torch.device("xpu"), "bf16") == (torch.bfloat16, True, False)
+    assert _resolve_precision(torch.device("cpu"), "bf16") == (torch.float32, False, False)
+
+    # U-18: v7.0_base -> v7.5_base warm-start via load_pretrained_weights
+    cfg70 = {
+        "model": {
+            "in_channels": 1, "num_classes": 24, "activation": "softmax",
+            "encoder_channels": [16, 32, 48, 64], "stage_depths": [1, 1, 1],
+            "strip_kernel": 7, "bottleneck_attention_layers": 2,
+            "deep_supervision": True, "geom_head": False, "text_head": False,
+        },
+        "train": {"precision": "fp32", "epochs": 1},
+    }
+    cfg75 = {
+        "model": {
+            "in_channels": 1, "num_classes": 32, "activation": "sigmoid",
+            "encoder_channels": [16, 32, 48, 64], "stage_depths": [1, 1, 1],
+            "strip_kernel": 7, "bottleneck_attention_layers": 2,
+            "deep_supervision": True, "geom_head": True, "geom_channels": 8, "text_head": False,
+        },
+        "train": {"precision": "fp32", "epochs": 1},
+    }
+    m70 = build_model_from_config(cfg70)
+    ckpt70 = tmp_path / "v70_best.pt"
+    torch.save({"model": m70.state_dict(), "ema": {"module": m70.state_dict(), "num_updates": 50}}, ckpt70)
+
+    m75 = build_model_from_config(cfg75)
+    ds_dummy = _TinySynthDataset(n=2, num_classes=32, multilabel=True)
+    loader = DataLoader(ds_dummy, batch_size=2, collate_fn=_tiny_collate)
+    tr75 = DiezaTrainer(m75, cfg75, loader, loader, out_dir=tmp_path / "v75_run", device="cpu")
+    rep = tr75.load_pretrained_weights(ckpt70, prefer_ema=True)
+    assert rep["transfer_ratio"] > 0.90
+    assert "vision.omr_head.classifier.bias" in rep["expanded_keys"]
+    assert tr75.ema.num_updates == 0
+    assert tr75.start_epoch == 0
+    # Extra classes 24..31 bias initialized to -4.6
+    assert torch.allclose(
+        m75.vision.omr_head.classifier.bias[24:],
+        torch.full((8,), -4.6),
+        atol=1e-5,
+    )
+    with pytest.raises(FileNotFoundError):
+        tr75.load_pretrained_weights(tmp_path / "does_not_exist.pt")
+
+    # U-25: GeometryHead metrics, predicted-box OCR, and system tile coverage
+    gt = torch.zeros(1, 8, 32, 32)
+    gt[0, 0, 10, 10] = 1.0
+    gt[0, 2, 10, 10] = 0.5  # +10 px
+    gt[0, 6, 5:15, 20] = 1.0
+    pred = torch.full((1, 8, 32, 32), -6.0)
+    pred[0, 0, 10, 10] = 6.0
+    pred[0, 2, 10, 10] = 0.5
+    pred[0, 3, 10, 10] = 0.0
+    pred[0, 6, 5:15, 20] = 6.0
+    gm = evaluate_geometry_predictions(pred, gt)
+    assert gm["geom_endpoint_f1"] == pytest.approx(1.0)
+    assert gm["geom_pair_f1"] == pytest.approx(1.0)
+    assert gm["geom_offset_mae_px"] == pytest.approx(0.0, abs=1e-4)
+    assert gm["geom_stem_miou"] == pytest.approx(1.0)
+
+    ocr_p = evaluate_predicted_box_ocr(
+        pred_boxes=[[0, 0, 40, 20], [50, 0, 90, 20]],
+        pred_texts=["ёлка", "хлѣбъ"],
+        gt_boxes=[[0, 0, 40, 20], [50, 0, 90, 20]],
+        gt_texts=["ёлка", "хлѣбъ"],
+    )
+    assert ocr_p["pred_box_cer"] == pytest.approx(0.0)
+    assert ocr_p["box_f1"] == pytest.approx(1.0)
+
+    cov = measure_system_tile_coverage([520.0, 680.0, 810.0, 950.0], tile_sizes=(768, 1024))
+    assert cov["fit_fraction"]["768"] == pytest.approx(0.5)
+    assert cov["fit_fraction"]["1024"] == pytest.approx(1.0)
+
+    # U-17: quota-based RoI subsampling caps priority slots at 50%
+    many_boxes = torch.zeros((20, 5))
+    many_texts = ["ёлка"] * 12 + ["мама"] * 8
+    sel_b, sel_t, _ = _select_text_rois_with_quota(many_boxes, many_texts, max_rois=10, priority_quota=0.5)
+    assert sel_b.shape[0] == 10 and sel_t is not None and len(sel_t) == 10
+    assert sel_t.count("ёлка") == 5 and sel_t.count("мама") == 5
 
 
 def test_train_cli_parser_accepts_required_flags():

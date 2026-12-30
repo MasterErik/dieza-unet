@@ -1,0 +1,51 @@
+# Phase 2 (Large branch): Multi-Label Sigmoid (32 classes) + Geometry Head (8 ch) on v7-Large
+# Use this config when training the Large branch from scratch (v7.0-Base -> v7.5-Large has 0.0006%
+# weight overlap due to encoder width 48->64, U-18), then warm-start Phase 3 (v7.8-Large) via --init-from.
+experiment: dieza_unet_v7_5_multilabel_large
+phase: 2
+profile: large
+
+model:
+  in_channels: 1
+  num_classes: 32
+  activation: sigmoid
+  encoder_channels: [64, 128, 256, 512]
+  use_strip_conv: true
+  strip_kernel: 15
+  use_rep_blocks: true
+  use_coord_att: true
+  bottleneck_attention_layers: 4
+  upsample: bilinear
+  deep_supervision: true
+  geom_head: true
+  geom_channels: 8
+  text_head: false
+
+data:
+  tile_size: 1024
+  overlap: 128
+  rare_crop_prob: 0.65
+  overlap_pixel_weight: 3.0
+  target_interline: 20.0
+  verovio_fonts: [Leipzig, Bravura]
+  cyrillic_injection_prob: 0.55
+
+train:
+  precision: bf16
+  epochs: 50
+  batch_size: 8
+  grad_accum: 2
+  optimizer: adamw
+  lr: 2.5e-4
+  weight_decay: 1.0e-2
+  ema_decay: 0.999
+  loss: focal_bce_plus_tversky
+  geom_loss_weight: 0.5
+  smooth_l1_beta: 0.1
+  stem_pos_weight: 15.0
+
+export:
+  opset: 17
+  fuse_rep_blocks: true
+  strip_deep_supervision: true
+  ort_parity_tol: 1.0e-4

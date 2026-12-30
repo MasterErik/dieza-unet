@@ -12,11 +12,11 @@ model:
   strip_kernel: 15
   use_rep_blocks: true
   use_coord_att: true
-  bottleneck_attention_layers: 3
+  bottleneck_attention_layers: 2
   upsample: bilinear
   deep_supervision: true
   geom_head: true
-  geom_channels: 6
+  geom_channels: 8
   text_head: false
 
 data:
@@ -25,7 +25,7 @@ data:
   rare_crop_prob: 0.65
   overlap_pixel_weight: 3.0
   target_interline: 20.0
-  verovio_fonts: [Leipzig, Bravura, Leland, Gootville, Petaluma]
+  verovio_fonts: [Leipzig, Bravura]
   cyrillic_injection_prob: 0.50
 
 train:
@@ -39,6 +39,8 @@ train:
   ema_decay: 0.999
   loss: focal_bce_plus_tversky
   geom_loss_weight: 0.5
+  smooth_l1_beta: 0.1
+  stem_pos_weight: 15.0
 
 export:
   opset: 17

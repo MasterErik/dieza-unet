@@ -273,8 +273,16 @@ def export_text_onnx(
     f4_channels: int,
     opset: int = 17,
     atol: float = 1e-4,
+    mode: str = "auto",
 ) -> dict[str, Any]:
-    """Export DiezaUNetV7TextHead (RoIAlign on F4 + sequence decoder) to ONNX opset 17."""
+    """Export DiezaUNetV7TextHead to ONNX opset 17 with ORT parity verification.
+
+    Modes (U-15):
+      - ``"roi"`` (default when ``text_head`` exposes ``export_roi_wrapper``): exports the
+        canonical external-RoI contract ``(roi [N, C_f4, H_roi, W_roi], key_padding_mask [N, T]) -> char_logits [N, T, V]``
+        with dynamic ``num_boxes``, ``w_roi``, and ``seq_len``, verified across multiple width buckets.
+      - ``"f4_boxes"``: legacy embedded-RoIAlign contract ``(f4, boxes) -> char_logits`` with dynamic ``num_boxes`` & ``seq_len``.
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -282,6 +290,87 @@ def export_text_onnx(
     if hasattr(work_head, "fuse_for_export"):
         work_head.fuse_for_export()
         work_head.eval()
+
+    resolved_mode = mode.lower().strip()
+    if resolved_mode == "auto":
+        resolved_mode = "roi" if hasattr(work_head, "export_roi_wrapper") else "f4_boxes"
+    if resolved_mode not in ("roi", "f4_boxes"):
+        raise ValueError(f"Unsupported text ONNX export mode: {mode!r}")
+
+    if resolved_mode == "roi":
+        export_mod = work_head.export_roi_wrapper().cpu().eval()
+        roi_h = int(getattr(work_head, "roi_h", 16))
+        gen = torch.Generator().manual_seed(42)
+
+        sample_roi = torch.randn(2, int(f4_channels), roi_h, 96, dtype=torch.float32, generator=gen)
+        sample_kpm = torch.zeros((2, 24), dtype=torch.bool)
+        sample_kpm[0, 16:] = True  # right-padded short syllable inside 96px bucket
+
+        input_names = ["roi", "key_padding_mask"]
+        output_names = ["char_logits"]
+        dynamic_axes: dict[str, dict[int, str]] = {
+            "roi": {0: "num_boxes", 3: "w_roi"},
+            "key_padding_mask": {0: "num_boxes", 1: "seq_len"},
+            "char_logits": {0: "num_boxes", 1: "seq_len"},
+        }
+
+        torch.onnx.export(
+            export_mod,
+            (sample_roi, sample_kpm),
+            str(output_path),
+            opset_version=opset,
+            dynamo=False,
+            do_constant_folding=True,
+            input_names=input_names,
+            output_names=output_names,
+            dynamic_axes=dynamic_axes,
+        )
+
+        onnx.checker.check_model(str(output_path))
+
+        # Verify dynamic N, dynamic W_roi buckets (48, 96, 192), and real key_padding_mask tails
+        kpm_48 = torch.zeros((3, 12), dtype=torch.bool)
+        kpm_48[0, 8:] = True
+        kpm_48[2, 4:] = True
+        kpm_192 = torch.zeros((2, 48), dtype=torch.bool)
+        kpm_192[1, 32:] = True
+
+        verify_cases = [
+            ("bucket48_n3", torch.randn(3, int(f4_channels), roi_h, 48, generator=torch.Generator().manual_seed(101)), kpm_48),
+            ("bucket96_n2", sample_roi, sample_kpm),
+            ("bucket192_n2", torch.randn(2, int(f4_channels), roi_h, 192, generator=torch.Generator().manual_seed(102)), kpm_192),
+        ]
+
+        parity_by_case: dict[str, dict[str, Any]] = {}
+        overall_max_diff = 0.0
+        for case_key, roi_t, kpm_t in verify_cases:
+            res = verify_ort_parity(
+                pt_module=export_mod,
+                onnx_path=output_path,
+                sample_inputs=(roi_t, kpm_t),
+                input_names=input_names,
+                output_names=output_names,
+                atol=atol,
+            )
+            parity_by_case[case_key] = res
+            overall_max_diff = max(overall_max_diff, res["max_abs_diff"])
+
+        return {
+            "output_path": str(output_path),
+            "opset": int(opset),
+            "mode": "roi",
+            "input_names": input_names,
+            "output_names": output_names,
+            "dynamic_axes": dynamic_axes,
+            "file_size_bytes": int(output_path.stat().st_size),
+            "atol": float(atol),
+            "max_abs_diff": overall_max_diff,
+            "parity": parity_by_case,
+        }
+
+    # Legacy embedded-RoIAlign (f4, boxes) contract
+    if hasattr(work_head, "use_width_bucketing"):
+        work_head.use_width_bucketing = False
 
     gen = torch.Generator().manual_seed(42)
     sample_f4 = torch.randn(1, int(f4_channels), 32, 48, dtype=torch.float32, generator=gen)
@@ -295,10 +384,10 @@ def export_text_onnx(
 
     input_names = ["f4", "boxes"]
     output_names = ["char_logits"]
-    dynamic_axes: dict[str, dict[int, str]] = {
+    dynamic_axes = {
         "f4": {0: "b", 2: "h4", 3: "w4"},
         "boxes": {0: "num_boxes"},
-        "char_logits": {0: "num_boxes"},
+        "char_logits": {0: "num_boxes", 1: "seq_len"},
     }
 
     torch.onnx.export(
@@ -335,7 +424,7 @@ def export_text_onnx(
         ),
     ]
 
-    parity_by_case: dict[str, dict[str, Any]] = {}
+    parity_by_case = {}
     overall_max_diff = 0.0
     for case_key, f4_t, boxes_t in verify_cases:
         res = verify_ort_parity(
@@ -352,6 +441,7 @@ def export_text_onnx(
     return {
         "output_path": str(output_path),
         "opset": int(opset),
+        "mode": "f4_boxes",
         "input_names": input_names,
         "output_names": output_names,
         "dynamic_axes": dynamic_axes,

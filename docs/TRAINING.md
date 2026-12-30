@@ -11,12 +11,14 @@
 - **пресеты `batch_size × grad_accum` по объёму VRAM** (`16gb`, `24gb`, `40gb`, `64gb`, `80gb`); эффективный батч везде `16` — под него подобраны `lr` в `configs/*.yaml`;
 - **авто-резюм** из `<run-dir>/last.pt` (повторный запуск с тем же именем продолжает обучение);
 - **OOM back-off:** при нехватке памяти батч автоматически делится пополам, `grad_accum` удваивается, обучение продолжается с последнего чекпоинта;
-- проверка, что `dieza_unet_v7.data` импортируется (иначе `train.py` молча переключился бы на упрощённый ридер с другой разметкой).
+- проверка, что `dieza_unet_v7.data` импортируется (устаревший fallback `TarShardOMRDataset` удалён — `train.py` падает fail-fast);
+- перенос весов между фазами через `--init-from <best.pt>` (срез `24 → 32`, prior bias `-4.6`, сброс `ema.num_updates = 0`).
 
 | Конфиг | `40gb` (A100 40) | `64gb` (локально) | `80gb` (A100 80 / H100) |
 |---|---|---|---|
 | `v7_0_base_dropin` | `16 × 1` | `16 × 1` | `16 × 1` |
 | `v7_5_multilabel_base` | `16 × 1` | `16 × 1` | `16 × 1` |
+| `v7_5_multilabel_large` | `8 × 2` | `8 × 2` | `16 × 1` |
 | `v7_8_multitask_large` | `8 × 2` | `8 × 2` | `16 × 1` |
 | `v8_0_realscan_large` | `8 × 2` | `8 × 2` | `16 × 1` |
 
@@ -55,7 +57,7 @@ python scripts/train_local.py --config configs/v7_5_multilabel_base.yaml --dry-r
 
 - Результаты: `runs/<config>-local/` (`last.pt`, `best.pt`, `history.jsonl`, `visuals/`, `launch_info.json`), ONNX — `runs/<config>-local/exports/`.
 - Прерванный прогон продолжается той же командой; `--force-restart` начинает заново.
-- Apple MPS не сообщает объём памяти — укажите `--profile 64gb` явно. На MPS обучение идёт в FP32 (AMP включён только для CUDA/ROCm).
+- Apple MPS не сообщает объём памяти — укажите `--profile 64gb` явно. На MPS обучение идёт в FP32; BF16 AMP включён для CUDA/ROCm (cc ≥ 8.0) и Intel XPU (см. `U-31`).
 
 ## 2. Google Colab — только smoke / проба
 
@@ -91,7 +93,7 @@ python scripts/vertex_submit.py logs --project <project> --job <JOB_ID>
 - `--strategy`: `on-demand` (по умолчанию), `spot`, `flex-start` (ждёт свободную мощность до `--max-wait-hours`).
 - Результаты: `gs://<bucket>/runs/<run-name>/` (`last.pt`, `best.pt`, `history.jsonl`, `exports/*.onnx`). Повторный `submit` с тем же `--run-name` продолжает обучение.
 - `--dry-run` печатает spec задания (сохраняется в `runs/vertex/*.json`) и команды `gcloud` без запуска.
-- Внутри job бакет смонтирован как `/gcs/<bucket>` (Cloud Storage FUSE): шарды копируются на локальный SSD VM, чекпоинты пишутся прямо в бакет.
+- Внутри job бакет смонтирован как `/gcs/<bucket>` (Cloud Storage FUSE): шарды копируются на локальный SSD VM, а чекпоинты (`last.pt`, `history.jsonl`) и ONNX-экспорты пишутся на локальный SSD (`/tmp/dieza/run`) и синхронизируются в `gs://<bucket>/runs/<run-name>/` асинхронно через `google-cloud-storage` SDK (`best.pt` обновляется серверным `copy_blob`/`rewrite`, с обработкой `SIGTERM` и `join()` за `< 30 с` для Spot VM).
 
 Бюджет (ориентировочно, on-demand + наценка Vertex; сверить в Pricing Calculator): `A100 40 ГБ` ≈ `$4/ч`, `A100 80 ГБ` ≈ `$5–6/ч`, `H100` ≈ `$11–13/ч`; Spot в 2–3 раза дешевле. `$100/мес` кредитов ≈ `20–25 ч` A100 40 ГБ on-demand или `50+ ч` на Spot.
 

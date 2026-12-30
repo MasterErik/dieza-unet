@@ -13,6 +13,9 @@ import onnxruntime as ort
 from PIL import Image
 
 from dieza_unet_v7.constants import V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER
+
+_V7_PREVIEW_PRIORITY: tuple[int, ...] = (*V6_PRIORITY_ORDER, 24, 25, 26, 27, 28, 29, 30, 31)
 
 # Distinct RGB palette for up to 32 OMR classes (index 0 = BG is kept transparent on overlays)
 CLASS_PALETTE: tuple[tuple[int, int, int], ...] = (
@@ -171,7 +174,12 @@ class TiledOnnxSegmenter:
 
         self.session = ort.InferenceSession(str(self.onnx_path), providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+        self.output_names = [o.name for o in self.session.get_outputs()]
+        self.output_name = self.output_names[0]
+        self.has_geom_output = "geom" in self.output_names
+        self.has_f4_output = "f4" in self.output_names
+        self.multilabel_threshold = 0.5
+        self.f4_stride = 4
 
         out_shape = self.session.get_outputs()[0].shape
         self.num_classes: int | None = int(out_shape[1]) if len(out_shape) >= 2 and isinstance(out_shape[1], int) else None
@@ -218,14 +226,33 @@ class TiledOnnxSegmenter:
         timing_ms: float,
         num_tiles: int,
         skipped_blank: int,
+        acc_geom: np.ndarray | None = None,
+        acc_f4: np.ndarray | None = None,
+        acc_f4_weight: np.ndarray | None = None,
     ) -> dict[str, Any]:
         safe_weight = np.maximum(acc_weight, np.float32(1e-8))[None, :, :]
         logits = (acc_logits / safe_weight)[:, :orig_h, :orig_w].astype(np.float32, copy=False)
         probs = (acc_probs / safe_weight)[:, :orig_h, :orig_w].astype(np.float32, copy=False)
-        pred_classes = np.argmax(probs, axis=0).astype(np.uint8)
-        overlap_mask = tile_hits[:orig_h, :orig_w] >= 2
 
         num_classes = probs.shape[0]
+        mask_u32: np.ndarray | None = None
+        if self.activation == "sigmoid":
+            # Lossless multi-label uint32 bitmask (U-22): never collapse overlapping symbols via argmax
+            thr = float(self.multilabel_threshold)
+            mask_u32 = np.zeros((orig_h, orig_w), dtype=np.uint32)
+            for cid in range(1, min(num_classes, 32)):
+                active = probs[cid] >= thr
+                if np.any(active):
+                    mask_u32[active] |= np.uint32(1) << np.uint32(cid)
+            mask_u32[mask_u32 == 0] = np.uint32(1)  # BG bit 0 where no FG class is active
+            pred_classes = np.zeros((orig_h, orig_w), dtype=np.uint8)
+            for cid in _V7_PREVIEW_PRIORITY:
+                if cid < num_classes:
+                    pred_classes[probs[cid] >= thr] = np.uint8(cid)
+        else:
+            pred_classes = np.argmax(probs, axis=0).astype(np.uint8)
+        overlap_mask = tile_hits[:orig_h, :orig_w] >= 2
+
         names = self._resolve_class_names(num_classes)
         total_px = orig_h * orig_w
         counts = np.bincount(pred_classes.ravel(), minlength=num_classes)
@@ -242,7 +269,7 @@ class TiledOnnxSegmenter:
                 "pct": round(frac * 100.0, 4),
             }
 
-        return {
+        res: dict[str, Any] = {
             "logits": logits,
             "probs": probs,
             "pred_classes": pred_classes,
@@ -255,6 +282,17 @@ class TiledOnnxSegmenter:
             "image_shape": (orig_h, orig_w),
             "overlap_mask": overlap_mask,
         }
+        if mask_u32 is not None:
+            res["mask_u32"] = mask_u32
+        if acc_geom is not None:
+            res["geom"] = (acc_geom / safe_weight)[:, :orig_h, :orig_w].astype(np.float32, copy=False)
+        if acc_f4 is not None and acc_f4_weight is not None:
+            h4_orig = max(1, (orig_h + self.f4_stride - 1) // self.f4_stride)
+            w4_orig = max(1, (orig_w + self.f4_stride - 1) // self.f4_stride)
+            safe_f4_w = np.maximum(acc_f4_weight, np.float32(1e-8))[None, :, :]
+            # Store stitched F_4 in FP16 to keep full-page memory footprint compact (U-22)
+            res["f4"] = (acc_f4 / safe_f4_w)[:, :h4_orig, :w4_orig].astype(np.float16)
+        return res
 
     def _run_tiles(
         self,
@@ -284,8 +322,15 @@ class TiledOnnxSegmenter:
 
         acc_logits: dict[str, np.ndarray | None] = {m: None for m in modes}
         acc_probs: dict[str, np.ndarray | None] = {m: None for m in modes}
+        acc_geom: dict[str, np.ndarray | None] = {m: None for m in modes}
+        acc_f4: dict[str, np.ndarray | None] = {m: None for m in modes}
+        acc_f4_weight: dict[str, np.ndarray | None] = {m: None for m in modes}
         acc_weight: dict[str, np.ndarray] = {m: np.zeros((hh, ww), dtype=np.float32) for m in modes}
         tile_hits = np.zeros((hh, ww), dtype=np.int32)
+        hh4, ww4 = hh // self.f4_stride, ww // self.f4_stride
+        if self.has_f4_output:
+            for m in modes:
+                acc_f4_weight[m] = np.zeros((hh4, ww4), dtype=np.float32)
 
         n_classes = self.num_classes
         if n_classes is not None:
@@ -314,10 +359,17 @@ class TiledOnnxSegmenter:
                         if n_classes > 1:
                             acc_logits[m][1:, y : y + h_t, x : x + w_t] += -10.0 * win[None, :, :]  # type: ignore[index]
                         acc_weight[m][y : y + h_t, x : x + w_t] += win
+                        if self.has_f4_output and acc_f4_weight[m] is not None:
+                            y4, x4 = y // self.f4_stride, x // self.f4_stride
+                            h4_t, w4_t = h_t // self.f4_stride, w_t // self.f4_stride
+                            win4 = self._get_window(h4_t, w4_t, m)
+                            acc_f4_weight[m][y4 : y4 + h4_t, x4 : x4 + w4_t] += win4
                 continue
 
             ort_in = patch[None, None, :, :].astype(np.float32, copy=False)
-            tile_logits = self.session.run([self.output_name], {self.input_name: ort_in})[0][0]
+            raw_outs = self.session.run(self.output_names, {self.input_name: ort_in})
+            out_dict = dict(zip(self.output_names, raw_outs))
+            tile_logits = out_dict[self.output_name][0]
             if n_classes is None:
                 n_classes = int(tile_logits.shape[0])
                 for m in modes:
@@ -334,12 +386,31 @@ class TiledOnnxSegmenter:
                 deferred_blank_jobs.clear()
 
             tile_probs = _softmax_channels(tile_logits) if self.activation == "softmax" else _sigmoid(tile_logits)
+            tile_geom = out_dict["geom"][0] if self.has_geom_output and "geom" in out_dict else None
+            tile_f4 = out_dict["f4"][0] if self.has_f4_output and "f4" in out_dict else None
+
+            if tile_geom is not None and acc_geom[modes[0]] is None:
+                g_ch = int(tile_geom.shape[0])
+                for m in modes:
+                    acc_geom[m] = np.zeros((g_ch, hh, ww), dtype=np.float32)
+            if tile_f4 is not None and acc_f4[modes[0]] is None:
+                f4_ch = int(tile_f4.shape[0])
+                for m in modes:
+                    acc_f4[m] = np.zeros((f4_ch, hh4, ww4), dtype=np.float32)
 
             for m in modes:
                 win = self._get_window(h_t, w_t, m)
                 acc_logits[m][:, y : y + h_t, x : x + w_t] += tile_logits * win[None, :, :]  # type: ignore[index]
                 acc_probs[m][:, y : y + h_t, x : x + w_t] += tile_probs * win[None, :, :]  # type: ignore[index]
                 acc_weight[m][y : y + h_t, x : x + w_t] += win
+                if tile_geom is not None and acc_geom[m] is not None:
+                    acc_geom[m][:, y : y + h_t, x : x + w_t] += tile_geom * win[None, :, :]
+                if tile_f4 is not None and acc_f4[m] is not None and acc_f4_weight[m] is not None:
+                    y4, x4 = y // self.f4_stride, x // self.f4_stride
+                    h4_t, w4_t = int(tile_f4.shape[1]), int(tile_f4.shape[2])
+                    win4 = self._get_window(h4_t, w4_t, m)
+                    acc_f4[m][:, y4 : y4 + h4_t, x4 : x4 + w4_t] += tile_f4 * win4[None, :, :]
+                    acc_f4_weight[m][y4 : y4 + h4_t, x4 : x4 + w4_t] += win4
 
         # Edge case: completely blank image where n_classes was unknown dynamically
         if n_classes is None:
@@ -376,6 +447,9 @@ class TiledOnnxSegmenter:
                 timing_ms=elapsed_ms,
                 num_tiles=len(jobs),
                 skipped_blank=skipped_blank,
+                acc_geom=acc_geom[m],
+                acc_f4=acc_f4[m],
+                acc_f4_weight=acc_f4_weight[m],
             )
         return results
 

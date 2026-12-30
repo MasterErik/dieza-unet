@@ -21,7 +21,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -81,6 +80,7 @@ def build_pdmx_dataset(args: argparse.Namespace) -> None:
     if args.target_count is not None:
         curate += ["--target-count", str(args.target_count)]
     build = [sys.executable, str(_REPO_ROOT / "scripts" / "prepare_pdmx.py"), "--build-shards",
+             "--config", str(args.config),
              "--manifest", str(manifest), "--mxl-tar", str(mxl_tar), "--out-dir", str(data_dir),
              "--max-pages-per-score", str(args.max_pages_per_score), "--shard-size", "100",
              "--workers", str(args.build_workers)]
@@ -115,6 +115,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tile-size", type=int, default=None)
     p.add_argument("--visual-every", type=int, default=5)
     p.add_argument("--force-restart", action="store_true", help="Ignore an existing last.pt once")
+    p.add_argument("--init-from", type=Path, default=None, help="Warm-start from prior phase checkpoint (.pt)")
+    p.add_argument("--holdout-scans-dir", type=Path, default=None, help="Real holdout scans for periodic canary")
+    p.add_argument("--real-train-dir", type=Path, default=None, help="Phase 4 real pseudo/CVAT .tar shards")
     p.add_argument("--max-oom-retries", type=int, default=3)
     p.add_argument("--export", action="store_true", help="Export best.pt to ONNX FP32/FP16/INT8 after training")
     p.add_argument("--dry-run", action="store_true")
@@ -180,6 +183,9 @@ def main(argv: list[str] | None = None) -> int:
         device=device,
         epochs=args.epochs,
         force_restart=args.force_restart,
+        init_from=args.init_from,
+        holdout_scans_dir=args.holdout_scans_dir,
+        real_train_dir=args.real_train_dir,
         smoke_steps=args.smoke_steps,
         tile_size=args.tile_size,
         visual_every=args.visual_every,
@@ -197,9 +203,15 @@ def main(argv: list[str] | None = None) -> int:
         ckpt = run_dir / "best.pt"
         if not ckpt.exists():
             ckpt = run_dir / "last.pt"
-        cmd = build_export_command(config=args.config, checkpoint=ckpt, out_dir=run_dir / "exports")
+        val_dir = Path(args.data_dir) / "val"
+        cmd = build_export_command(
+            config=args.config,
+            checkpoint=ckpt,
+            out_dir=run_dir / "exports",
+            calib_dir=val_dir if val_dir.is_dir() else None,
+        )
         print("[local] " + " ".join(cmd), flush=True)
-        code = subprocess.call(cmd)
+        code, _ = stream_command(cmd)
         if code != 0:
             return code
     return 0

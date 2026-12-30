@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,6 +25,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
 
 from dieza_unet_v7.launch import (
     PROFILE_MIN_VRAM_GB,
+    GCSCheckpointSyncer,
     build_export_command,
     check_shard_dirs,
     default_num_workers,
@@ -36,6 +36,7 @@ from dieza_unet_v7.launch import (
     preset_for,
     run_training,
     stage_shards,
+    stream_command,
 )
 
 
@@ -45,6 +46,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--shards", type=str, required=True, help="gs://bucket/shards or local dir with train/ val/")
     p.add_argument("--run-dir", type=str, required=True, help="gs://bucket/runs/<name> or local dir")
     p.add_argument("--local-data", type=str, default="/tmp/dieza/shards", help="Fast local copy of shards")
+    p.add_argument(
+        "--local-run-dir",
+        type=str,
+        default="/tmp/dieza/run",
+        help="Fast local SSD run dir when --run-dir is gs:// (avoids writing checkpoints to gcsfuse, U-19)",
+    )
     p.add_argument("--no-stage", action="store_true", help="Read shards directly from --shards")
     p.add_argument("--profile", choices=["auto", *PROFILE_MIN_VRAM_GB], default="auto")
     p.add_argument("--batch-size", type=int, default=None)
@@ -53,6 +60,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--smoke-steps", type=int, default=None)
     p.add_argument("--tile-size", type=int, default=None)
+    p.add_argument("--init-from", type=str, default=None, help="Warm-start checkpoint (local path or gs://)")
+    p.add_argument("--holdout-scans-dir", type=str, default=None, help="Holdout scans dir (local or gs://)")
+    p.add_argument("--real-train-dir", type=str, default=None, help="Phase 4 real shards dir (local or gs://)")
+    p.add_argument("--mid-epoch-ckpt-every", type=int, default=0, help="Mid-epoch checkpoint step interval")
     p.add_argument("--force-restart", action="store_true")
     p.add_argument("--export", action="store_true")
     p.add_argument("--max-oom-retries", type=int, default=3)
@@ -62,10 +73,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     shards_src = Path(gcs_to_fuse(args.shards))
-    run_dir = Path(gcs_to_fuse(args.run_dir))
     config = Path(args.config)
     if not config.is_absolute() and not config.exists():
         config = _REPO_ROOT / config
+
+    use_gcs_sync = args.run_dir.startswith("gs://")
+    syncer: GCSCheckpointSyncer | None = None
+    if use_gcs_sync:
+        local_run_dir = Path(args.local_run_dir)
+        local_run_dir.mkdir(parents=True, exist_ok=True)
+        syncer = GCSCheckpointSyncer(args.run_dir)
+        if not args.force_restart:
+            restored = syncer.download_if_exists("last.pt", local_run_dir / "last.pt")
+            syncer.download_if_exists("history.jsonl", local_run_dir / "history.jsonl")
+            if restored is not None:
+                print(f"[vertex] restored resume checkpoint from {args.run_dir}/last.pt -> {restored}", flush=True)
+        run_dir = local_run_dir
+    else:
+        run_dir = Path(args.run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Resolve optional warm-start checkpoint (copy from GCS to SSD if gs://)
+    init_from_local: Path | None = None
+    if args.init_from:
+        if args.init_from.startswith("gs://"):
+            init_parent, init_name = args.init_from.rsplit("/", 1)
+            init_syncer = GCSCheckpointSyncer(init_parent)
+            init_dst = run_dir / f"_init_{init_name}"
+            if init_syncer.download_if_exists(init_name, init_dst) is None:
+                raise FileNotFoundError(f"--init-from object not found in GCS: {args.init_from}")
+            init_syncer.close(timeout_sec=5.0)
+            init_from_local = init_dst
+        else:
+            init_from_local = Path(args.init_from)
 
     preflight_data_package()
     if args.no_stage:
@@ -84,46 +124,71 @@ def main(argv: list[str] | None = None) -> int:
     num_workers = default_num_workers(cap=12) if args.num_workers is None else args.num_workers
     print(f"[vertex] job={os.environ.get('CLOUD_ML_JOB_ID', '-')} | {acc.name} | VRAM={acc.vram_gb:.1f} GB | "
           f"profile={profile} | batch_size={batch_size} grad_accum={grad_accum} | workers={num_workers} | "
-          f"shards={counts} | run_dir={run_dir}", flush=True)
+          f"shards={counts} | local_run_dir={run_dir} | remote_run_dir={args.run_dir}", flush=True)
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    result = run_training(
-        config=config,
-        train_dir=data_dir / "train",
-        val_dir=data_dir / "val",
-        out_dir=run_dir,
-        batch_size=batch_size,
-        grad_accum=grad_accum,
-        num_workers=num_workers,
-        device=acc.device,
-        epochs=args.epochs,
-        force_restart=args.force_restart,
-        smoke_steps=args.smoke_steps,
-        tile_size=args.tile_size,
-        max_oom_retries=args.max_oom_retries,
-    )
-    (run_dir / "launch_info.json").write_text(
-        json.dumps(
-            {
-                "environment": "vertex",
-                "job_id": os.environ.get("CLOUD_ML_JOB_ID"),
-                "accelerator": acc.__dict__,
-                "profile": profile,
-                **result,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    holdout_dir = Path(gcs_to_fuse(args.holdout_scans_dir)) if args.holdout_scans_dir else None
+    real_dir = Path(gcs_to_fuse(args.real_train_dir)) if args.real_train_dir else None
 
-    if args.export:
-        ckpt = run_dir / "best.pt"
-        if not ckpt.exists():
-            ckpt = run_dir / "last.pt"
-        cmd = build_export_command(config=config, checkpoint=ckpt, out_dir=run_dir / "exports")
-        print("[vertex] " + " ".join(cmd), flush=True)
-        return subprocess.call(cmd)
-    return 0
+    try:
+        result = run_training(
+            config=config,
+            train_dir=data_dir / "train",
+            val_dir=data_dir / "val",
+            out_dir=run_dir,
+            batch_size=batch_size,
+            grad_accum=grad_accum,
+            num_workers=num_workers,
+            device=acc.device,
+            epochs=args.epochs,
+            force_restart=args.force_restart,
+            init_from=init_from_local,
+            gcs_sync_dir=args.run_dir if use_gcs_sync else None,
+            holdout_scans_dir=holdout_dir,
+            real_train_dir=real_dir,
+            mid_epoch_ckpt_every=args.mid_epoch_ckpt_every or None,
+            smoke_steps=args.smoke_steps,
+            tile_size=args.tile_size,
+            max_oom_retries=args.max_oom_retries,
+        )
+        launch_info_path = run_dir / "launch_info.json"
+        launch_info_path.write_text(
+            json.dumps(
+                {
+                    "environment": "vertex",
+                    "job_id": os.environ.get("CLOUD_ML_JOB_ID"),
+                    "accelerator": acc.__dict__,
+                    "profile": profile,
+                    **result,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        if syncer is not None:
+            syncer.upload_file(launch_info_path, rel_name="launch_info.json")
+
+        if args.export:
+            ckpt = run_dir / "best.pt"
+            if not ckpt.exists():
+                ckpt = run_dir / "last.pt"
+            export_dir = run_dir / "exports"
+            cmd = build_export_command(
+                config=config,
+                checkpoint=ckpt,
+                out_dir=export_dir,
+                calib_dir=data_dir / "val",
+            )
+            print("[vertex] " + " ".join(cmd), flush=True)
+            code, _ = stream_command(cmd)
+            if code != 0:
+                return code
+            if syncer is not None:
+                uploaded = syncer.upload_directory(export_dir, "exports")
+                print(f"[vertex] uploaded {uploaded} exported artifact(s) -> {args.run_dir}/exports", flush=True)
+        return 0
+    finally:
+        if syncer is not None:
+            syncer.close(timeout_sec=25.0)
 
 
 if __name__ == "__main__":

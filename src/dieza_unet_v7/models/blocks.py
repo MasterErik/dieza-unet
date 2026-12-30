@@ -37,9 +37,13 @@ class GRN(nn.Module):
         self.eps = eps
 
     def forward(self, x: Tensor) -> Tensor:
-        gx = torch.sqrt(torch.mean(x.pow(2), dim=(2, 3), keepdim=True) + self.eps)
-        nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
-        return self.gamma * (x * nx) + self.beta + x
+        # Upcast to float32 so x^2 never overflows FP16 (|x| >= 256 -> 65536 > 65504, U-29)
+        x_f = x.float()
+        gx = torch.sqrt(torch.mean(x_f.pow(2), dim=(2, 3), keepdim=True) + self.eps)
+        nx = (gx / (gx.mean(dim=1, keepdim=True) + self.eps)).to(dtype=x.dtype)
+        gamma = self.gamma.to(dtype=x.dtype)
+        beta = self.beta.to(dtype=x.dtype)
+        return gamma * (x * nx) + beta + x
 
 
 class CoordAtt(nn.Module):
@@ -320,7 +324,7 @@ class StripConvNeXtBlock(nn.Module):
             self.dw_1xk = None
             self.dw_kx1 = None
 
-        self.norm = nn.BatchNorm2d(dim)
+        self.norm = LayerNorm2d(dim)
         hidden_dim = int(dim * mlp_ratio)
         self.pw1 = nn.Conv2d(dim, hidden_dim, kernel_size=1)
         self.act = nn.GELU()
@@ -352,8 +356,8 @@ class StripConvNeXtBlock(nn.Module):
 class AxialAttentionBlock(nn.Module):
     """Row & Column Multi-Head Self-Attention block, dynamic H/W & ONNX opset 17 safe.
 
-    Uses Conditional Positional Encoding (depthwise 3x3 conv) plus pure
-    reshape/permute/matmul/softmax row-wise and column-wise attention.
+    Uses Conditional Positional Encoding (depthwise 3x3 conv) plus clamped 1D learnable
+    relative positional biases along both row (W) and column (H) axes (U-11).
     """
 
     def __init__(
@@ -362,6 +366,7 @@ class AxialAttentionBlock(nn.Module):
         num_heads: int = 8,
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
+        max_rel_dist: int = 64,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -370,9 +375,15 @@ class AxialAttentionBlock(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = self.head_dim ** -0.5
+        self.max_rel_dist = int(max_rel_dist)
 
         # Shift-equivariant dynamic 2D positional encoding
         self.cpe = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+
+        # 1D relative positional bias tables: [num_heads, 2 * max_rel_dist + 1] (U-11)
+        table_len = 2 * self.max_rel_dist + 1
+        self.rel_bias_row = nn.Parameter(torch.zeros(num_heads, table_len))
+        self.rel_bias_col = nn.Parameter(torch.zeros(num_heads, table_len))
 
         # Row attention (along W)
         self.norm_row = LayerNorm2d(dim)
@@ -395,6 +406,15 @@ class AxialAttentionBlock(nn.Module):
         self.attn_drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
         self.proj_drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
+    def _compute_1d_rel_bias(self, table: Tensor, length: int, device: torch.device) -> Tensor:
+        """Build [1, num_heads, L, L] clamped relative positional bias (dynamic L, ONNX opset 17 safe)."""
+        pos = torch.arange(length, device=device, dtype=torch.long)
+        rel = pos.unsqueeze(1) - pos.unsqueeze(0)  # [L, L] in [-(L-1), +(L-1)]
+        rel_idx = torch.clamp(rel, -self.max_rel_dist, self.max_rel_dist) + self.max_rel_dist
+        # Gather along last dim of table [H, 2*M+1] -> [H, L*L] -> [1, H, L, L]
+        bias = torch.index_select(table, 1, rel_idx.reshape(-1)).reshape(self.num_heads, length, length)
+        return bias.unsqueeze(0)
+
     def _row_attention(self, x: Tensor) -> Tensor:
         b, c, h, w = x.shape
         qkv = self.qkv_row(x)
@@ -405,7 +425,9 @@ class AxialAttentionBlock(nn.Module):
         k = k.permute(0, 2, 3, 1).reshape(b * h, w, self.num_heads, self.head_dim).permute(0, 2, 3, 1)
         v = v.permute(0, 2, 3, 1).reshape(b * h, w, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
 
-        attn = torch.softmax(torch.matmul(q, k) * self.scale, dim=-1)
+        scores = torch.matmul(q, k) * self.scale
+        scores = scores + self._compute_1d_rel_bias(self.rel_bias_row, w, x.device).to(dtype=scores.dtype)
+        attn = torch.softmax(scores, dim=-1)
         attn = self.attn_drop(attn)
         out = torch.matmul(attn, v)  # [B*H, heads, W, head_dim]
         out = out.permute(0, 2, 1, 3).reshape(b, h, w, c).permute(0, 3, 1, 2)
@@ -421,7 +443,9 @@ class AxialAttentionBlock(nn.Module):
         k = k.permute(0, 3, 2, 1).reshape(b * w, h, self.num_heads, self.head_dim).permute(0, 2, 3, 1)
         v = v.permute(0, 3, 2, 1).reshape(b * w, h, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
 
-        attn = torch.softmax(torch.matmul(q, k) * self.scale, dim=-1)
+        scores = torch.matmul(q, k) * self.scale
+        scores = scores + self._compute_1d_rel_bias(self.rel_bias_col, h, x.device).to(dtype=scores.dtype)
+        attn = torch.softmax(scores, dim=-1)
         attn = self.attn_drop(attn)
         out = torch.matmul(attn, v)  # [B*W, heads, H, head_dim]
         out = out.permute(0, 2, 1, 3).reshape(b, w, h, c).permute(0, 3, 2, 1)

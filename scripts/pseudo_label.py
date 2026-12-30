@@ -75,6 +75,58 @@ def _load_input_pages(file_path: Path, dpi: int) -> list[np.ndarray]:
     return [gray]
 
 
+def estimate_staff_interline_px(gray_f32: np.ndarray, min_il: int = 8, max_il: int = 48) -> float | None:
+    """Estimate dominant staff interline spacing (px) via horizontal ink-projection autocorrelation (U-20)."""
+    h, w = gray_f32.shape
+    if h < max_il * 3 or w < 64:
+        return None
+    proj = (gray_f32 < 0.75).mean(axis=1).astype(np.float64)
+    # Remove slow vertical illumination trend
+    proj = proj - float(proj.mean())
+    if float(np.std(proj)) < 1e-4:
+        return None
+
+    # Autocorrelation over candidate interline lags
+    ac = np.correlate(proj, proj, mode="full")[h - 1 :]
+    if ac[0] <= 1e-9:
+        return None
+    ac = ac / ac[0]
+
+    hi = min(max_il, h // 4)
+    if hi <= min_il:
+        return None
+    window = ac[min_il : hi + 1]
+    best_lag = min_il + int(np.argmax(window))
+    # Require a clear periodic staff-line peak (ac[lag] and harmonic ac[2*lag] positive)
+    if float(ac[best_lag]) < 0.15:
+        return None
+    if 2 * best_lag < len(ac) and float(ac[2 * best_lag]) < 0.05:
+        return None
+    return float(best_lag)
+
+
+def rescale_page_to_interline(
+    gray_f32: np.ndarray,
+    *,
+    target_interline: float = TARGET_INTERLINE,
+    min_scale: float = 0.5,
+    max_scale: float = 2.5,
+) -> tuple[np.ndarray, float | None, float]:
+    """Rescale a scanned/PDF page so staff interline spacing matches ``target_interline`` (U-20)."""
+    est_il = estimate_staff_interline_px(gray_f32)
+    if est_il is None or est_il <= 0.0:
+        return gray_f32, None, 1.0
+    scale = float(np.clip(float(target_interline) / est_il, min_scale, max_scale))
+    if abs(scale - 1.0) < 0.05:
+        return gray_f32, est_il, 1.0
+    h, w = gray_f32.shape
+    new_h = max(32, round(h * scale))
+    new_w = max(32, round(w * scale))
+    u8 = np.clip(np.round(gray_f32 * 255.0), 0, 255).astype(np.uint8)
+    resized = Image.fromarray(u8, mode="L").resize((new_w, new_h), Image.BILINEAR)
+    return np.asarray(resized, dtype=np.float32) / 255.0, est_il, scale
+
+
 def run_pseudo_labeling(
     onnx_path: Path,
     input_path: Path,
@@ -85,9 +137,11 @@ def run_pseudo_labeling(
     bg_conf_thresh: float = 0.90,
     cvat_top_k: int = 30,
     dpi: int = 200,
-    tile_size: int = 768,
+    tile_size: int = 1024,
     overlap: int = 128,
     shard_size: int = 200,
+    rescale_interline: bool = True,
+    exclude_cvat_from_shards: bool = True,
 ) -> dict[str, Any]:
     """Run tiled Hann-window ONNX pseudo-labeling pipeline and write shards, CVAT export, and report."""
     onnx_path = Path(onnx_path)
@@ -115,24 +169,22 @@ def run_pseudo_labeling(
     )
 
     all_pages_for_cvat: list[dict[str, Any]] = []
+    all_shard_records: list[dict[str, Any]] = []
     page_reports: list[dict[str, Any]] = []
-    shard_buffer: list[dict[str, Any]] = []
-    shard_paths: list[Path] = []
     global_idx = 0
-
-    def _flush_shard() -> None:
-        if not shard_buffer:
-            return
-        shard_path = shards_dir / f"pseudo_{len(shard_paths):05d}.tar"
-        write_webdataset_shard(shard_path, shard_buffer)
-        shard_paths.append(shard_path)
-        shard_buffer.clear()
 
     for file_path in input_files:
         rendered_pages = _load_input_pages(file_path, dpi=dpi)
         stem = _sanitize_key(file_path.stem)
 
-        for page_idx, gray_f32 in enumerate(rendered_pages):
+        for page_idx, raw_gray_f32 in enumerate(rendered_pages):
+            if rescale_interline:
+                gray_f32, est_il, scale_factor = rescale_page_to_interline(
+                    raw_gray_f32, target_interline=TARGET_INTERLINE
+                )
+            else:
+                gray_f32, est_il, scale_factor = raw_gray_f32, None, 1.0
+
             seg_res = segmenter.predict(gray_f32)
             pseudo = generate_pseudo_label_from_logits(
                 seg_res["logits"],
@@ -144,13 +196,16 @@ def run_pseudo_labeling(
             h, w = gray_f32.shape
             img_u8 = np.clip(np.round(gray_f32 * 255.0), 0, 255).astype(np.uint8)
             page_key = f"{global_idx:06d}_{stem}_p{page_idx + 1:03d}"
-            text_boxes = extract_candidate_text_boxes(pseudo["pred_classes"])
+            # Read Text bit 22 directly from uint32 bitmask in multilabel mode (fixes U-20 / #12)
+            box_source = pseudo["mask_u32"] if multilabel else pseudo["pred_classes"]
+            text_boxes = extract_candidate_text_boxes(box_source)
 
             confident_px_frac = round(1.0 - pseudo["uncertain_fraction"], 6)
             shard_meta = {
                 "source": file_path.name,
                 "page_index": page_idx,
                 "pseudo_label": True,
+                "has_geom_gt": False,
                 "multilabel": bool(multilabel),
                 "fg_conf_thresh": float(conf_thresh),
                 "bg_conf_thresh": float(bg_conf_thresh),
@@ -160,21 +215,22 @@ def run_pseudo_labeling(
                 "uncertain_fraction": round(pseudo["uncertain_fraction"], 6),
                 "confident_pixel_fraction": confident_px_frac,
                 "interline": TARGET_INTERLINE,
+                "estimated_raw_interline": round(est_il, 3) if est_il is not None else None,
+                "scale_factor": round(scale_factor, 4),
                 "text_boxes": [tb["bbox"] for tb in text_boxes],
                 "text_strings": ["" for _ in text_boxes],
                 "slurs": [],
             }
 
-            shard_buffer.append(
+            all_shard_records.append(
                 {
                     "key": page_key,
                     "image": img_u8,
                     "mask_u32": pseudo["mask_u32"],
+                    "valid_mask": pseudo["confidence_weight"],
                     "meta": shard_meta,
                 }
             )
-            if len(shard_buffer) >= max(1, int(shard_size)):
-                _flush_shard()
 
             stat_entry = {
                 "page_id": page_key,
@@ -182,6 +238,8 @@ def run_pseudo_labeling(
                 "page_index": page_idx,
                 "width": int(w),
                 "height": int(h),
+                "estimated_raw_interline": round(est_il, 3) if est_il is not None else None,
+                "scale_factor": round(scale_factor, 4),
                 "timing_ms": round(float(seg_res["timing_ms"]), 2),
                 "num_tiles": int(seg_res["num_tiles"]),
                 "mean_fg_confidence": round(pseudo["mean_fg_confidence"], 6),
@@ -205,10 +263,19 @@ def run_pseudo_labeling(
             )
             global_idx += 1
 
-    _flush_shard()
-
+    # Rank hardest pages FIRST and exclude them from pseudo_shards before flushing (U-20 / #12)
     hardest_pages = rank_hardest_pages(all_pages_for_cvat, top_k=cvat_top_k)
     export_cvat_package(hardest_pages, cvat_dir)
+    hardest_ids = {p["page_id"] for p in hardest_pages} if exclude_cvat_from_shards else set()
+
+    kept_records = [rec for rec in all_shard_records if rec["key"] not in hardest_ids]
+    shard_paths: list[Path] = []
+    step = max(1, int(shard_size))
+    for s0 in range(0, len(kept_records), step):
+        chunk = kept_records[s0 : s0 + step]
+        shard_path = shards_dir / f"pseudo_{len(shard_paths):05d}.tar"
+        write_webdataset_shard(shard_path, chunk)
+        shard_paths.append(shard_path)
 
     hardest_summary = [
         {
@@ -297,13 +364,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of hardest pages to export for manual CVAT correction (default: 30).",
     )
     parser.add_argument("--dpi", type=int, default=200, help="PDF render DPI (default: 200).")
-    parser.add_argument("--tile-size", type=int, default=768, help="Tile size in pixels (default: 768).")
+    parser.add_argument("--tile-size", type=int, default=1024, help="Tile size in pixels (default: 1024).")
     parser.add_argument("--overlap", type=int, default=128, help="Tile overlap in pixels (default: 128).")
     parser.add_argument(
         "--shard-size",
         type=int,
         default=200,
         help="Max pages per WebDataset .tar shard (default: 200).",
+    )
+    parser.add_argument(
+        "--no-rescale",
+        action="store_true",
+        help="Disable automatic rescaling to TARGET_INTERLINE=20.0",
+    )
+    parser.add_argument(
+        "--include-cvat-in-shards",
+        action="store_true",
+        help="Keep cvat_top_k hardest pages inside pseudo_shards (default: excluded for manual review)",
     )
     return parser.parse_args(argv)
 
@@ -328,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         tile_size=args.tile_size,
         overlap=args.overlap,
         shard_size=args.shard_size,
+        rescale_interline=not args.no_rescale,
+        exclude_cvat_from_shards=not args.include_cvat_in_shards,
     )
 
     print(

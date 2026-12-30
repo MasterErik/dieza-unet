@@ -1,8 +1,10 @@
-"""FP16 conversion, INT8 dynamic quantization, and ORT benchmarking for dieza-unet-v7+."""
+"""FP16 conversion, INT8 static QDQ / dynamic quantization, and ORT benchmarking for dieza-unet-v7+."""
 
 from __future__ import annotations
 
 import hashlib
+import io
+import tarfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -13,7 +15,15 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto
 from onnxconverter_common import float16
-from onnxruntime.quantization import QuantType, quantize_dynamic
+from onnxruntime.quantization import (
+    CalibrationDataReader,
+    CalibrationMethod,
+    QuantFormat,
+    QuantType,
+    quantize_dynamic,
+    quantize_static,
+)
+from PIL import Image
 
 _ORT_TYPE_TO_NUMPY: dict[str, np.dtype[Any]] = {
     "tensor(float)": np.dtype(np.float32),
@@ -57,9 +67,17 @@ def _resolve_dynamic_shape(input_meta: Any) -> tuple[int, ...]:
             continue
 
         sym = str(dim).lower() if dim is not None else ""
-        if name == "boxes" and axis == 0:
+        if name in {"boxes", "roi", "key_padding_mask"} and axis == 0:
             resolved.append(2)
-        elif axis == 0 or sym in {"b", "batch", "batch_size", "n"}:
+        elif name == "roi" and axis == 3:
+            resolved.append(96)
+        elif name == "key_padding_mask" and axis == 1:
+            resolved.append(24)
+        elif sym in {"w_roi"}:
+            resolved.append(96)
+        elif sym in {"seq_len", "t"}:
+            resolved.append(24)
+        elif axis == 0 or sym in {"b", "batch", "batch_size", "n", "num_boxes"}:
             resolved.append(1)
         elif sym in {"h4", "w4"} or (name == "f4" and axis in {2, 3}):
             resolved.append(16 if axis == 2 else 24)
@@ -97,7 +115,13 @@ def build_sample_inputs_for_session(
         elif np.issubdtype(dtype, np.integer):
             inputs[meta.name] = rng.integers(0, 4, size=shape, dtype=dtype)
         elif dtype == np.dtype(np.bool_):
-            inputs[meta.name] = np.ones(shape, dtype=np.bool_)
+            if lower_name == "key_padding_mask":
+                kpm = np.zeros(shape, dtype=np.bool_)
+                if len(shape) == 2 and shape[1] > 4:
+                    kpm[0, (shape[1] * 2) // 3 :] = True
+                inputs[meta.name] = kpm
+            else:
+                inputs[meta.name] = np.ones(shape, dtype=np.bool_)
         else:
             inputs[meta.name] = np.zeros(shape, dtype=dtype)
 
@@ -211,9 +235,14 @@ def _safe_convert_float_to_float16(
 
     float16.remove_unnecessary_cast_node = _guarded_remove_unnecessary_cast_node
     try:
+        # Keep RoiAlign strictly in FP32 to avoid box coordinate rounding / NaN issues (U-16)
+        block_list = list(float16.DEFAULT_OP_BLOCK_LIST)
+        if "RoiAlign" not in block_list:
+            block_list.append("RoiAlign")
         model_fp16 = float16.convert_float_to_float16(
             model,
             keep_io_types=bool(keep_io_types),
+            op_block_list=block_list,
         )
     finally:
         float16.remove_unnecessary_cast_node = orig_remove_fn
@@ -294,22 +323,281 @@ def convert_onnx_to_fp16(
     }
 
 
+def collect_sensitive_nodes(onnx_path: str | Path) -> list[str]:
+    """Inspect an actual ONNX graph and collect FP32-sensitive node names for static INT8 QDQ (U-21).
+
+    Excludes:
+      - First Conv consuming graph inputs (stem preserves thin 1-2px staff lines & dots).
+      - Final Conv nodes feeding graph outputs (logits / geom / f4 heads).
+      - Any nodes belonging to AxialAttention, Transformer attention, or RoiAlign subgraphs.
+    """
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    graph_inputs = {inp.name for inp in graph.input}
+    graph_outputs = {out.name for out in graph.output}
+
+    # Build lightweight consumer/producer maps to trace first & last Conv nodes cleanly
+    output_producers: dict[str, onnx.NodeProto] = {}
+    for node in graph.node:
+        for out_name in node.output:
+            output_producers[out_name] = node
+
+    sensitive: set[str] = set()
+
+    # 1. Input stem Conv (direct consumer of graph input, or 1 hop through Cast/Pad)
+    first_conv_found = False
+    for node in graph.node:
+        if node.op_type == "Conv" and not first_conv_found and any(inp in graph_inputs for inp in node.input):
+            if node.name:
+                sensitive.add(node.name)
+            first_conv_found = True
+
+    # 2. Final output Conv(s) feeding graph outputs (directly or via Cast/Identity)
+    for out_name in graph_outputs:
+        cur = output_producers.get(out_name)
+        hops = 0
+        while cur is not None and hops < 4:
+            if cur.op_type == "Conv":
+                if cur.name:
+                    sensitive.add(cur.name)
+                break
+            if cur.op_type in {"Cast", "Identity", "Reshape", "Transpose"} and cur.input:
+                cur = output_producers.get(cur.input[0])
+                hops += 1
+            else:
+                break
+
+    # 3. Attention / AxialAttention / RoiAlign nodes by actual graph node name or op_type
+    for node in graph.node:
+        lname = (node.name or "").lower()
+        if node.name and (
+            node.op_type == "RoiAlign"
+            or any(tok in lname for tok in ("axial", "attn", "attention", "roi_align", "roialign", "norm", "grn"))
+        ):
+            sensitive.add(node.name)
+
+    return sorted(sensitive)
+
+
+class ShardCalibrationDataReader(CalibrationDataReader):
+    """CalibrationDataReader reading real OMR tiles from WebDataset ``.tar`` shards or sample feeds."""
+
+    def __init__(
+        self,
+        input_name: str,
+        *,
+        calib_dir: str | Path | None = None,
+        sample_feeds: Sequence[Mapping[str, np.ndarray]] | None = None,
+        tile_size: int = 768,
+        max_samples: int = 64,
+    ) -> None:
+        self.input_name = str(input_name)
+        self._feeds: list[dict[str, np.ndarray]] = []
+
+        if sample_feeds is not None:
+            for feed in list(sample_feeds)[:max_samples]:
+                self._feeds.append({k: np.ascontiguousarray(v) for k, v in feed.items()})
+        elif calib_dir is not None:
+            self._feeds = self._load_from_shards(
+                Path(calib_dir),
+                input_name=self.input_name,
+                tile_size=int(tile_size),
+                max_samples=int(max_samples),
+            )
+        else:
+            raise ValueError("ShardCalibrationDataReader requires either calib_dir or sample_feeds")
+
+        if not self._feeds:
+            raise ValueError(f"No calibration samples loaded (calib_dir={calib_dir})")
+        self._iter = iter(self._feeds)
+
+    @staticmethod
+    def _load_from_shards(
+        calib_dir: Path,
+        *,
+        input_name: str,
+        tile_size: int,
+        max_samples: int,
+    ) -> list[dict[str, np.ndarray]]:
+        tar_paths = sorted(calib_dir.glob("*.tar")) if calib_dir.is_dir() else [calib_dir]
+        feeds: list[dict[str, np.ndarray]] = []
+        for tar_path in tar_paths:
+            if not tar_path.is_file():
+                continue
+            with tarfile.open(tar_path, "r") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or not member.name.endswith((".gray.png", ".png")):
+                        continue
+                    if member.name.endswith(("stem_dir.png", "valid_mask.png", "mask.png")):
+                        continue
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        continue
+                    im = Image.open(io.BytesIO(fh.read())).convert("L")
+                    arr = np.asarray(im, dtype=np.float32) / 255.0
+                    h, w = arr.shape
+                    # Center crop or white-pad to tile_size
+                    tile = np.ones((tile_size, tile_size), dtype=np.float32)
+                    y0 = max(0, (h - tile_size) // 2)
+                    x0 = max(0, (w - tile_size) // 2)
+                    ch = min(h, tile_size)
+                    cw = min(w, tile_size)
+                    tile[:ch, :cw] = arr[y0 : y0 + ch, x0 : x0 + cw]
+                    feeds.append({input_name: tile[None, None, :, :]})
+                    if len(feeds) >= max_samples:
+                        return feeds
+        return feeds
+
+    def get_next(self) -> dict[str, np.ndarray] | None:
+        return next(self._iter, None)
+
+    def rewind(self) -> None:
+        self._iter = iter(self._feeds)
+
+    def __len__(self) -> int:
+        return len(self._feeds)
+
+
+def quantize_onnx_int8_static(
+    fp32_onnx_path: str | Path,
+    int8_onnx_path: str | Path,
+    *,
+    calib_dir: str | Path | None = None,
+    calib_feeds: Sequence[Mapping[str, np.ndarray]] | None = None,
+    tile_size: int = 768,
+    max_calib_samples: int = 64,
+    sample_inputs: Mapping[str, np.ndarray] | None = None,
+    op_types_to_quantize: Sequence[str] = ("Conv",),
+    nodes_to_exclude: Sequence[str] | None = None,
+    max_abs_diff_tol: float | None = None,
+    max_latency_ratio: float = 1.0,
+    check_speed: bool = True,
+    benchmark_warmup: int = 1,
+    benchmark_runs: int = 3,
+) -> dict[str, Any]:
+    """Static INT8 QDQ quantization (per-channel Conv weights) with genuine quality & speed gates (U-21).
+
+    Uses ``op_types_to_quantize=("Conv",)`` by default so unfolded normalization/activation/attention
+    subgraphs (``ReduceMean/Pow/Sqrt/Div/Erf/Sigmoid/Mul/MatMul/RoiAlign``) stay strictly in FP32.
+    """
+    src_path = Path(fp32_onnx_path)
+    dst_path = Path(int8_onnx_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fp32_sess = ort.InferenceSession(str(src_path), providers=["CPUExecutionProvider"])
+    input_name = fp32_sess.get_inputs()[0].name
+
+    if calib_feeds is not None:
+        reader = ShardCalibrationDataReader(
+            input_name,
+            sample_feeds=calib_feeds,
+            tile_size=tile_size,
+            max_samples=max_calib_samples,
+        )
+    elif calib_dir is not None:
+        reader = ShardCalibrationDataReader(
+            input_name,
+            calib_dir=calib_dir,
+            tile_size=tile_size,
+            max_samples=max_calib_samples,
+        )
+    else:
+        raise ValueError("quantize_onnx_int8_static requires calib_dir or calib_feeds")
+
+    excluded = (
+        list(nodes_to_exclude)
+        if nodes_to_exclude is not None
+        else collect_sensitive_nodes(src_path)
+    )
+
+    quantize_static(
+        model_input=str(src_path),
+        model_output=str(dst_path),
+        calibration_data_reader=reader,
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QUInt8,
+        weight_type=QuantType.QInt8,
+        per_channel=True,
+        calibrate_method=CalibrationMethod.MinMax,
+        op_types_to_quantize=list(op_types_to_quantize),
+        nodes_to_exclude=excluded,
+    )
+
+    int8_sess = ort.InferenceSession(str(dst_path), providers=["CPUExecutionProvider"])
+
+    inputs = (
+        dict(sample_inputs)
+        if sample_inputs is not None
+        else build_sample_inputs_for_session(fp32_sess)
+    )
+    parity = _compare_ort_sessions(fp32_sess, int8_sess, inputs)
+
+    fp32_bytes = int(src_path.stat().st_size)
+    int8_bytes = int(dst_path.stat().st_size)
+    size_ratio = int8_bytes / fp32_bytes if fp32_bytes > 0 else 1.0
+    size_reduction_ratio = 1.0 - size_ratio
+    compression_ratio = fp32_bytes / int8_bytes if int8_bytes > 0 else 0.0
+
+    quality_ok = bool(np.isfinite(parity["max_abs_diff"]))
+    if max_abs_diff_tol is not None:
+        quality_ok = quality_ok and (parity["max_abs_diff"] <= float(max_abs_diff_tol))
+
+    speed_info: dict[str, Any] = {}
+    speed_ok = True
+    if check_speed:
+        b_fp32 = benchmark_onnx_model(src_path, inputs, warmup=benchmark_warmup, runs=benchmark_runs)
+        b_int8 = benchmark_onnx_model(dst_path, inputs, warmup=benchmark_warmup, runs=benchmark_runs)
+        latency_ratio = (
+            b_int8["median_ms"] / b_fp32["median_ms"] if b_fp32["median_ms"] > 0 else float("inf")
+        )
+        speed_ok = bool(latency_ratio <= float(max_latency_ratio))
+        speed_info = {
+            "fp32_median_ms": b_fp32["median_ms"],
+            "int8_median_ms": b_int8["median_ms"],
+            "latency_ratio": float(latency_ratio),
+            "max_latency_ratio": float(max_latency_ratio),
+            "speed_gate_passed": speed_ok,
+        }
+
+    return {
+        "passed": bool(quality_ok and speed_ok),
+        "quality_gate_passed": quality_ok,
+        "speed_gate_passed": speed_ok,
+        "quant_mode": "static_qdq",
+        "fp32_onnx_path": str(src_path),
+        "int8_onnx_path": str(dst_path),
+        "weight_type": "QInt8",
+        "activation_type": "QUInt8",
+        "per_channel": True,
+        "op_types_to_quantize": list(op_types_to_quantize),
+        "excluded_nodes_count": len(excluded),
+        "calib_samples": len(reader),
+        "fp32_size_bytes": fp32_bytes,
+        "int8_size_bytes": int8_bytes,
+        "size_ratio": float(size_ratio),
+        "size_reduction_ratio": float(size_reduction_ratio),
+        "compression_ratio": float(compression_ratio),
+        "max_abs_diff": parity["max_abs_diff"],
+        "mean_abs_diff": parity["mean_abs_diff"],
+        "input_types": parity["input_types"],
+        "output_types": parity["output_types"],
+        "outputs": parity["outputs"],
+        "speed_gate": speed_info,
+    }
+
+
 def quantize_onnx_int8_dynamic(
     fp32_onnx_path: str | Path,
     int8_onnx_path: str | Path,
     sample_inputs: Mapping[str, np.ndarray] | None = None,
     op_types_to_quantize: Sequence[str] | None = None,
+    check_speed: bool = False,
+    max_latency_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """Quantize an FP32 ONNX model using dynamic QUInt8 weights for CPU fallback inference.
 
-    Args:
-        fp32_onnx_path: Source FP32 ``.onnx`` model path.
-        int8_onnx_path: Destination INT8 dynamic ``.onnx`` model path.
-        sample_inputs: Optional mapping of input name to numpy array for ORT verification.
-        op_types_to_quantize: Optional list of ONNX op types to quantize (defaults to ORT defaults).
-
-    Returns:
-        Dictionary with file sizes, size reduction ratios, and ORT CPU diff metrics vs FP32.
+    Note: Dynamic ConvInteger on CPU is frequently slower than FP32; prefer
+    ``quantize_onnx_int8_static`` (QDQ) whenever calibration shards are available (U-21).
     """
     src_path = Path(fp32_onnx_path)
     dst_path = Path(int8_onnx_path)
@@ -338,8 +626,29 @@ def quantize_onnx_int8_dynamic(
     size_reduction_ratio = 1.0 - size_ratio
     compression_ratio = fp32_bytes / int8_bytes if int8_bytes > 0 else 0.0
 
+    quality_ok = bool(np.isfinite(parity["max_abs_diff"]))
+    speed_ok = True
+    speed_info: dict[str, Any] = {}
+    if check_speed:
+        b_fp32 = benchmark_onnx_model(src_path, inputs, warmup=1, runs=3)
+        b_int8 = benchmark_onnx_model(dst_path, inputs, warmup=1, runs=3)
+        latency_ratio = (
+            b_int8["median_ms"] / b_fp32["median_ms"] if b_fp32["median_ms"] > 0 else float("inf")
+        )
+        speed_ok = bool(latency_ratio <= float(max_latency_ratio))
+        speed_info = {
+            "fp32_median_ms": b_fp32["median_ms"],
+            "int8_median_ms": b_int8["median_ms"],
+            "latency_ratio": float(latency_ratio),
+            "max_latency_ratio": float(max_latency_ratio),
+            "speed_gate_passed": speed_ok,
+        }
+
     return {
-        "passed": True,
+        "passed": bool(quality_ok and speed_ok),
+        "quality_gate_passed": quality_ok,
+        "speed_gate_passed": speed_ok,
+        "quant_mode": "dynamic",
         "fp32_onnx_path": str(src_path),
         "int8_onnx_path": str(dst_path),
         "weight_type": "QUInt8",
@@ -353,6 +662,7 @@ def quantize_onnx_int8_dynamic(
         "input_types": parity["input_types"],
         "output_types": parity["output_types"],
         "outputs": parity["outputs"],
+        "speed_gate": speed_info,
     }
 
 

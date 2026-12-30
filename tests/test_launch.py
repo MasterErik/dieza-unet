@@ -179,3 +179,56 @@ def test_train_local_dry_run(capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "profile=64gb -> batch_size=16 grad_accum=1" in out
+
+
+def test_gcs_checkpoint_syncer_async_and_server_side_best_copy(tmp_path):
+    assert launch.parse_gcs_uri("gs://my-bucket/runs/v70") == ("my-bucket", "runs/v70")
+
+    # 1. Mock GCS client: verify single upload of last.pt + server-side copy_blob for best.pt (U-19 / #9)
+    stored: dict[str, bytes] = {}
+    copies: list[tuple[str, str]] = []
+
+    class _FakeBlob:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def exists(self) -> bool:
+            return self.name in stored
+
+        def upload_from_filename(self, filename: str) -> None:
+            stored[self.name] = Path(filename).read_bytes()
+
+        def download_to_filename(self, filename: str) -> None:
+            Path(filename).write_bytes(stored[self.name])
+
+    class _FakeBucket:
+        def blob(self, name: str) -> _FakeBlob:
+            return _FakeBlob(name)
+
+        def copy_blob(self, src_blob: _FakeBlob, _dst_bucket, new_name: str) -> _FakeBlob:
+            copies.append((src_blob.name, new_name))
+            stored[new_name] = stored[src_blob.name]
+            return _FakeBlob(new_name)
+
+    class _FakeClient:
+        def bucket(self, _name: str) -> _FakeBucket:
+            return _FakeBucket()
+
+    syncer = launch.GCSCheckpointSyncer("gs://dieza-b/runs/v75", gcs_client=_FakeClient())
+    local_dir = tmp_path / "ssd_run"
+    local_dir.mkdir()
+    (local_dir / "last.pt").write_bytes(b"weights_epoch_1")
+    (local_dir / "history.jsonl").write_text('{"epoch":0}\n', encoding="utf-8")
+
+    syncer.sync_checkpoint_async(
+        local_dir / "last.pt", is_best=True, history_path=local_dir / "history.jsonl"
+    )
+    assert syncer.flush(timeout_sec=10.0) is True
+    assert stored["runs/v75/last.pt"] == b"weights_epoch_1"
+    assert stored["runs/v75/best.pt"] == b"weights_epoch_1"
+    assert copies == [("runs/v75/last.pt", "runs/v75/best.pt")]
+    assert "runs/v75/history.jsonl" in stored
+
+    restored = syncer.download_if_exists("last.pt", tmp_path / "restored" / "last.pt")
+    assert restored is not None and restored.read_bytes() == b"weights_epoch_1"
+    syncer.close(timeout_sec=5.0)

@@ -176,7 +176,10 @@ class DiezaUNetV7(nn.Module):
     def forward(self, x: Tensor, boxes: Tensor | None = None) -> dict[str, Any]:
         out = self.vision(x, return_f4=(self.text_head is not None))
         if self.text_head is not None and boxes is not None and boxes.numel() > 0:
-            out["char_logits"] = self.text_head(out["f4"], boxes)
+            char_logits, input_lengths, kpm = self.text_head.forward_with_lengths(out["f4"], boxes)
+            out["char_logits"] = char_logits
+            out["text_input_lengths"] = input_lengths
+            out["text_key_padding_mask"] = kpm
         return out
 
     def fuse_for_export(self) -> DiezaUNetV7:
@@ -234,12 +237,15 @@ def build_model_from_config(cfg: dict[str, Any] | str | Path) -> DiezaUNetV7:
     if use_text_head:
         roi_size_raw = model_cfg.get("text_roi_size", (16, 160))
         roi_size = (int(roi_size_raw[0]), int(roi_size_raw[1]))
+        roi_buckets_raw = model_cfg.get("text_roi_buckets", (48, 96, 192, 384))
+        roi_buckets = tuple(int(b) for b in roi_buckets_raw) if roi_buckets_raw else None
         text_head = DiezaUNetV7TextHead(
             in_channels=vision.f4_channels,
             d_model=int(model_cfg.get("text_d_model", 256)),
             num_layers=int(model_cfg.get("text_decoder_layers", 3)),
             nhead=int(model_cfg.get("text_decoder_heads", 8)),
             roi_size=roi_size,
+            roi_buckets=roi_buckets,
             feature_stride=int(model_cfg.get("text_feature_stride", 4)),
             vocab_size=int(model_cfg.get("text_vocab_size", len(CHORAL_ALPHABET))),
             dropout=float(model_cfg.get("text_dropout", 0.1)),

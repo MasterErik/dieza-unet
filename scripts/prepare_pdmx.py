@@ -3,7 +3,7 @@
 Modes:
   1. Synthetic multi-layer choral smoke shards (immediate end-to-end training & testing):
        python scripts/prepare_pdmx.py --smoke-synthetic --out-dir data/smoke --num-samples 8
-  2. Strict PDMX metadata filter + 60/25/15 stratification + leak-free split:
+  2. Strict PDMX metadata filter + 25×4 stratification (choral/keyboard/complex/other) + leak-free split:
        python scripts/prepare_pdmx.py --pdmx-csv PDMX.csv --out-manifest data/pdmx_manifest.csv
   3. MusicXML (.xml / .mxl) Cyrillic, Church Slavonic & European diacritics injection:
        python scripts/prepare_pdmx.py --inject-mxl score.mxl --out-mxl score_cyr.mxl
@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import yaml
 from PIL import Image, ImageDraw, ImageFont
 
 # Allow running directly as `python scripts/prepare_pdmx.py` without editable install
@@ -72,10 +73,12 @@ _DIACRITIC_CHARS: frozenset[str] = frozenset(
 
 
 def _load_cyrillic_font(size: int = 24) -> ImageFont.ImageFont:
+    vendored = _REPO_ROOT / "assets" / "fonts"
     candidates = [
-        r"C:\Windows\Fonts\times.ttf",
-        r"C:\Windows\Fonts\georgia.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
+        str(vendored / "Tinos-Regular.ttf"),
+        str(vendored / "PTSerif-Regular.ttf"),
+        str(vendored / "DejaVuSerif-Regular.ttf"),
+        str(vendored / "CharisSIL-Regular.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
@@ -162,7 +165,7 @@ def generate_synthetic_choral_sample(
     d_accent = _draw_layer("Accent")
     d_barnum = _draw_layer("BarNumber")
     d_text = _draw_layer("Text")
-    d_diac = _draw_layer("TextDiacritic")
+    _draw_layer("TextDiacritic")
 
     ink_color = int(rng.integers(15, 45))
 
@@ -350,11 +353,18 @@ def generate_synthetic_choral_sample(
             draw_img.text((cur_x, lyric_y), text_str, fill=ink_color, font=lyric_font)
             d_text.text((cur_x, lyric_y), text_str, fill=255, font=lyric_font)
 
-            # Mark diacritic band above text if word has 'ё'/'й'/Latin diacritic
+            # Mark diacritic pixels ONLY on real ink in upper band (no blank-paper rectangle, U-07)
             if any(ch in _DIACRITIC_CHARS for ch in text_str):
                 diac_y1 = max(0, int(ty1) - 3)
-                diac_y2 = min(height - 1, int(ty1) + max(4, int((ty2 - ty1) * 0.30)))
-                d_diac.rectangle([int(tx1), diac_y1, int(tx2), diac_y2], fill=255)
+                diac_y2 = min(height, int(ty1) + max(4, int((ty2 - ty1) * 0.35)))
+                diac_x1 = max(0, int(tx1))
+                diac_x2 = min(width, int(tx2))
+                if diac_y2 > diac_y1 and diac_x2 > diac_x1:
+                    txt_arr = np.asarray(layers[CLASS_TO_ID["Text"]], dtype=np.uint8)
+                    diac_arr = np.asarray(layers[CLASS_TO_ID["TextDiacritic"]], dtype=np.uint8).copy()
+                    diac_arr[diac_y1:diac_y2, diac_x1:diac_x2] |= txt_arr[diac_y1:diac_y2, diac_x1:diac_x2]
+                    layers[CLASS_TO_ID["TextDiacritic"]] = Image.fromarray(diac_arr, mode="L")
+                    draws[CLASS_TO_ID["TextDiacritic"]] = ImageDraw.Draw(layers[CLASS_TO_ID["TextDiacritic"]])
 
             text_boxes.append([tx1, ty1, tx2, ty2])
             text_strings.append(text_str)
@@ -499,10 +509,10 @@ def _strip_mxl_prefix(rel_path: str) -> str:
 
 
 def _render_score_worker(
-    args: tuple[bytes, str, str, int, float, int],
+    args: tuple[bytes, str, str, int, float, int, float, tuple[str, ...] | None],
 ) -> tuple[str, str, list[dict[str, Any]], str | None]:
     """Top-level picklable worker for multiprocessing shard construction on Windows/Linux."""
-    mxl_bytes, score_id, split, seed, cyrillic_prob, max_pages = args
+    mxl_bytes, score_id, split, seed, cyrillic_prob, max_pages, target_interline, verovio_fonts = args
     try:
         samples = render_mxl_bytes_to_samples(
             mxl_bytes=mxl_bytes,
@@ -511,6 +521,8 @@ def _render_score_worker(
             inject_cyrillic_prob=cyrillic_prob,
             max_pages=max_pages,
             normalize_interline=True,
+            target_interline=target_interline,
+            verovio_fonts=verovio_fonts,
         )
         return score_id, split, samples, None
     except Exception as exc:  # noqa: BLE001
@@ -559,16 +571,15 @@ def _compute_split_quotas(avail: dict[str, int], max_scores: int | None) -> dict
         for s in sorted(present, key=lambda k: raw[k] - quotas[k], reverse=True)[:rem]:
             quotas[s] += 1
 
-    # Ensure non-empty val and test splits get at least ~12.5% floor (5 each at max_scores=40)
-    # while leaving at least 1 score for train when present.
+    # Ensure small trial/smoke caps (<= 200) don't starve val/test splits,
+    # while large builds (--max-scores 8000) preserve exact proportional manifest fractions (~85/8/7) (U-06).
     eval_splits = [s for s in ("val", "test") if s in present]
-    if eval_splits and cap >= len(present):
+    if eval_splits and cap >= len(present) and cap <= 200:
         min_eval_target = max(1, round(cap * 0.125))
         for s in eval_splits:
             desired = min(clean_avail[s], min_eval_target)
             if quotas[s] < desired:
                 need = desired - quotas[s]
-                # Borrow primarily from train, then from any split above its floor
                 donors = [d for d in ("train", "val", "test") if d in present and d != s]
                 for donor in donors:
                     if need <= 0:
@@ -608,6 +619,52 @@ def _load_manifest_dataframe(manifest_path: str | pathlib.Path) -> pd.DataFrame:
     return _normalize_pdmx_columns(df)
 
 
+def _scan_existing_shards(out_root: pathlib.Path) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Scan existing split/*.tar shards so resumed builds continue shard numbering cleanly."""
+    next_idx: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    existing: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+    for sp in ("train", "val", "test"):
+        sp_dir = out_root / sp
+        if not sp_dir.is_dir():
+            continue
+        tars = sorted(sp_dir.glob(f"{sp}-*.tar"))
+        max_num = -1
+        for tp in tars:
+            existing[sp].append(str(tp.relative_to(out_root)).replace("\\", "/"))
+            m = re.search(rf"{re.escape(sp)}-(\d+)\.tar$", tp.name)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        next_idx[sp] = max_num + 1
+    return next_idx, existing
+
+
+def _load_resume_state(state_path: pathlib.Path) -> tuple[set[str], dict[str, int], dict[str, int]]:
+    """Read completed score records from JSONL state log for resumable --build-shards (U-06)."""
+    done_ids: set[str] = set()
+    succeeded_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    pages_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    if not state_path.exists():
+        return done_ids, succeeded_by_split, pages_by_split
+    for line in state_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        sid = str(rec.get("score_id", ""))
+        sp = str(rec.get("split", "train"))
+        ok = bool(rec.get("ok", False))
+        pages = int(rec.get("pages", 0))
+        if sid:
+            done_ids.add(sid)
+        if ok and sp in succeeded_by_split:
+            succeeded_by_split[sp] += 1
+            pages_by_split[sp] += pages
+    return done_ids, succeeded_by_split, pages_by_split
+
+
 def build_pdmx_shards(
     manifest_path: str | pathlib.Path,
     mxl_tar_path: str | pathlib.Path,
@@ -618,14 +675,34 @@ def build_pdmx_shards(
     workers: int = 4,
     cyrillic_prob: float = 0.5,
     seed: int = 42,
+    target_interline: float = TARGET_INTERLINE,
+    verovio_fonts: list[str] | tuple[str, ...] | None = None,
+    resume: bool = True,
 ) -> dict[str, Any]:
-    """Stream .mxl members from ``mxl.tar.gz``, render via Verovio+resvg_py, and write split WebDataset shards."""
+    """Stream .mxl members from ``mxl.tar.gz``, render via Verovio+resvg_py, and write split WebDataset shards.
+
+    Supports resumable execution via ``completed_scores.jsonl`` + existing shard numbering and
+    counts split quotas only against successfully rendered scores (U-06).
+    """
     df = _load_manifest_dataframe(manifest_path)
     if "mxl" not in df.columns:
         raise KeyError("Manifest must contain an 'mxl' (or 'path'/'mxl_path') column.")
 
     out_root = pathlib.Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    state_path = out_root / "completed_scores.jsonl"
+
+    if resume:
+        done_score_ids, resumed_succeeded, resumed_pages = _load_resume_state(state_path)
+        shard_counts, shards_by_split = _scan_existing_shards(out_root)
+    else:
+        done_score_ids = set()
+        resumed_succeeded = {"train": 0, "val": 0, "test": 0}
+        resumed_pages = {"train": 0, "val": 0, "test": 0}
+        shard_counts = {"train": 0, "val": 0, "test": 0}
+        shards_by_split = {"train": [], "val": [], "test": []}
+        if state_path.exists():
+            state_path.unlink()
 
     # Build lookup indices from normalized mxl path -> manifest entry
     exact_lookup: dict[str, dict[str, Any]] = {}
@@ -666,15 +743,24 @@ def build_pdmx_shards(
     }
 
     split_limits = _compute_split_quotas(avail_by_split, max_scores=max_scores)
-    matched_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    succeeded_by_split: dict[str, int] = dict(resumed_succeeded)
+    in_flight_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    matched_by_split: dict[str, int] = dict(resumed_succeeded)
 
     buffers: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
-    shard_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
-    pages_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
-    shards_by_split: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+    pages_by_split: dict[str, int] = dict(resumed_pages)
+    pending_state_records: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+
+    def _append_state_records(records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        with state_path.open("a", encoding="utf-8") as sf:
+            for rec in records:
+                sf.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _flush_split(split_name: str, force: bool = False) -> None:
         buf = buffers[split_name]
+        flushed_any = False
         while len(buf) >= shard_size or (force and len(buf) > 0):
             chunk = buf[:shard_size] if len(buf) >= shard_size else buf[:]
             del buf[: len(chunk)]
@@ -685,31 +771,45 @@ def build_pdmx_shards(
             tar_file = split_dir / f"{split_name}-{idx:06d}.tar"
             write_webdataset_shard(tar_file, chunk)
             shards_by_split[split_name].append(str(tar_file.relative_to(out_root)).replace("\\", "/"))
+            flushed_any = True
+        if flushed_any and pending_state_records[split_name]:
+            _append_state_records(pending_state_records[split_name])
+            pending_state_records[split_name].clear()
 
     matched_rows: set[int] = set()
-    matched_scores = 0
-    succeeded_scores = 0
+    matched_scores = sum(resumed_succeeded.values())
+    succeeded_scores = sum(resumed_succeeded.values())
     failed_scores = 0
     skipped_unmatched = 0
     skipped_quota_full = 0
+    skipped_resumed = 0
     errors: list[dict[str, str]] = []
     max_error_log = 100
 
     def _record_result(score_id: str, split_name: str, samples: list[dict[str, Any]], err: str | None) -> None:
         nonlocal succeeded_scores, failed_scores
+        in_flight_by_split[split_name] = max(0, in_flight_by_split[split_name] - 1)
         if err is not None:
             failed_scores += 1
             if len(errors) < max_error_log:
                 errors.append({"score_id": score_id, "split": split_name, "error": err})
+            _append_state_records([{"score_id": score_id, "split": split_name, "ok": False, "pages": 0}])
             return
         if not samples:
             failed_scores += 1
             if len(errors) < max_error_log:
                 errors.append({"score_id": score_id, "split": split_name, "error": "Rendered 0 non-empty pages"})
+            _append_state_records([{"score_id": score_id, "split": split_name, "ok": False, "pages": 0}])
+            return
+        if succeeded_by_split[split_name] >= split_limits[split_name]:
             return
         succeeded_scores += 1
+        succeeded_by_split[split_name] += 1
         pages_by_split[split_name] += len(samples)
         buffers[split_name].extend(samples)
+        pending_state_records[split_name].append(
+            {"score_id": score_id, "split": split_name, "ok": True, "pages": len(samples)}
+        )
         _flush_split(split_name, force=False)
 
     def _match_member(member_name: str) -> dict[str, Any] | None:
@@ -733,14 +833,28 @@ def build_pdmx_shards(
 
     use_pool = int(workers) > 1
     max_in_flight = max(int(workers) * 3, 4)
+    fonts_tuple = tuple(verovio_fonts) if verovio_fonts else None
 
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=int(workers)) if use_pool else None
     in_flight: list[concurrent.futures.Future] = []
 
+    def _drain_some() -> None:
+        nonlocal in_flight
+        if not in_flight:
+            return
+        done, pending = concurrent.futures.wait(
+            in_flight,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        in_flight = list(pending)
+        for fut in done:
+            sid, sp, samples, err = fut.result()
+            _record_result(sid, sp, samples, err)
+
     try:
         with tarfile.open(mxl_tar_path, mode="r|*") as tf:
             for member in tf:
-                if all(matched_by_split[s] >= split_limits[s] for s in ("train", "val", "test")):
+                if all(succeeded_by_split[s] >= split_limits[s] for s in ("train", "val", "test")):
                     break
                 if not member.isfile():
                     continue
@@ -753,8 +867,21 @@ def build_pdmx_shards(
                     skipped_unmatched += 1
                     continue
 
+                if entry["score_id"] in done_score_ids:
+                    matched_rows.add(entry["row_idx"])
+                    skipped_resumed += 1
+                    continue
+
                 sp_name = entry["split"]
-                if matched_by_split[sp_name] >= split_limits[sp_name]:
+                # Wait for in-flight tasks if split appears full only due to pending renders
+                while (
+                    succeeded_by_split[sp_name] < split_limits[sp_name]
+                    and succeeded_by_split[sp_name] + in_flight_by_split[sp_name] >= split_limits[sp_name]
+                    and in_flight
+                ):
+                    _drain_some()
+
+                if succeeded_by_split[sp_name] >= split_limits[sp_name]:
                     skipped_quota_full += 1
                     continue
 
@@ -765,6 +892,7 @@ def build_pdmx_shards(
                 matched_rows.add(entry["row_idx"])
                 matched_by_split[sp_name] += 1
                 matched_scores += 1
+                in_flight_by_split[sp_name] += 1
 
                 task = (
                     mxl_bytes,
@@ -773,6 +901,8 @@ def build_pdmx_shards(
                     entry["seed"],
                     float(cyrillic_prob),
                     int(max_pages_per_score),
+                    float(target_interline),
+                    fonts_tuple,
                 )
                 if executor is None:
                     sid, sp, samples, err = _render_score_worker(task)
@@ -780,14 +910,7 @@ def build_pdmx_shards(
                 else:
                     in_flight.append(executor.submit(_render_score_worker, task))
                     if len(in_flight) >= max_in_flight:
-                        done, pending = concurrent.futures.wait(
-                            in_flight,
-                            return_when=concurrent.futures.FIRST_COMPLETED,
-                        )
-                        in_flight = list(pending)
-                        for fut in done:
-                            sid, sp, samples, err = fut.result()
-                            _record_result(sid, sp, samples, err)
+                        _drain_some()
 
         # Drain remaining futures
         for fut in concurrent.futures.as_completed(in_flight):
@@ -807,17 +930,22 @@ def build_pdmx_shards(
         "manifest_total": len(df),
         "split_limits": split_limits,
         "matched_by_split": matched_by_split,
+        "succeeded_by_split": succeeded_by_split,
         "matched_scores": int(matched_scores),
         "succeeded_scores": int(succeeded_scores),
         "failed_scores": int(failed_scores),
         "skipped_unmatched": int(skipped_unmatched),
         "skipped_quota_full": int(skipped_quota_full),
+        "skipped_resumed": int(skipped_resumed),
         "total_pages": int(sum(pages_by_split.values())),
         "pages_by_split": pages_by_split,
         "shards_by_split": shards_by_split,
         "max_pages_per_score": int(max_pages_per_score),
         "shard_size": int(shard_size),
         "cyrillic_prob": float(cyrillic_prob),
+        "target_interline": float(target_interline),
+        "verovio_fonts": list(fonts_tuple) if fonts_tuple is not None else None,
+        "resumed": bool(resume),
         "errors": errors,
     }
     (out_root / "build_summary.json").write_text(
@@ -845,6 +973,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-count", type=int, default=None, help="Optional target total score count after stratification.")
     p.add_argument("--val-frac", type=float, default=0.08, help="Validation split fraction.")
     p.add_argument("--test-frac", type=float, default=0.07, help="Test split fraction.")
+    p.add_argument("--holdout-json", type=str, default=None, help="Optional JSON file listing closed holdout IDs/patterns.")
 
     # Mode 3: MusicXML Cyrillic/Church Slavonic injection
     p.add_argument("--inject-mxl", type=str, default=None, help="Input .xml or .mxl file for lyric injection.")
@@ -859,12 +988,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Mode 4: Build real Verovio + resvg_py multi-label WebDataset shards from PDMX mxl.tar.gz
     p.add_argument("--build-shards", action="store_true", help="Stream PDMX mxl.tar.gz and render Multi-Label WebDataset shards.")
+    p.add_argument("--config", type=str, default=None, help="Optional YAML config to read data.* defaults (verovio_fonts, cyrillic_injection_prob, target_interline).")
     p.add_argument("--manifest", type=str, default=None, help="Path to curated manifest (.csv or .json) for --build-shards.")
     p.add_argument("--mxl-tar", type=str, default=None, help="Path to PDMX mxl.tar.gz archive for --build-shards.")
     p.add_argument("--max-scores", type=int, default=None, help="Optional cap on matched scores to render in --build-shards.")
     p.add_argument("--max-pages-per-score", type=int, default=4, help="Maximum pages rendered per score in --build-shards.")
     p.add_argument("--workers", type=int, default=4, help="Parallel worker processes for --build-shards.")
-    p.add_argument("--cyrillic-prob", type=float, default=0.5, help="Probability of injecting Cyrillic/Slavonic/European lyrics per score.")
+    p.add_argument("--cyrillic-prob", type=float, default=None, help="Probability of injecting Cyrillic/Slavonic/European lyrics per score (overrides --config).")
+    p.add_argument("--no-resume", action="store_true", help="Start --build-shards fresh instead of resuming from completed_scores.jsonl.")
 
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     return p
@@ -891,6 +1022,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.build_shards:
         if not args.manifest or not args.mxl_tar or not args.out_dir:
             parser.error("--build-shards requires --manifest, --mxl-tar, and --out-dir")
+        cfg_data: dict[str, Any] = {}
+        if args.config:
+            cfg_obj = yaml.safe_load(pathlib.Path(args.config).read_text(encoding="utf-8")) or {}
+            cfg_data = dict(cfg_obj.get("data", {}) or {})
+        cyrillic_prob = (
+            float(args.cyrillic_prob)
+            if args.cyrillic_prob is not None
+            else float(cfg_data.get("cyrillic_injection_prob", 0.5))
+        )
+        target_il = float(cfg_data.get("target_interline", TARGET_INTERLINE))
+        verovio_fonts = cfg_data.get("verovio_fonts")
         shard_size = args.shard_size if args.shard_size is not None else 100
         summary = build_pdmx_shards(
             manifest_path=args.manifest,
@@ -900,12 +1042,16 @@ def main(argv: list[str] | None = None) -> int:
             max_pages_per_score=args.max_pages_per_score,
             shard_size=shard_size,
             workers=args.workers,
-            cyrillic_prob=args.cyrillic_prob,
+            cyrillic_prob=cyrillic_prob,
             seed=args.seed,
+            target_interline=target_il,
+            verovio_fonts=verovio_fonts,
+            resume=not args.no_resume,
         )
         print(
             f"Built {summary['total_pages']} pages from {summary['succeeded_scores']}/{summary['matched_scores']} "
-            f"scores (failed={summary['failed_scores']}) -> {args.out_dir} | pages={summary['pages_by_split']}"
+            f"scores (failed={summary['failed_scores']}, resumed_skipped={summary['skipped_resumed']}) "
+            f"-> {args.out_dir} | pages={summary['pages_by_split']}"
         )
         return 0
 
@@ -919,6 +1065,7 @@ def main(argv: list[str] | None = None) -> int:
             val_frac=args.val_frac,
             test_frac=args.test_frac,
             seed=args.seed,
+            holdout_json=args.holdout_json,
         )
         out_path = pathlib.Path(args.out_manifest)
         out_path.parent.mkdir(parents=True, exist_ok=True)

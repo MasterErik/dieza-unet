@@ -53,7 +53,7 @@ class _DummyFusableVision(nn.Module):
         self.fused_conv: nn.Conv2d | None = None
 
         self.seg_out = nn.Conv2d(8, num_classes, kernel_size=1)
-        self.geom_out = nn.Conv2d(8, 6, kernel_size=1) if geom_head else None
+        self.geom_out = nn.Conv2d(8, 8, kernel_size=1) if geom_head else None
         self.f4_proj = nn.Conv2d(8, f4_channels, kernel_size=3, stride=4, padding=1) if text_head else None
 
     def fuse_for_export(self) -> _DummyFusableVision:
@@ -193,7 +193,7 @@ def test_export_vision_onnx_multi_output(
     out_map = dict(zip(expected_outputs, outs))
     assert out_map["logits"].shape == (2, 32, 96, 128)
     if geom_head:
-        assert out_map["geom"].shape == (2, 6, 96, 128)
+        assert out_map["geom"].shape == (2, 8, 96, 128)
     if text_head:
         assert out_map["f4"].shape == (2, 16, 24, 32)
 
@@ -370,7 +370,7 @@ def test_real_dieza_unet_v7_vision_and_text_onnx_export(tmp_path: pathlib.Path) 
             "bottleneck_attention_layers": 1,
             "deep_supervision": True,
             "geom_head": True,
-            "geom_channels": 6,
+            "geom_channels": 8,
             "text_head": True,
             "text_d_model": 32,
             "text_decoder_layers": 1,
@@ -406,5 +406,17 @@ def test_real_dieza_unet_v7_vision_and_text_onnx_export(tmp_path: pathlib.Path) 
         atol=1e-4,
     )
     assert t_report["opset"] == 17
+    assert t_report["mode"] == "roi"
+    assert t_report["input_names"] == ["roi", "key_padding_mask"]
     assert t_report["output_names"] == ["char_logits"]
     assert t_report["max_abs_diff"] < 1e-4
+
+    # U-22: TiledOnnxSegmenter in multi-label sigmoid mode outputs lossless mask_u32 + geom + FP16 f4
+    seg_ml = TiledOnnxSegmenter(
+        vision_onnx, tile_size=64, overlap=16, blend="hann", activation="sigmoid"
+    )
+    page = np.random.default_rng(19).uniform(0.0, 1.0, size=(96, 112)).astype(np.float32)
+    res_ml = seg_ml.predict(page)
+    assert res_ml["mask_u32"].shape == (96, 112) and res_ml["mask_u32"].dtype == np.uint32
+    assert res_ml["geom"].shape == (8, 96, 112) and res_ml["geom"].dtype == np.float32
+    assert res_ml["f4"].shape == (model.vision.f4_channels, 24, 28) and res_ml["f4"].dtype == np.float16
