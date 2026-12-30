@@ -1,15 +1,15 @@
 # Google Colab Notebooks (`dieza-unet-v7+`)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MasterErik/dieza-omr/blob/main/notebooks/train_colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MasterErik/dieza-unet/blob/main/notebooks/train_colab.ipynb)
 
 1-click Google Colab link:
-**`https://colab.research.google.com/github/MasterErik/dieza-omr/blob/main/notebooks/train_colab.ipynb`**
+**`https://colab.research.google.com/github/MasterErik/dieza-unet/blob/main/notebooks/train_colab.ipynb`**
 
 Основной универсальный GPU-ноутбук для обучения и продакшн-экспорта семейства **`dieza-unet-v7+`** (`v7.0` → `v7.5` → `v7.8` → `v8.0`):
 
 - **[`train_colab.ipynb`](train_colab.ipynb)** — полный сквозной цикл на Google Colab (`T4` / `L4` / `A100` / CPU fallback):
   1. **Ячейка 1 — GPU, пресеты и Google Drive:** автоопределение видеокарты (`T4`, `L4`, `A100` или CPU), вывод объёма VRAM, рекомендуемой точности (`BF16` vs `FP16`), пресетов `batch_size` / `grad_accum` и монтирование Google Drive (`/content/drive`).
-  2. **Ячейка 2 — Репозиторий и зависимости:** клонирование/обновление `https://github.com/MasterErik/dieza-omr.git` и установка `-e ".[train,data]"` + `onnxconverter-common` + `requests` (проверяет `verovio`, `resvg_py`, `onnx`, `onnxruntime`, `onnxconverter_common` сразу после установки).
+  2. **Ячейка 2 — Репозиторий и зависимости:** клонирование/обновление `https://github.com/MasterErik/dieza-unet.git` и установка `-e ".[train,data]"` + `onnxconverter-common` + `requests` (проверяет `verovio`, `resvg_py`, `onnx`, `onnxruntime`, `onnxconverter_common` сразу после установки).
   3. **Ячейка 3 — Подготовка данных (`DATA_MODE`):** 3 режима подготовки WebDataset `.tar`-шардов на локальный NVMe SSD (`/content/data/shards/{train,val}`).
   4. **Ячейка 4 — Обучение и авто-резюм:** выбор любого из 4 фазовых конфигов (`v7_0_base_dropin.yaml`, `v7_5_multilabel_base.yaml`, `v7_8_multitask_large.yaml`, `v8_0_realscan_large.yaml`), применение GPU-пресета и автоматическое продолжение с `<DRIVE_RUN_DIR>/last.pt`.
   5. **Ячейка 5 — Продакшн-экспорт ONNX + FP16/INT8 + ORT Parity Gate:** запуск `scripts/export_model.py --config ... --checkpoint best.pt --out-dir ... --fp16 --int8 --benchmark --atol 1e-4` (строгий контроль паритета `max_abs_diff < 1e-4`), проверка и копирование всех `.onnx` + `export_report.json` на Google Drive.
@@ -68,6 +68,6 @@
 ```
 
 ## Быстрый старт в Colab
-1. Откройте ноутбук по 1-click ссылке: https://colab.research.google.com/github/MasterErik/dieza-omr/blob/main/notebooks/train_colab.ipynb (`Runtime → Change runtime type → GPU`).
+1. Откройте ноутбук по 1-click ссылке: https://colab.research.google.com/github/MasterErik/dieza-unet/blob/main/notebooks/train_colab.ipynb (`Runtime → Change runtime type → GPU`).
 2. Для мгновенной проверки оставьте `DATA_MODE = "smoke_synthetic"` в Ячейке 3 и запустите все ячейки — полный прогон (обучение → экспорт FP32/FP16/INT8 + ORT parity `< 1e-4` → графики и оверлеи) займёт ~1–2 минуты.
 3. Для боевого обучения выберите `DATA_MODE = "build_pdmx_in_colab"` (первый раз, можно включить `BACKUP_SHARDS_TO_DRIVE = True`) или `DATA_MODE = "drive_shards"` (последующие запуски), укажите нужный конфиг в Ячейке 4 и запустите все ячейки.

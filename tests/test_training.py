@@ -650,8 +650,8 @@ def test_colab_notebook_is_valid_json_with_expected_cells():
     assert "RECOMMENDED_GRAD_ACCUM" in sources[0]
     assert "drive.mount" in sources[0]
 
-    # Cell 2: Clone/pull MasterErik/dieza-omr.git + pip install -e .[train,data] + extras
-    assert "https://github.com/MasterErik/dieza-omr.git" in sources[1]
+    # Cell 2: Clone/pull MasterErik/dieza-unet.git + pip install -e .[train,data] + extras
+    assert "https://github.com/MasterErik/dieza-unet.git" in sources[1]
     assert ".[train,data]" in sources[1]
     assert "onnxconverter-common" in sources[1]
     assert "requests" in sources[1]
