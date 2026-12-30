@@ -1,7 +1,8 @@
 # План радикального улучшения `dieza-unet-v7+` (Архитектура, PDMX, Обучение и Go-интеграция)
 
-**Обновлён:** 2026-12-30 (по результатам архитектурного аудита кода `dieza-unet` и `dieza-omr`)  
+**Обновлён:** 2026-12-30 (по результатам архитектурного аудита, ревью коррективов плана и живых замеров `Verovio`/`resvg_py`/`RoIAlign`/`ORT CPU`)  
 **Репозиторий:** `MasterErik/dieza-unet` (совместная разработка с `ddkolja`)  
+**Реестр найденных и устранённых проблем:** [trouble.md](trouble.md)  
 **Базовая рабочая модель:** `dieza-unet-v6.onnx` (активный прод-артефакт, `~7.76M` параметров, 24 класса, `softmax` 1 класс/пиксель, внешний Tesseract; в `C:\go\dieza-omr` локальный fallback — `models/dieza-unet-v3.onnx`, путь переопределяется через `OMR_MODEL_PATH`).  
 **Ключевые вводные:**
 1. **Собственные веса:** обучение с нуля и поэтапный перенос весов (`--init-from`) на открытом корпусе `PDMX` (Public Domain / CC0) — никаких сторонних проприетарных/GPL чекпоинтов.
@@ -34,14 +35,14 @@
 4. **Контракт 24-классовой проекции для Фазы 1 (`V7_TO_V6_FOLD` в `masks.py`):** в шардах хранится полная 32-битная маска (`mask.u32.zlib`), а при обучении `v7.0` классы `24..30` сворачиваются в родительские классы `v6` до `V6_PRIORITY_ORDER` (`Dynamic, BarNumber → Text (22)`; `Slur, Tie, Hairpin, Accent, ClefC → Other (23)`), спасая ~3.8% пикселей чернил от попадания в `BG`.
 
 ### 2.2. Шрифты, гравировка, точность SVG-таргетов и аугментации
-1. **Детерминированный пакет шрифтов (обязательно для локальной сборки и Linux/Vertex):**
-   - Вендорить в репозитории (`assets/fonts/`) и устанавливать в `docker/vertex/Dockerfile` открытые `.ttf`-шрифты с полным покрытием современной/дореволюционной кириллицы (`ѣ, і, ѳ, ѵ, ё`) и европейской латиницы (`Liberation Serif / Tinos`, `DejaVu Serif`, `PT Serif`, `Charis SIL` в начертаниях Regular/Bold/Italic/BoldItalic), передавая `font_dirs` напрямую в `resvg_py.svg_to_bytes` с fail-fast проверкой ненулевых чернил на непустом `<text>`.
-   - Подключить ресурсы всех **5 SMuFL-шрифтов Verovio** (`Leipzig`, `Bravura`, `Leland`, `Gootville`, `Petaluma`), масштаб `-s 75..125`, разброс `spacingStaff` и `spacingSystem`, вероятностное включение заголовков/номеров страниц (`header/footer: auto`, группы `pgHead`/`pgFoot`).
+1. **Детерминированный пакет шрифтов (обязательно до генерации PDMX и для Linux/Vertex):**
+   - Вендорить в репозитории (`assets/fonts/`) и копировать в `docker/vertex/Dockerfile` открытые **`.ttf`/`.otf`-шрифты** с полным покрытием современной/дореволюционной кириллицы (`ѣ, і, ѳ, ѵ, ё`) и европейской латиницы (`Tinos`/`Liberation Serif`, `DejaVu Serif`, `PT Serif`, `Charis SIL` в начертаниях Regular/Bold/Italic/BoldItalic; никаких Times New Roman/Georgia), передавая `font_dirs` напрямую в `resvg_py.svg_to_bytes` с fail-fast проверкой ненулевых чернил на непустом `<text>`. *(Важно: встроенные в `verovio/data/fonts` файлы `Tinos-*.woff2` имеют формат `.woff2`, который `resvg_py`/usvg не читает — проверка дала `0` пикселей чернил.)*
+   - Музыкальные SMuFL-шрифты Verovio: в пакете `verovio 6.5.0` из коробки доступны **2** шрифта (`Leipzig`, `Bravura`); для подключения остальных 3 (`Leland`, `Gootville`, `Petaluma`) нужно либо явно вендорить их SMuFL-ресурсы Verovio до сборки корпуса, либо зафиксировать 2 встроенных шрифта в конфигах. Дополнительно: масштаб `-s 75..125`, разброс `spacingStaff` и `spacingSystem`, вероятностное включение заголовков/номеров страниц (`header/footer: auto`, группы `pgHead`/`pgFoot`).
 2. **Точность извлечения GT из SVG (`svg_renderer.py`):**
-   - Привязывать концы лиг к нотным головкам по SVG/MusicXML `@startid` / `@endid` (с fallback строго внутри **того же стана**, чтобы не запекать межстановые ошибки `T-16` в таргеты Head 2).
-   - Расширить оценку боксов под широкие кириллические глифы (`ш, щ, ж, м, ы, ю`), а маску `TextDiacritic (31)` ставить только по реальным чернилам надстрочных элементов (`Text | Dynamic | BarNumber`), без заливки пустых прямоугольников.
+   - Передавать в Verovio опцию `svgAdditionalAttribute: ["slur@startid", "slur@endid", "tie@startid", "tie@endid", "slur@staff", "tie@staff"]` (по умолчанию Verovio эти атрибуты в SVG не выводит!) и привязывать концы лиг к `<g class="note">`/`chord` по **`data-startid="#..."` / `data-endid="#..."`** (fallback строго внутри **того же стана** `data-staff`, чтобы не запекать межстановые ошибки `T-16`). Если парный конец лиги находится на другой странице/системе или вне кропа, в `geom_mask` для этого конца ставится `0` (не обучать нулевой/случайный вектор).
+   - Расширить оценку боксов под широкие кириллические глифы (`ш, щ, ж, м, ы, ю`), а маску `TextDiacritic (31)` ставить только по реальным чернилам надстрочных элементов (`Text | Dynamic | BarNumber`), убрав fallback-заливку пустого прямоугольника.
    - Верхний отступ `+0.45 * interline` под точки «ё»/«й» применяется ровно один раз в `ChoralOmrDataset`.
-3. **Аугментации скана/фото (`ScanAugmentor`):** поворот `±2.5°`, перспективные и волновые искажения, морфология штрихов, размытие, JPEG, виньетка, просвечивание оборота. Маски `uint32` трансформируются целочисленным `nearest-neighbor`; на белых полях после геом. варпов бит `0 (BG)` восстанавливается как `(mask & 0xFFFFFFFE) == 0`.
+3. **Аугментации скана/фото (`ScanAugmentor`):** поворот `±2.5°`, перспективные и волновые искажения, морфология штрихов, размытие, JPEG, виньетка, просвечивание оборота. Маски `uint32` трансформируются целочисленным `nearest-neighbor`; на белых полях после геом. варпов (`augmentations.py:181`, сейчас `fill=0`) бит `0 (BG)` обязательно восстанавливается как `(mask & 0xFFFFFFFE) == 0`.
 
 ---
 
@@ -57,8 +58,8 @@
 ### 3.1. Визуальный энкодер (`AnisotropicEncoder`, `F_2 → F_16`)
 - **Мягкий свёрточный Stem (`stride=2 → stride=4`):** сохраняет субпиксельную точность линий стана (`1–2 px`), точек над «ё» и флагов нот.
 - **Анизотропные блоки `StripConvNeXtBlock` на `F_4, F_8, F_16`:**
-  - Параллельные depthwise-свёртки `7×7 + 1×15 (горизонталь) + 15×1 (вертикаль)` — под геометрию нотоносцев/вязок/лиг и штилей/тактовых черт.
-  - Нормализация **`LayerNorm2d`** (вместо `BatchNorm2d` — полная инвариантность к малому микробатчу `1..4` при `grad_accum` и OOM back-off) или экспортная свёртка `StripConvNeXtBlock.fuse()` трёх параллельных DW-веток в одно `15×15` DW-ядро.
+  - Параллельные depthwise-свёртки `7×7 + 1×15 (горизонталь) + 15×1 (вертикаль)` — под геометрию нотоносцев/вязок/лиг и штилей/тактовых черт. Ветки при экспорте **НЕ сворачиваются** в единое плотное `15×15` DW-ядро (`79` vs `225` MAC/канал; живой замер на ORT CPU 1T показал замедление в **`2.81×–3.40×`** при свёртке в `15×15`, см. `U-F01` в [trouble.md](trouble.md)).
+  - Нормализация **`LayerNorm2d`** (вместо `BatchNorm2d` — стандарт ConvNeXt V2 и полная инвариантность к малому микробатчу `1..4` при `grad_accum` и OOM back-off; в `RepConvBlock` остаётся `BatchNorm2d` для линейного `RepConvBlock.fuse()`).
   - **GRN** (через RMS `sqrt(mean(x²)+ε)`, безопасно в `FP16`) + **`CoordAtt`** (раздельное внимание по `X` и `Y`).
   - **`RepConvBlock`** (со strip-ветками `1×7`, `7×1` на `stride=1`): при экспорте в ONNX сворачивается в `float64` в одну свёртку `Conv2d`.
 - **Bottleneck на `F_16` (`stride=16`, `AxialAttentionBlock`):**
@@ -66,7 +67,9 @@
 
 ### 3.2. Декодер (`FPNUNetDecoder`, `F_16 → F_8 → F_4 → F_2 → F_1`)
 - Top-down пирамида **`Resize (bilinear) + RepConvBlock + CoordAtt`** с skip-конкатенацией (без `ConvTranspose`-артефактов).
-- **Deep Supervision** на масштабах `1/2`, `1/4` (`F_4`), `1/8`: при обучении таргеты и `overlap_weight` уменьшаются через **бинарный `adaptive_max_pool2d`** (а не точечный `nearest`, стирающий `1–2 px` линии стана и точки «ё» в `F_4`!); при экспорте головы Deep Supervision полностью удаляются.
+- **Deep Supervision** на масштабах `1/2`, `1/4` (`F_4`), `1/8` (при экспорте головы полностью удаляются), без потери `1–2 px` линий стана и точек «ё» от `nearest`:
+  - В **`v7.0` (`softmax`, 3D `int64`-индексы):** `adaptive_max_pool2d` **нельзя** применять напрямую к целочисленным ID классов (иначе `Other=23` затрёт `Dot=18`/`Sharp=9`/`Staff=1`) — используется one-hot + `adaptive_max_pool2d` + проекция по `V6_PRIORITY_ORDER` (либо `avg_pool` по one-hot как мягкие таргеты).
+  - В **`v7.5+` (`sigmoid`, `[B, 32, H, W]`):** `adaptive_max_pool2d` применяется к foreground-каналам `1..31` (для `1/8`, где шаг линеек сжимается до `2.5 px`, держится малый вес `0.4³ = 0.064` либо `max_pool` ограничивается масштабами `1/2` и `1/4`), а канал `0 (BG)` пересчитывается как `bg_ds = 1 - max(fg_ds)` (а не `max_pool(bg)`, который ставил бы `BG=1` и `FG=1` одновременно).
 
 ### 3.3. Три специализированные головы и многотайловая склейка
 
@@ -83,12 +86,12 @@
    ┌────────────────┐    ┌─────────────────────────────────┐
    │ Head 1: OMR    │    │ Head 3: Встроенный OCR текста   │
    │ 32 кл. Sigmoid │    │ Width-bucketed RoIAlign(F_4)    │
-   │ (v7.0: 24 Soft)│    │   H_roi=16, W_roi∈{48,96,192,384}│
-   ├────────────────┤    │   boxes строго в float32        │
-   │ Head 2: Geom   │    │   → Conv + Transformer + CTC    │
-   │ 8 каналов:     │    │   Алфавит CHORAL_ALPHABET (263) │
-   │ start/end hm,  │    └─────────────────────────────────┘
-   │ start/end dx,dy│
+   │ (v7.0: 24 Soft)│    │   в float32, H=16, W∈{48..384}  │
+   ├────────────────┤    │   (в ONNX: внешний RoIAlign +   │
+   │ Head 2: Geom   │    │    roi[N,C,16,W] + pad_mask)    │
+   │ 8 каналов:     │    │   → Conv + Transformer + CTC    │
+   │ start/end hm,  │    │   Алфавит CHORAL_ALPHABET (263) │
+   │ start/end dx,dy│    └─────────────────────────────────┘
    │ (в ед. IL=20), │
    │ stem_up/down   │
    └────────────────┘
@@ -99,13 +102,14 @@
    - `24..31`: `Slur (24)`, `Tie (25)`, `Hairpin (26)`, `Dynamic (27)`, `Accent (28)`, `BarNumber (29)`, `ClefC (30)`, `TextDiacritic (31)`.
    - Модель всегда выдаёт **сырые логиты** (`logits`); в режиме `Sigmoid` foreground определяется по битовой маске `sigmoid(logits[1:]) >= thr` (`GridU32`), без схлопывания через `argmax`.
 2. **Head 2 — Geometry & Association (`8` каналов, сырые выходы с явным контрактом активаций):**
-   - `0..1` (`slur_start`, `slur_end`): логиты → `sigmoid` (гауссовы пики CenterNet на целочисленных `(round(cx), round(cy))`, `gt_peak == 1.0`, `init bias = -2.19`).
-   - `2..3` (`slur_start_dx`, `slur_start_dy`) и `4..5` (`slur_end_dx`, `slur_end_dy`): линейный выход без активации, нормализованный на фиксированный **`TARGET_INTERLINE = 20.0 px`** (`dx = (tx - px) / 20.0`). Разделение start/end каналов устраняет перезапись векторов на стыкующихся лигах (`T-4`, `T-17`), а нормализация на `interline` делает предсказания инвариантными к размеру тайла (`768`, `1024`, краевые тайлы).
-   - `6..7` (`stem_up`, `stem_down`): логиты → `sigmoid`.
+   - `0..1` (`slur_start`, `slur_end`): логиты → `sigmoid` (гауссовы пики CenterNet на целочисленных `(round(cx), round(cy))`, `gt_peak == 1.0`, `init bias = -4.6` (`p ≈ 0.01`) во избежание стартового всплеска `neg_loss.sum()` на `768²`/`1024²`).
+   - `2..3` (`slur_start_dx`, `slur_start_dy`) и `4..5` (`slur_end_dx`, `slur_end_dy`): линейный выход без активации, нормализованный на фиксированный **`TARGET_INTERLINE = 20.0 px`** (`dx = (tx - px) / 20.0`), с **2-канальной маской `geom_mask [B, 2, H, W]`** (`start_offset_valid`, `end_offset_valid`). Разделение start/end устраняет перезапись векторов на стыке последовательных лиг (`T-4`, `T-17`), а 2-канальная маска корректно обнуляет лосс на односторонних/межстраничных лигах. Известное ограничение: при коллизии «2 `start`» или «2 `end`» на одной головке применяется детерминированный приоритет (например, более короткая дуга / tie перед phrasing slur).
+   - `6..7` (`stem_up`, `stem_down`): логиты → `sigmoid` (обучение с `pos_weight`, т.к. доля пикселей штилей `< 0.5%`).
 3. **Head 3 — Встроенный OCR текста (`DiezaUNetV7TextHead`):**
-   - **Сохраняющий пропорции width-bucketed `RoIAlign`:** масштабирование высоты бокса к `H_roi = 16` с сохранением пропорций глифов и группировкой по корзинам ширины `W_roi ∈ {48, 96, 192, 384}` (`T ∈ {12, 24, 48, 96}` шагов CTC + `right-pad` внутри корзины и передача точных `input_lengths` в `CTCLoss`). Короткие слоги (`1–3` буквы, ~80% боксов) больше не растягиваются в 10 раз, а длинные ремарки и строки заголовков не обрезаются потолком `T=40`.
-   - Координаты `boxes [N, 5]` подаются и обрабатываются в `RoIAlign` **строго в `float32`** даже в `FP16`-модели (иначе на сканах высотой `3500–4500 px` шаг `float16` составляет `2–4 px` и сдвигает точки над «ё»).
-   - Для защиты от пиков VRAM на плотных хоровых страницах в обучении действует лимит `max_text_rois_per_batch = 256` (с приоритетом боксов с диакритикой, церковнославянскими буквами и динамикой), а на валидации/инференсе боксы прогоняются чанками по `256`. При CTC-декодировании токен `<unk>` не превращается в 5-символьную строку `"<unk>"`.
+   - **Сохраняющий пропорции width-bucketed `RoIAlign` + `key_padding_mask`:** масштабирование высоты бокса к `H_roi = 16` с сохранением пропорций глифов и группировкой по корзинам ширины `W_roi ∈ {48, 96, 192, 384}` (`T ∈ {12, 24, 48, 96}` шагов CTC, `right-pad` внутри корзины). Точные длины передаются не только в `CTCLoss` (`input_lengths`), но и как **`key_padding_mask`** в `ONNXSafeTransformerEncoderLayer`, чтобы self-attention не подмешивал паддинг в признаки глифов. Для длинных заголовков во всю страницу (`> 24:1`) на инференсе применяется нарезка на слова/фрагменты по вертикальным провалам чернил.
+   - **Весь `RoIAlign` строго в `float32` (и в обучении, и в инференсе):** и `torchvision.ops.roi_align`, и ONNX `RoiAlign` (opset 16/17) требуют единый dtype `T1` для `X` и `rois`, поэтому в PyTorch вызывается `roi_align(f4.float(), boxes.float(), ...)` внутри `autocast(enabled=False)` (критично уже в **`BF16`-обучении на A100/H100**, где шаг `bfloat16` равен `4–8 px` на тайле `768–1024 px` и `16–32 px` на странице; в `FP16` — `2–4 px`).
+   - **Экспорт ONNX opset 17 для динамического `W_roi`:** в спецификации ONNX `RoiAlign` параметры `output_height`/`output_width` — **статические INT-атрибуты**, поэтому динамический `W_roi` внутри одного узла `RoiAlign` невозможен. В проде билинейный `RoIAlign` по корзинам (координаты в `float32` поверх сшитой `FP16 F_4`) выполняется снаружи в Go/Python, а единый динамический `dieza-v7-text.onnx` принимает `roi [N, C_f4, 16, W_roi]` и `key_padding_mask [N, T]` (это одновременно снимает вопрос `op_block_list=["RoiAlign"]` и несовместимости EP с динамическим `RoiAlign`).
+   - Для защиты от пиков VRAM на плотных страницах в обучении действует лимит `max_text_rois_per_batch = 256` с **квотой** (до `50%` слотов под боксы с диакритикой/церковнославянским/динамикой, остальное случайно — без вытеснения базового алфавита), а на валидации/инференсе боксы прогоняются чанками по `256`. При CTC-декодировании в **обоих** декодерах (`losses.py:ctc_greedy_decode` и `dataset.py:decode_text_ctc`) токен `<unk>` не превращается в 5-символьную строку `"<unk>"`.
 4. **Многотайловая склейка на странице (`TiledOnnxSegmenter` и Go `segment.go`):**
    - Тайл инференса согласуется с конфигом модели (`768` для `Base`, `1024` для `Large`), перекрытие — **2D-окно Ханна**.
    - Помимо `logits`, тем же окном Ханна сшиваются `geom` (в разрешении `1×`) и карта признаков **`F_4` (`stride=4`, буфер в `FP16` ≈ `135 МБ` на страницу `2500×3500`)**, после чего один вызов `dieza-v7-text.onnx` распознаёт все текстовые боксы страницы, включая слова на границах тайлов.
@@ -116,9 +120,9 @@
 
 $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} \mathcal{L}_{\text{geom}} + \lambda_{\text{text}} \mathcal{L}_{\text{text}} + \lambda_{\text{ds}} \mathcal{L}_{\text{deep\_sup}}$$
 
-- **$\mathcal{L}_{\text{OMR}}$:** в `v7.0` — взвешенный `CrossEntropy + Softmax Tversky`; в `v7.5+` — `Focal BCE (γ=2)` + **`Multi-Label Tversky` (`α=0.3, β=0.7`, канал `0 BG` исключён из усреднения Tversky: `do_bg=False`)**.
+- **$\mathcal{L}_{\text{OMR}}$:** в `v7.0` — взвешенный `CrossEntropy + Softmax Tversky`; в `v7.5+` — `Focal BCE (γ=2)` + **`Multi-Label Tversky` (`α=0.3, β=0.7`, канал `0 BG` исключён из усреднения Tversky: `do_bg=False`)**. При фиксе `BG`-бита на полях `ScanAugmentor` канал `0` в `Focal BCE` остаётся согласованным; если в дальнейшем `BG` отключать и в `Focal BCE`, в Фазе 4 (`self_train.py:165`) нужно заменить проверку `probs[0] >= bg_conf_thresh` на `max(fg_probs) <= 1 - bg_conf_thresh`.
 - **Overlap-Boundary Weighting (`×3.0` во всех конфигах и по умолчанию в лоссе):** пиксели с `≥ 2` активными foreground-классами получают вес `3.0`; в Фазе 4 умножается на `confidence_weight` (`0.0` на неуверенных псевдоразмеченных пикселях).
-- **$\mathcal{L}_{\text{geom}}$:** CenterNet Focal Loss (с согласованным `neg_loss.sum()` при `num_pos == 0`, без скачка на 4 порядка) + маскированный `Smooth L1` с **`beta = 0.1`** (переход L2→L1 на `2 px` в единицах `interline`) + взвешенный `BCEWithLogits` (`pos_weight`) на разреженных `stem_up/down`. При `has_geom_gt = False` (реальные сканы без GT геометрии) `GeometryHeadLoss` маскируется в `0`.
+- **$\mathcal{L}_{\text{geom}}$:** CenterNet Focal Loss (с согласованным `neg_loss.sum()` при `num_pos == 0` без провала на ~6 порядков и стартовым `bias = -4.6` / warmup) + маскированный `Smooth L1` с **`beta = 0.1`** (переход L2→L1 на `2 px` в единицах `interline`) по **2-канальной `geom_mask [B, 2, H, W]`** + взвешенный `BCEWithLogits` (`pos_weight`) на разреженных `stem_up/down` (`< 0.5%` пикселей). При `has_geom_gt = False` (реальные сканы без GT геометрии) `GeometryHeadLoss` маскируется в `0`.
 - **$\mathcal{L}_{\text{text}}$:** `CTCLoss` с точными `input_lengths` и строгим `label_smoothing = 0.0`.
 - **Разделение классов кроппинга и чекпоинтинга:**
   - `RARE_CROP_CLASSES` (65% центрирования кропов): редкие знаки `v6` + все новые классы `v7` + **`Text`** (чтобы кириллические/церковнославянские слоги без верхних точек тоже попадали в целевой сэмплинг).
@@ -133,7 +137,7 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} 
 - `--resume <last.pt>` используется **только** для продолжения прерванного обучения того же конфига.
 - Для перехода между фазами (`v7.0 → v7.5 → v7.8 → v8.0`) вводится **`--init-from <best.pt>`** (`train.init_from` в YAML, `DiezaTrainer.load_pretrained_weights(prefer_ema=True)`):
   1. Загружает совпадающие по форме веса EMA в `model` и `ema`, сбрасывает `start_epoch = 0`, оптимизатор, scheduler и `best_score = -inf` (устраняет баг `0` эпох при переходе `v7.8 → v8.0`).
-  2. При расширении `24 → 32` классов копирует строки `[0:24]` в `omr_head.classifier` и `ds_heads.*.proj`, инициализируя новые классы `24..31` и `geom_head.proj.bias[0:2] = -2.19` (опционально 2 эпохи прогрева новых голов при замороженном бэкбоне).
+  2. При расширении `24 → 32` классов копирует строки `[0:24]` в `omr_head.classifier` и `ds_heads.*.proj`, инициализируя новые классы `24..31` и `geom_head.proj.bias[0:2] = -4.6` (опционально 2 эпохи прогрева новых голов при замороженном бэкбоне).
   3. **Согласование ширины лестницы:** на рабочей станции `64 ГБ` / в Vertex AI основная ветка `v7.5 → v7.8 → v8.0` обучается в единой ширине **`Large` (`[64, 128, 256, 512]`, `4` блока bottleneck)** — это даёт **100% перенос весов энкодера и декодера** на каждом шаге. Для лёгкого CPU-профиля при необходимости поддерживается параллельная ветка `Base` (`[48, 96, 192, 384]`, строго `2` блока bottleneck во всех `Base`-конфигах).
 
 ### 5.2. Четыре контролируемых релиза
@@ -163,30 +167,38 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} 
 | **Vertex AI (кредиты Google AI Ultra)** | тяжёлые прогоны | `A100 40/80 ГБ`, `H100 80 ГБ` (1 GPU, `on-demand` / `spot` / `flex-start`) | Фазы `v7.5-Large`, `v7.8-Large`, `v8.0` | `scripts/vertex_submit.py` → `scripts/vertex_entry.py` |
 | **Google Colab (бесплатный)** | только smoke / проба | `T4 16 ГБ` | быстрая проверка свежего `main` | `notebooks/train_colab.ipynb` |
 
-- **Надёжный чекпоинтинг в Vertex AI:** запись `last.pt` и `history.jsonl` ведётся на локальный SSD VM (`/tmp/dieza/run`), `best.pt` копируется через `shutil.copy2` без двойной сериализации, а в `/gcs/<bucket>/runs/<name>` файлы синхронизируются асинхронно (с обязательным финальным flush на выходе / `SIGTERM`), не блокируя GPU на сетевом FUSE.
+- **Надёжный чекпоинтинг в Vertex AI (включая Spot VM):** запись `last.pt` (`~260 МБ` Base, `~660–880 МБ` Large) и `history.jsonl` ведётся на локальный SSD VM (`/tmp/dieza/run`), `best.pt` копируется через `shutil.copy2` без двойной сериализации, а в `gs://<bucket>/runs/<name>` файлы синхронизируются асинхронно через `gcloud storage cp` / GCS SDK (коммит объекта в GCS атомарен без двойного `Copy+Delete` как у `gcsfuse rename` и не затирает предыдущий `last.pt` до завершения новой загрузки). Родительский `vertex_entry.py` перехватывает `SIGTERM`, прокидывает сигнал в дочерний `train.py` и гарантированно делает `join()` фоновой выгрузки в пределах 30-секундного grace period Spot VM.
 
 ### 6.3. Обязательные гейты качества перед релизом
 1. **Детерминированная валидация и наблюдаемость:** валидация идёт по фиксированной сетке тайлов (без случайного джиттера кропов от эпохи к эпохе); в `history.jsonl` пишутся `val_loss_{omr,geom,text}`, метрики Head 2 (F1 концов лиг, MAE offset в px, IoU направления штилей) и пары `gt_texts / decoded_texts`; каждые 5 эпох (при наличии локальной папки `--holdout-scans-dir`) гоняется canary-проверка на 2–3 реальных сканах.
 2. **Экспорт ONNX (`opset 17`) и честная квантизация (`scripts/export_model.py`):**
-   - `RepConvBlock.fuse()` (+ `StripConvNeXtBlock.fuse()`) + удаление Deep Supervision → паритет `PyTorch EMA vs ORT < 1e-4` на **боевых формах тайлов** (`768×768`, `1024×1024` и краевом `512×768`).
-   - **`FP16`** (для GPU): координаты `boxes` и `RoIAlign` в `dieza-v7-text_fp16.onnx` остаются в `FP32`.
-   - **`INT8 QDQ`** (для CPU-fallback): **калиброванная статическая по-канальная QDQ-квантизация** (`quantize_static`, `QuantFormat.QDQ`, `per_channel=True` на 64–128 валидационных тайлах) вместо медленной динамической `ConvInteger`. Автогейт отбраковывает квантованный артефакт при просадке `mIoU_rare > 0.5%` или если `INT8` медленнее `FP32` на CPU.
+   - `RepConvBlock.fuse()` (без `StripConvNeXtBlock.fuse()`) + удаление Deep Supervision → паритет `PyTorch EMA vs ORT < 1e-4` на **боевых формах тайлов** (`768×768`, `1024×1024` и краевом `512×768`).
+   - **`FP16`** (для GPU): для `dieza-v7-text_fp16.onnx` `RoIAlign` либо вынесен наружу в Go/Python в `float32` (рекомендуемый путь для динамического `W_roi`), либо защищён через `op_block_list=["RoiAlign"]`.
+   - **`INT8 QDQ`** (для CPU-fallback): **калиброванная статическая по-канальная QDQ-квантизация** (`quantize_static`, `QuantFormat.QDQ`, `per_channel=True` на 64–128 валидационных тайлах) вместо медленной динамической `ConvInteger`, с **`nodes_to_exclude`** для чувствительных слоёв (`LayerNorm2d`, `GRN`, `AxialAttention`, `RoIAlign` и при необходимости входной/выходной проекции). Калибровка, паритет и автогейт (отбраковка при просадке `mIoU_rare > 0.5%` или если `INT8` медленнее `FP32` на CPU) выполняются строго на боевых тайлах `768²`/`1024²`.
 3. **Приёмка в `dieza-omr`:** прогон `go test ./test/sosna_eval`, `probev36` (`PROBE_CHORDS=1`) и всех отложенных эталонов (Висков, Архангельский, Сисаск, «You Raise Me Up»).
 
 ---
 
 ## 7. Приоритетный бэклог правок кода по итогам аудита
 
+Полный учёт найденных и устранённых проблем ведётся в **[docs/trouble.md](trouble.md)** (`U-01`…`U-23`, `U-F01`…`U-F05`).
+
+- **До генерации полного датасета PDMX (выполнить один раз, чтобы не перерендерить 25–30k страниц под Фазу 2/3):**
+  1. Вендорить `.ttf`/`.otf`-шрифты (`Tinos`/`Liberation Serif`, `PT Serif`, `DejaVu Serif`, `Charis SIL`) в `assets/fonts/` и `docker/vertex/Dockerfile`, передавать `font_dirs` в `resvg_py` + fail-fast проверка чернил (`U-01`); определиться с 2 vs 5 SMuFL-шрифтами (`U-03`).
+  2. Включить `svgAdditionalAttribute` (`data-startid`/`data-endid`/`data-staff`) в `svg_renderer.py`, починить ширину кириллических боксов и убрать прямоугольный fallback в `TextDiacritic` (`U-02`, `U-07`).
+  3. Сделать `prepare_pdmx.py --build-shards` возобновляемым и читающим `data.*` из `--config` (`U-06`).
 - **До старта Фазы 1 (`v7.0`):**
-  1. Вендорить `.ttf`-шрифты (`PT Serif`, `Liberation/Tinos`, `DejaVu`, `Charis SIL`) + SMuFL-шрифты в репозиторий и `docker/vertex/Dockerfile`, передавать `font_dirs` в `resvg_py`, сделать `prepare_pdmx.py --build-shards` возобновляемым и читающим `data.*` из `--config`.
-  2. Сделать валидацию в `ChoralOmrDataset` детерминированной, добавить `'Text'` в `RARE_CROP_CLASSES`, убрать/заблокировать `TarShardOMRDataset` в `train.py`, перевести паритет/бенчмарк `export_model.py` на `768²`/`1024²` и статический `INT8 QDQ`.
-  3. В `dieza-omr` (`segment.go`, Фаза 1b): окно Ханна на всех тайлах (включая пустые) + `if c < 1e-8 { c = 1e-8 }`.
+  1. Сделать валидацию в `ChoralOmrDataset` детерминированной, добавить `'Text'` в `RARE_CROP_CLASSES`, убрать тихий fallback `TarShardOMRDataset` в `train.py`, починить `fill=0 → BG` в `ScanAugmentor` (`U-04`, `U-05`).
+  2. Перевести `StripConvNeXtBlock` на `LayerNorm2d` (без `StripConvNeXtBlock.fuse()`), добавить 1D relative bias в `AxialAttentionBlock` (до заморозки весов `v7.0`), исправить Deep Supervision downsampling с учётом 3D `int64` в `v7.0` и `bg_ds = 1 - max(fg_ds)` в `v7.5+` (`U-08`, `U-09`, `U-11`).
+  3. В `vertex_entry.py` добавить локальный SSD-чекпоинтинг с асинхронным атомарным синканьем в GCS и `SIGTERM`-flush (`U-19`); в `export_model.py`/`quantize.py` перевести паритет/бенчмарк на `768²`/`1024²` и статический `INT8 QDQ` с `nodes_to_exclude` и гейтом (`U-21`).
+  4. В `dieza-omr` (`segment.go`, Фаза 1b): окно Ханна на всех тайлах (включая пустые) + `if c < 1e-8 { c = 1e-8 }` (`U-23`).
 - **До старта Фазы 2 (`v7.5`):**
-  1. Реализовать `--init-from` (`load_pretrained_weights` со срезом `24 → 32` классов) и выровнять ширину фаз (`Base` с `bottleneck=2` vs `Large` с `bottleneck=4`).
-  2. Исправить CenterNet таргеты в `masks.py` (пик на целочисленных `(round(cx), round(cy))` с `gt == 1.0`), `init bias = -2.19` и `neg_loss.sum()` при `num_pos == 0`; перевести Head 2 на `8` каналов и нормализацию offset на `TARGET_INTERLINE = 20.0` (`smooth_l1_beta = 0.1`), привязку лиг в SVG — по `@startid/@endid` / одному стану.
-  3. Исключить `BG (0)` из Sigmoid Tversky (`do_bg=False`), исправить `BG`-бит на белых полях `ScanAugmentor` и multi-label визуализацию/оценку; заменить `nearest` в Deep Supervision на `adaptive_max_pool2d`, а `BatchNorm2d` в `StripConvNeXtBlock` — на `LayerNorm2d` (или `fuse()`).
+  1. Реализовать `--init-from` (`load_pretrained_weights` со срезом `24 → 32` классов) и выровнять ширину/число bottleneck-блоков фаз (`Base` с `bottleneck=2` vs `Large` с `bottleneck=4`) (`U-18`).
+  2. Исправить CenterNet-таргеты в `masks.py` (целочисленные `(round(cx), round(cy))`, `gt == 1.0`), `init bias = -4.6` (или warmup) и `neg_loss.sum()` при `num_pos == 0`; перевести Head 2 на `8` каналов, 2-канальную `geom_mask [B, 2, H, W]`, нормализацию на `TARGET_INTERLINE = 20.0` (`smooth_l1_beta = 0.1`) и `pos_weight` для `stem_up/down` (`U-12`, `U-13`, `U-14`).
+  3. Исключить `BG (0)` из Sigmoid Tversky (`do_bg=False`, синхронизировав с `self_train.py:165`), обновить multi-label оценку/сшивку `geom` в `TiledOnnxSegmenter` (`U-10`, `U-22`).
 - **До старта Фазы 3 (`v7.8`):**
-  1. Перевести Head 3 на сохраняющий пропорции width-bucketed `RoIAlign` (`W_roi ∈ {48, 96, 192, 384}`) + `input_lengths`, зафиксировать `boxes` в `float32` при `FP16`-экспорте, ограничить `max_text_rois_per_batch = 256`, убрать текстовую вставку `"<unk>"` в `ctc_greedy_decode`.
-  2. Добавить сшивку `FP16 F_4` и `geom` окном Ханна в `TiledOnnxSegmenter` и Go `segment.go`, подготовить двухшаговую замену всех 6 вызовов `tesseract` в `dieza-omr`, а в `vertex_entry.py` — локальный SSD-чекпоинтинг с асинхронным синканьем в GCS.
+  1. Перевести весь `roi_align` в `float32` (`f4.float()`, `boxes.float()`, `autocast(enabled=False)` — критично уже для `BF16`-обучения) (`U-16`).
+  2. Перевести Head 3 на сохраняющий пропорции width-bucketed `RoIAlign` (`W_roi ∈ {48, 96, 192, 384}`) + `key_padding_mask` в `ONNXSafeTransformerEncoderLayer` + `input_lengths`, с вынесением `RoIAlign` в Go/Python для динамического `W_roi` в ONNX opset 17 (`U-15`).
+  3. Добавить квотированный `max_text_rois_per_batch = 256` и убрать вставку `"<unk>"` в обоих CTC-декодерах (`losses.py` и `dataset.py`) (`U-17`); добавить сшивку `FP16 F_4` окном Ханна в `TiledOnnxSegmenter` и Go `segment.go` (`U-22`).
 - **До старта Фазы 4 (`v8.0`):**
-  1. Подключить `MixedSyntheticRealDataset` (`--real-train-dir`, `set_epoch`), сохранять `confidence_weight` (`valid_mask.png` → вес `0.0` на неуверенных пикселях), маскировать `has_geom_gt=False`, приводить сканы к `TARGET_INTERLINE = 20 px`, исключать `cvat_top_k` страниц из автошардов и добавить `scripts/import_cvat.py` с сохранением multi-label масок и `TextDiacritic`.
+  1. Подключить `MixedSyntheticRealDataset` (`--real-train-dir`, `set_epoch`), сохранять `confidence_weight` (`valid_mask.png` → вес `0.0` на неуверенных пикселях), маскировать `has_geom_gt=False`, приводить сканы к `TARGET_INTERLINE = 20 px`, исключать `cvat_top_k` страниц из автошардов и добавить `scripts/import_cvat.py` с сохранением multi-label масок и `TextDiacritic` (`U-20`).
