@@ -1,0 +1,177 @@
+# Canonical prior trajectory passport, alert thresholds, and 5-axis Readiness Radar
+# for dieza-unet-v7+ monitoring and trajectory forecasting (Stage M2).
+#
+# Placed under configs/monitoring/ (not directly in configs/*.yaml) so training
+# preset discovery in src/dieza_unet_v7/launch.py remains strictly training configs.
+# See docs/MONITORING.md §5 and docs/MONITORING_THEORY.md for full mathematical definitions.
+
+schema_version: 1
+calibrated_from_runs: []
+
+thresholds:
+  z_warn: 1.5
+  z_leak: 2.0
+  leak_consecutive_epochs: 3
+  underperform_consecutive_epochs: 3
+  gate_stop_prob: 0.10
+  gate_stop_min_progress: 0.40
+  plateau_min_progress: 0.50
+  plateau_window_epochs: 5
+  plateau_consecutive_windows: 2
+  val_loss_spike_ratio: 0.25
+  ctc_blank_collapse_threshold: 0.95
+  ctc_blank_min_epoch: 5
+  domain_drift_entropy_delta: 0.01
+  domain_drift_consecutive: 2
+  e_floor_default: 0.05
+  prior_band_min_std: 0.025
+
+phases:
+  v7.0:
+    display_name: "Phase 1 — v7.0 Base Drop-In (24 cls, softmax)"
+    target_metric: miou_v6_core5
+    total_epochs: 40
+    warmup_epochs: 3
+    gate_min: 0.78
+    error_reduction_plan: 0.30
+    e_floor: 0.05
+    prior_curve:
+      family: weibull
+      m0: 0.25
+      m_max: 0.85
+      m_max_prior_std: 0.06
+      tau: 10.0
+      gamma: 1.15
+    plateau_min_delta_per_5ep: 0.002
+    min_roi_per_gpu_hour: 0.002
+
+  v7.5:
+    display_name: "Phase 2 — v7.5 Multi-Label + Geometry (32 cls, sigmoid)"
+    target_metric: miou_rare
+    total_epochs: 50
+    warmup_epochs: 3
+    gate_min: 0.74
+    error_reduction_plan: 0.45
+    e_floor: 0.05
+    prior_curve:
+      family: weibull_transfer
+      m0: 0.35
+      m_max: 0.83
+      m_max_prior_std: 0.06
+      tau: 12.0
+      gamma: 1.10
+      dip: 0.04
+      tau_dip: 2.5
+    plateau_min_delta_per_5ep: 0.002
+    min_roi_per_gpu_hour: 0.002
+
+  v7.5a:
+    display_name: "Phase 2A — v7.5a Multi-Label (32 cls, sigmoid)"
+    target_metric: miou_rare
+    total_epochs: 50
+    warmup_epochs: 3
+    gate_min: 0.74
+    error_reduction_plan: 0.45
+    e_floor: 0.05
+    prior_curve:
+      family: weibull_transfer
+      m0: 0.35
+      m_max: 0.83
+      m_max_prior_std: 0.06
+      tau: 12.0
+      gamma: 1.10
+      dip: 0.04
+      tau_dip: 2.5
+    plateau_min_delta_per_5ep: 0.002
+    min_roi_per_gpu_hour: 0.002
+
+  v7.5b:
+    display_name: "Phase 2B — v7.5b Geometry Head (slurs/ties/stems)"
+    target_metric: geom_pair_f1
+    total_epochs: 50
+    warmup_epochs: 3
+    gate_min: 0.78
+    error_reduction_plan: 0.55
+    e_floor: 0.05
+    prior_curve:
+      family: weibull
+      m0: 0.15
+      m_max: 0.86
+      m_max_prior_std: 0.07
+      tau: 14.0
+      gamma: 1.25
+    plateau_min_delta_per_5ep: 0.002
+    min_roi_per_gpu_hour: 0.002
+
+  v7.8:
+    display_name: "Phase 3 — v7.8 Multi-Task + Choral OCR (Head 3)"
+    target_metric: score
+    total_epochs: 60
+    warmup_epochs: 4
+    gate_min: 0.86
+    error_reduction_plan: 0.65
+    e_floor: 0.02
+    prior_curve:
+      family: weibull_transfer
+      m0: 0.45
+      m_max: 0.91
+      m_max_prior_std: 0.05
+      tau: 16.0
+      gamma: 1.20
+      dip: 0.03
+      tau_dip: 3.0
+    plateau_min_delta_per_5ep: 0.0015
+    min_roi_per_gpu_hour: 0.0015
+
+  v8.0:
+    display_name: "Phase 4 — v8.0 Real-Scan Adaptation"
+    target_metric: score
+    total_epochs: 10
+    warmup_epochs: 1
+    gate_min: 0.88
+    error_reduction_plan: 0.35
+    e_floor: 0.02
+    prior_curve:
+      family: inverse_power
+      m0: 0.84
+      m_max: 0.92
+      m_max_prior_std: 0.04
+      tau: 3.5
+      beta: 0.65
+    plateau_min_delta_per_5ep: 0.001
+    min_roi_per_gpu_hour: 0.001
+
+readiness_radar:
+  clip_min: 0.0
+  clip_max: 1.2
+  axes:
+    - id: v6_core
+      label: "Базовый OMR (v6-core)"
+      weight: 0.25
+      baseline: 0.68
+      target: 0.85
+      formula: "miou_v6_core5"
+    - id: overlap_extra
+      label: "Перекрытия и новые классы"
+      weight: 0.20
+      baseline: 0.00
+      target: 0.78
+      formula: "0.5 * miou_v7_extra8 + 0.5 * overlap_pixel_f1"
+    - id: geometry
+      label: "Геометрия лиг/штилей (Head 2)"
+      weight: 0.20
+      baseline: 0.00
+      target: 0.82
+      formula: "0.6 * geom_pair_f1 + 0.4 * geom_stem_miou"
+    - id: ocr
+      label: "Встроенный OCR (Head 3)"
+      weight: 0.15
+      baseline: 0.85
+      target: 0.98
+      formula: "1.0 - ocr_cer"
+    - id: real_e2e
+      label: "Реальные сканы и Go E2E"
+      weight: 0.20
+      baseline: 0.7439
+      target: 0.92
+      formula: "sosna_score"

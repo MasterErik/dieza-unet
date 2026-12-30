@@ -713,6 +713,8 @@ def build_pdmx_shards(
 
     song_col = next((c for c in ("song_id", "id", "mxl", "path") if c in df.columns), None)
     has_split = "split" in df.columns
+    has_stratum = "stratum" in df.columns
+    stratum_by_score_id: dict[str, str] = {}
 
     for row_idx, row in df.iterrows():
         raw_mxl = row["mxl"]
@@ -722,12 +724,20 @@ def build_pdmx_shards(
         split_val = str(row["split"]).strip().lower() if has_split and pd.notna(row["split"]) else "train"
         if split_val not in ("train", "val", "test"):
             split_val = "train"
+        stratum_val = (
+            str(row["stratum"]).strip().lower()
+            if has_stratum and pd.notna(row["stratum"]) and str(row["stratum"]).strip()
+            else "other"
+        )
         raw_sid = row[song_col] if song_col is not None and pd.notna(row[song_col]) else f"row_{row_idx}"
+        sid_clean = _sanitize_score_id(raw_sid, int(row_idx))
+        stratum_by_score_id[sid_clean] = stratum_val
         entry = {
             "row_idx": int(row_idx),
-            "score_id": _sanitize_score_id(raw_sid, int(row_idx)),
+            "score_id": sid_clean,
             "mxl_path": canon,
             "split": split_val,
+            "stratum": stratum_val,
             "seed": int(seed) + int(row_idx) * 9973,
         }
         exact_lookup[canon] = entry
@@ -806,6 +816,9 @@ def build_pdmx_shards(
         succeeded_scores += 1
         succeeded_by_split[split_name] += 1
         pages_by_split[split_name] += len(samples)
+        score_stratum = stratum_by_score_id.get(score_id, "other")
+        for sample in samples:
+            sample.setdefault("meta", {})["stratum"] = score_stratum
         buffers[split_name].extend(samples)
         pending_state_records[split_name].append(
             {"score_id": score_id, "split": split_name, "ok": True, "pages": len(samples)}

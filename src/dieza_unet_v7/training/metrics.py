@@ -338,19 +338,29 @@ def compute_class_iou(
     return acc.compute()
 
 
-def compute_rare_miou(class_ious: Mapping[str, float]) -> float:
-    """Average IoU strictly over RARE_TRACKED_CLASSES present in class_ious.
+def compute_rare_miou(
+    class_ious: Mapping[str, float],
+    *,
+    rare_classes: Sequence[str] | None = None,
+) -> float:
+    """Average IoU strictly over rare tracked classes present in class_ious.
 
     NEVER includes 'BG' (background), even if present in class_ious.
     Returns 0.0 if no tracked rare class has a finite IoU value.
     """
-    val = _mean_present_class_iou(class_ious, RARE_TRACKED_CLASSES, empty_value=0.0)
+    target = tuple(c for c in (rare_classes if rare_classes is not None else RARE_TRACKED_CLASSES) if c != "BG")
+    val = _mean_present_class_iou(class_ious, target, empty_value=0.0)
     return float(val if val is not None else 0.0)
 
 
-def compute_v6_core5_miou(class_ious: Mapping[str, float]) -> float:
+def compute_v6_core5_miou(
+    class_ious: Mapping[str, float],
+    *,
+    core_classes: Sequence[str] | None = None,
+) -> float:
     """Average IoU over the 5 invariant V6 core rare classes (Sharp, Flat, Natural, Dot, Flag)."""
-    val = _mean_present_class_iou(class_ious, V6_CORE_RARE_CLASSES, empty_value=0.0)
+    target = tuple(c for c in (core_classes if core_classes is not None else V6_CORE_RARE_CLASSES) if c != "BG")
+    val = _mean_present_class_iou(class_ious, target, empty_value=0.0)
     return float(val if val is not None else 0.0)
 
 
@@ -453,17 +463,23 @@ def compute_cer_wer(
     return res
 
 
-def composite_checkpoint_score(miou_rare: float, cer_text: float | None = None) -> float:
+def composite_checkpoint_score(
+    miou_rare: float,
+    cer_text: float | None = None,
+    *,
+    text_weight: float = 0.4,
+) -> float:
     """Checkpoint selection metric per docs/DIEZA_UNET_V7_PLAN.md.
 
     When text head is active (cer_text is not None):
-        0.6 * miou_rare + 0.4 * (1.0 - cer_text)
+        (1 - text_weight) * miou_rare + text_weight * (1.0 - cer_text)   (default: 0.6 / 0.4)
     Otherwise:
         miou_rare
     """
     if cer_text is None:
         return float(miou_rare)
-    return float(0.6 * float(miou_rare) + 0.4 * (1.0 - float(cer_text)))
+    tw = float(text_weight)
+    return float((1.0 - tw) * float(miou_rare) + tw * (1.0 - float(cer_text)))
 
 
 def _extract_peaks_2d(hm: torch.Tensor, thresh: float = 0.3) -> list[tuple[int, int, float]]:

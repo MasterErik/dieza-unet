@@ -182,6 +182,8 @@ def build_run_manifest(
         "device": str(device),
         "precision": str(precision),
         "num_classes": int(model_cfg.get("num_classes", 24)),
+        "num_params": int(meta["num_params"]) if meta.get("num_params") is not None else None,
+        "num_train_samples": int(meta["num_train_samples"]) if meta.get("num_train_samples") is not None else None,
         "activation": str(model_cfg.get("activation", "softmax")),
         "geom_head": bool(model_cfg.get("geom_head", False)),
         "text_head": bool(model_cfg.get("text_head", False)),
@@ -457,6 +459,23 @@ class TensorBoardSink:
                         self._add_scalar(f"ocr/{k}", v, ep)
                     else:
                         self._add_scalar(f"phase/{k}", v, ep)
+            strata_m = phase_m.get("per_stratum_miou_rare")
+            if isinstance(strata_m, Mapping):
+                for st_name, st_val in strata_m.items():
+                    self._add_scalar(f"stratum/{st_name}", st_val, ep)
+
+        forecast_m = record.get("forecast")
+        if isinstance(forecast_m, Mapping):
+            for f_key in (
+                "expected_now",
+                "pred_final",
+                "pred_final_std",
+                "z_score",
+                "gate_reach_prob",
+                "roi_per_gpu_hour",
+                "overfitting_gap",
+            ):
+                self._add_scalar(f"forecast/{f_key}", forecast_m.get(f_key), ep)
 
         canary = record.get("canary")
         if isinstance(canary, Mapping):

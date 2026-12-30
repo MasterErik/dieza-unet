@@ -95,6 +95,9 @@ def _collate_omr_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         batch["boxes"] = torch.cat(boxes_list, dim=0)
         batch["text_targets"] = texts_list
 
+    if any("stratum" in s for s in samples):
+        batch["strata"] = [str(s.get("stratum") or "unknown") for s in samples]
+
     return batch
 
 
@@ -731,6 +734,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Emit intra-epoch optimization telemetry to steps.jsonl every N optimizer steps (default: 25)",
     )
     parser.add_argument(
+        "--raw-val-every",
+        type=int,
+        default=None,
+        help="Evaluate raw (non-EMA) model every N epochs to measure ema_vs_raw_gap (default: 5; 0 disables)",
+    )
+    parser.add_argument(
+        "--trajectories",
+        type=Path,
+        default=None,
+        help="Path to expected_trajectories.yaml for live online forecasting",
+    )
+    parser.add_argument(
         "--no-tensorboard",
         action="store_true",
         help="Disable TensorBoardSink even if tensorboard is installed",
@@ -817,6 +832,8 @@ def main(argv: list[str] | None = None) -> int:
         mid_epoch_ckpt_every=args.mid_epoch_ckpt_every,
         enable_tensorboard=not args.no_tensorboard,
         step_log_every=args.step_log_every,
+        raw_val_every=args.raw_val_every,
+        trajectories_path=args.trajectories,
         manifest_meta=manifest_meta,
     )
 

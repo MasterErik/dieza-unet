@@ -261,7 +261,7 @@ $$\hat{M}_{\text{transfer}}(t) = \hat{M}(t) - \Delta_{\text{dip}} \cdot \frac{t}
 
 #### 4. Трёхстадийный алгоритм онлайн-прогноза (Empirical Bayes / MAP Ensemble)
 1. **Стадия прогрева ($t \le t_{\text{warm}}$, где $t_{\text{warm}} = \max(5, \text{warmup\_epochs} + 3)$):**
-   Собственных точек слишком мало для устойчивого нелинейного фита. Ожидаемое значение $\hat{M}_{\text{plan}}(t)$ и ширина коридора $\sigma(t)$ берутся из **априорного паспорта фазы** (`configs/expected_trajectories.yaml`).
+   Собственных точек слишком мало для устойчивого нелинейного фита. Ожидаемое значение $\hat{M}_{\text{plan}}(t)$ и ширина коридора $\sigma(t)$ берутся из **априорного паспорта фазы** (`configs/monitoring/expected_trajectories.yaml`).
 2. **Стадия адаптивного прогноза ($t > t_{\text{warm}}$):**
    Для каждой из 3 моделей $m \in \{\text{pow}, \text{weib}, \text{mmf}\}$ решается ограниченная задача нелинейных наименьших квадратов с MAP-регуляризацией к априору (`scipy.optimize.least_squares`):
    $$\min_{\theta_m} \sum_{i=1}^{t} w_i \big(M_{\text{fact}}(i) - \hat{M}_m(i; \theta_m)\big)^2 + \lambda_{\text{prior}} \left(\frac{M_{\max} - M_{\max}^{\text{prior}}}{\sigma_{M}^{\text{prior}}}\right)^2$$
@@ -328,7 +328,7 @@ $$s_j = \text{clip}\!\left(\frac{M_j - M_j^{\text{base}}}{M_j^{\text{target}} - 
 
 ---
 
-### 5.3. Шаблон априорного паспорта траекторий (`configs/expected_trajectories.yaml`)
+### 5.3. Шаблон априорного паспорта траекторий (`configs/monitoring/expected_trajectories.yaml`)
 
 Пример структуры, которую читает `scripts/monitor_report.py` для расчёта коридора нормы (числа ниже — стартовые инженерные ориентиры до калибровки на первом реальном прогоне `v7.0`):
 
@@ -454,10 +454,10 @@ phases:
    - `[x]` В [`metrics.py`](../src/dieza_unet_v7/training/metrics.py): добавлено накопление сырых `tp/fp/fn` по классам, проекция `V7_TO_V6_FOLD` (`mIoU_v6_core5`, `mIoU_v6_all23`), `overlap_pixel_f1`, `GeometryAccumulator` и возврат сырых счётчиков из `evaluate_geometry_predictions` / `compute_cer_wer`.
    - `[x]` В [`trainer.py`](../src/dieza_unet_v7/training/trainer.py) и [`scripts/train.py`](../scripts/train.py): запись `run_manifest.json`, `steps.jsonl` (нормы градиентов по головам, `grad_clip_rate`, `loss_share`, `data_wait_ratio`, `vram_peak_gb`, `ema_param_delta`) и расширенного `epochs.jsonl` (с сохранением обратной совместимости полей `history.jsonl`).
    - `[x]` В [`launch.py`](../src/dieza_unet_v7/launch.py) и [`scripts/vertex_entry.py`](../scripts/vertex_entry.py): `run_manifest.json`, `epochs.jsonl`, `steps.jsonl` и `tb/` включены в асинхронную синхронизацию `GCSCheckpointSyncer` и восстановление при рестарте Spot VM; в `pyproject.toml` добавлена опциональная группа `monitoring` (`tensorboard>=2.17`).
-2. **`[ ]` Этап M2 — Математический прогноз и аналитический отчёт (до конца `v7.0` / старта `v7.5`):**
-   - Добавить `configs/expected_trajectories.yaml` и зафиксировать бейзлайн `dieza-unet-v6.onnx` на замороженном `val`-наборе.
-   - Реализовать `scripts/monitor_report.py`: ретроспективный пересчёт из `raw_stats`, MAP-ансамбль кривых (Power-Law + Weibull + MMF), расчёт `z_score` / `gate_reach_prob` / `v(t)` / `Error-Reduction`, changepoint-график `v6 → v8.0` и генерация автономного `report.html` (Plotly) + консольный светофор.
-   - Добавить per-stratum разбивку PDMX и периодический замер `ema_vs_raw_val_gap`.
+2. **`[x]` Этап M2 — Математический прогноз и аналитический отчёт (реализован до старта `v7.0` / `v7.5`):**
+   - `[x]` Добавлен канонический паспорт траекторий, порогов светофора и 5-осевого радара [`configs/monitoring/expected_trajectories.yaml`](../configs/monitoring/expected_trajectories.yaml) (вынесен в `configs/monitoring/`, чтобы `configs/*.yaml` оставался строго каталогом пресетов обучения) и режим замера замороженного ONNX-бейзлайна `--eval-onnx-baseline` в [`scripts/monitor_report.py`](../scripts/monitor_report.py) с записью в `runs/registry.jsonl` *(запустить на `models/dieza-unet-v6.onnx` после рендера `val`-шардов PDMX)*.
+   - `[x]` Реализованы [`src/dieza_unet_v7/training/forecast.py`](../src/dieza_unet_v7/training/forecast.py) и [`scripts/monitor_report.py`](../scripts/monitor_report.py): ретроспективный пересчёт из `raw_stats` (`--recompute-rare-classes`), MAP-ансамбль 3 кривых (Inverse Power-Law + Weibull + MMF) + Shifted Power-Law для потерь, расчёт `z_score` / `gate_reach_prob` / `roi_per_gpu_hour` / `overfitting_gap` / `domain_drift` / `Error-Reduction` / `logit` / `Scaling Law E(N, D)` / `Readiness Radar`, changepoint-таймлайн `v6 → v8.0`, консольный светофор и автономный интерактивный `report.html` (Plotly.js + статический фоллбэк + `--open-in-pane`).
+   - `[x]` Добавлена сквозная per-stratum разбивка PDMX ([`scripts/prepare_pdmx.py`](../scripts/prepare_pdmx.py) → [`dataset.py`](../src/dieza_unet_v7/data/dataset.py) → [`trainer.py`](../src/dieza_unet_v7/training/trainer.py) → `TensorBoardSink`), периодический замер `ema_vs_raw_val_gap` (`--raw-val-every`), автозагрузка истории `epochs.jsonl` при Spot-resume и онлайн-поле `forecast` на каждой эпохе.
 3. **Этап M3 — Расширенная диагностика и автоматизация (`v7.8` / `v8.0`):**
    - Добавить `ctc_blank_ratio`, `diacritic_acc`, `canary.epoch_stability_iou`, `canary.uncertain_frac` и топ-20 ошибок OCR в отчёт.
    - Добавить опциональные `DVCLiveSink` и `AlertSink` (уведомление при `RED_*`, `NaN` или `SIGTERM` на Spot VM Vertex AI).

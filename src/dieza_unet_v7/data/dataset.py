@@ -590,6 +590,7 @@ class ChoralOmrDataset(Dataset):
             "has_geom_gt": bool(meta.get("has_geom_gt", True)),
             "text_boxes": torch.from_numpy(boxes.astype(np.float32)).reshape(-1, 4),
             "text_strings": strings,
+            "stratum": str(meta.get("stratum") or "unknown"),
         }
         if tile_conf is not None:
             item["confidence_weight"] = torch.from_numpy(tile_conf)
@@ -664,6 +665,7 @@ def choral_collate_fn(batch: Sequence[Mapping]) -> dict:
         "texts": flat_strings,
         "text_targets": targets_t,
         "text_target_lengths": lengths_t,
+        "strata": [str(item.get("stratum") or "unknown") for item in batch],
     }
     if confidence_weights is not None:
         collated["confidence_weight"] = confidence_weights

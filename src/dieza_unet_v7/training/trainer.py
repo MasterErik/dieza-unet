@@ -21,6 +21,12 @@ from torch.utils.data import DataLoader
 logger = logging.getLogger(__name__)
 
 from dieza_unet_v7.training.ema import ModelEMA
+from dieza_unet_v7.training.forecast import (
+    DEFAULT_TRAJECTORIES_PATH,
+    evaluate_run_forecast,
+    load_expected_trajectories,
+    resolve_phase_config,
+)
 from dieza_unet_v7.training.losses import DiezaMultiTaskLoss, ctc_greedy_decode
 from dieza_unet_v7.training.metrics import (
     GeometryAccumulator,
@@ -222,6 +228,8 @@ class DiezaTrainer:
         metrics_logger: MetricsLogger | None = None,
         enable_tensorboard: bool | None = None,
         step_log_every: int | None = None,
+        raw_val_every: int | None = None,
+        trajectories_path: str | Path | None = None,
         manifest_meta: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
@@ -297,6 +305,16 @@ class DiezaTrainer:
             1,
             int(step_log_every if step_log_every is not None else mon_cfg.get("step_log_every", 25)),
         )
+        raw_val_cfg = raw_val_every if raw_val_every is not None else mon_cfg.get("raw_val_every", 5)
+        self.raw_val_every = max(0, int(raw_val_cfg))
+        traj_src = trajectories_path if trajectories_path is not None else mon_cfg.get("trajectories_path")
+        self._trajectories: dict[str, Any] | None = None
+        traj_candidate = Path(traj_src) if traj_src is not None else DEFAULT_TRAJECTORIES_PATH
+        if traj_candidate.is_file():
+            try:
+                self._trajectories = load_expected_trajectories(traj_candidate)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("Failed to load trajectories config %s: %s", traj_candidate, exc)
         self.manifest_meta: dict[str, Any] = dict(manifest_meta) if manifest_meta is not None else {}
 
         self.start_epoch = 0
@@ -613,8 +631,14 @@ class DiezaTrainer:
         return {f"train_{k}": v / denom for k, v in running.items()}
 
     @torch.no_grad()
-    def validate(self, max_steps: int | None = None) -> dict[str, Any]:
-        eval_model = self.ema.module
+    def validate(
+        self,
+        max_steps: int | None = None,
+        *,
+        eval_module: nn.Module | None = None,
+    ) -> dict[str, Any]:
+        eval_model = eval_module if eval_module is not None else self.ema.module
+        was_training = bool(eval_model.training)
         eval_model.eval()
 
         iou_acc = IoUAccumulator(
@@ -623,6 +647,8 @@ class DiezaTrainer:
             track_v6_fold=True,
             track_overlap=self.multilabel,
         )
+        stratum_accs: dict[str, IoUAccumulator] = {}
+        stratum_counts: dict[str, int] = {}
         geom_acc = GeometryAccumulator()
         val_losses = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
         num_batches = 0
@@ -630,89 +656,123 @@ class DiezaTrainer:
         pred_texts: list[str] = []
         gt_texts: list[str] = []
 
-        for step_idx, raw_batch in enumerate(self.val_loader):
-            if max_steps is not None and step_idx >= max_steps:
-                break
+        try:
+            for step_idx, raw_batch in enumerate(self.val_loader):
+                if max_steps is not None and step_idx >= max_steps:
+                    break
 
-            batch = _move_batch_to_device(raw_batch, self.device)
-            boxes = _extract_boxes(batch)
-            with torch.amp.autocast(
-                device_type=self.device.type,
-                dtype=self.amp_dtype,
-                enabled=self.use_amp,
-            ):
-                # Chunk validation text RoIs when a batch exceeds max_text_rois_per_batch (U-17)
-                if (
-                    self._accepts_boxes
-                    and boxes is not None
-                    and self.max_text_rois_per_batch > 0
-                    and boxes.shape[0] > self.max_text_rois_per_batch
-                    and hasattr(eval_model, "vision")
-                    and getattr(eval_model, "text_head", None) is not None
+                batch = _move_batch_to_device(raw_batch, self.device)
+                boxes = _extract_boxes(batch)
+                with torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=self.amp_dtype,
+                    enabled=self.use_amp,
                 ):
-                    images = _extract_images(batch)
-                    outputs = eval_model.vision(images, return_f4=True)
-                    f4 = outputs["f4"]
-                    text_head = eval_model.text_head
-                    chunks_logits: list[torch.Tensor] = []
-                    chunks_lengths: list[torch.Tensor] = []
-                    step = self.max_text_rois_per_batch
-                    for s0 in range(0, boxes.shape[0], step):
-                        sub_boxes = boxes[s0 : s0 + step]
-                        if hasattr(text_head, "forward_with_lengths"):
-                            c_log, c_len, _ = text_head.forward_with_lengths(f4, sub_boxes)
-                            chunks_logits.append(c_log)
-                            chunks_lengths.append(c_len)
-                        else:
-                            c_log = text_head(f4, sub_boxes)
-                            chunks_logits.append(c_log)
-                            chunks_lengths.append(
-                                torch.full((c_log.shape[0],), c_log.shape[1], dtype=torch.long, device=c_log.device)
+                    # Chunk validation text RoIs when a batch exceeds max_text_rois_per_batch (U-17)
+                    if (
+                        self._accepts_boxes
+                        and boxes is not None
+                        and self.max_text_rois_per_batch > 0
+                        and boxes.shape[0] > self.max_text_rois_per_batch
+                        and hasattr(eval_model, "vision")
+                        and getattr(eval_model, "text_head", None) is not None
+                    ):
+                        images = _extract_images(batch)
+                        outputs = eval_model.vision(images, return_f4=True)
+                        f4 = outputs["f4"]
+                        text_head = eval_model.text_head
+                        chunks_logits: list[torch.Tensor] = []
+                        chunks_lengths: list[torch.Tensor] = []
+                        step = self.max_text_rois_per_batch
+                        for s0 in range(0, boxes.shape[0], step):
+                            sub_boxes = boxes[s0 : s0 + step]
+                            if hasattr(text_head, "forward_with_lengths"):
+                                c_log, c_len, _ = text_head.forward_with_lengths(f4, sub_boxes)
+                                chunks_logits.append(c_log)
+                                chunks_lengths.append(c_len)
+                            else:
+                                c_log = text_head(f4, sub_boxes)
+                                chunks_logits.append(c_log)
+                                chunks_lengths.append(
+                                    torch.full(
+                                        (c_log.shape[0],),
+                                        c_log.shape[1],
+                                        dtype=torch.long,
+                                        device=c_log.device,
+                                    )
+                                )
+                        max_t = max(c.shape[1] for c in chunks_logits)
+                        padded = [
+                            torch.nn.functional.pad(c, (0, 0, 0, max_t - c.shape[1]))
+                            if c.shape[1] < max_t
+                            else c
+                            for c in chunks_logits
+                        ]
+                        outputs["char_logits"] = torch.cat(padded, dim=0)
+                        outputs["text_input_lengths"] = torch.cat(chunks_lengths, dim=0)
+                    else:
+                        outputs = self._forward_model(eval_model, batch)
+                    loss_dict = self.criterion(outputs, batch)
+
+                for k in val_losses:
+                    val_losses[k] += float(loss_dict[k].detach().item())
+                num_batches += 1
+
+                logits = outputs["logits"]
+                masks = _extract_mask(batch)
+                preds = torch.sigmoid(logits) if self.multilabel else logits
+                iou_acc.update(preds, masks)
+
+                raw_strata = batch.get("strata")
+                if (
+                    isinstance(raw_strata, (list, tuple))
+                    and len(raw_strata) == int(preds.shape[0])
+                ):
+                    by_st: dict[str, list[int]] = {}
+                    for b_i, st_raw in enumerate(raw_strata):
+                        st = str(st_raw or "").strip().lower()
+                        if not st or st in ("unknown", "none"):
+                            continue
+                        by_st.setdefault(st, []).append(b_i)
+                    for st, idxs in by_st.items():
+                        acc_st = stratum_accs.get(st)
+                        if acc_st is None:
+                            acc_st = IoUAccumulator(
+                                num_classes=self.num_classes,
+                                multilabel=self.multilabel,
+                                track_v6_fold=False,
+                                track_overlap=False,
                             )
-                    max_t = max(c.shape[1] for c in chunks_logits)
-                    padded = [
-                        torch.nn.functional.pad(c, (0, 0, 0, max_t - c.shape[1]))
-                        if c.shape[1] < max_t
-                        else c
-                        for c in chunks_logits
-                    ]
-                    outputs["char_logits"] = torch.cat(padded, dim=0)
-                    outputs["text_input_lengths"] = torch.cat(chunks_lengths, dim=0)
-                else:
-                    outputs = self._forward_model(eval_model, batch)
-                loss_dict = self.criterion(outputs, batch)
+                            stratum_accs[st] = acc_st
+                        idx_t = torch.tensor(idxs, dtype=torch.long, device=preds.device)
+                        acc_st.update(preds.index_select(0, idx_t), masks.index_select(0, idx_t))
+                        stratum_counts[st] = stratum_counts.get(st, 0) + len(idxs)
 
-            for k in val_losses:
-                val_losses[k] += float(loss_dict[k].detach().item())
-            num_batches += 1
+                if "geom" in outputs and batch.get("geom") is not None and outputs["geom"].shape[1] == 8:
+                    geom_acc.update(
+                        outputs["geom"],
+                        batch["geom"],
+                        geom_mask=batch.get("geom_mask"),
+                        has_geom_gt=batch.get("has_geom_gt"),
+                    )
 
-            logits = outputs["logits"]
-            masks = _extract_mask(batch)
-            preds = torch.sigmoid(logits) if self.multilabel else logits
-            iou_acc.update(preds, masks)
-
-            if "geom" in outputs and batch.get("geom") is not None and outputs["geom"].shape[1] == 8:
-                geom_acc.update(
-                    outputs["geom"],
-                    batch["geom"],
-                    geom_mask=batch.get("geom_mask"),
-                    has_geom_gt=batch.get("has_geom_gt"),
-                )
-
-            batch_texts = _extract_texts(batch)
-            if (
-                "char_logits" in outputs
-                and outputs["char_logits"].numel() > 0
-                and batch_texts is not None
-                and len(batch_texts) > 0
-            ):
-                decoded = ctc_greedy_decode(
-                    outputs["char_logits"],
-                    input_lengths=outputs.get("text_input_lengths"),
-                )
-                n_cmp = min(len(decoded), len(batch_texts))
-                pred_texts.extend(decoded[:n_cmp])
-                gt_texts.extend(batch_texts[:n_cmp])
+                batch_texts = _extract_texts(batch)
+                if (
+                    "char_logits" in outputs
+                    and outputs["char_logits"].numel() > 0
+                    and batch_texts is not None
+                    and len(batch_texts) > 0
+                ):
+                    decoded = ctc_greedy_decode(
+                        outputs["char_logits"],
+                        input_lengths=outputs.get("text_input_lengths"),
+                    )
+                    n_cmp = min(len(decoded), len(batch_texts))
+                    pred_texts.extend(decoded[:n_cmp])
+                    gt_texts.extend(batch_texts[:n_cmp])
+        finally:
+            if was_training:
+                eval_model.train()
 
         class_ious = iou_acc.compute()
         miou_rare = compute_rare_miou(class_ious)
@@ -721,6 +781,18 @@ class DiezaTrainer:
         miou_v6_all23 = compute_v6_all23_miou(v6_fold_ious if v6_fold_ious else class_ious)
         miou_v7_extra8 = compute_v7_extra8_miou(class_ious)
         overlap_pixel_f1 = iou_acc.compute_overlap_f1()
+
+        per_stratum_miou_rare: dict[str, float] | None = None
+        per_stratum_raw: dict[str, dict[str, dict[str, int]]] | None = None
+        if stratum_accs:
+            per_stratum_miou_rare = {
+                st: round(compute_rare_miou(acc.compute()), 6)
+                for st, acc in sorted(stratum_accs.items())
+            }
+            per_stratum_raw = {
+                st: acc.compute_raw_counts()
+                for st, acc in sorted(stratum_accs.items())
+            }
 
         cer: float | None = None
         wer: float | None = None
@@ -744,6 +816,7 @@ class DiezaTrainer:
             "per_class": iou_acc.compute_raw_counts(),
             "v6_fold_per_class": iou_acc.compute_v6_fold_raw_counts(),
             "overlap": iou_acc.compute_overlap_raw_counts(),
+            "per_stratum": per_stratum_raw,
             "geom": geom_acc.compute_raw_counts() if geom_acc.has_samples else None,
             "ocr": ocr_raw,
         }
@@ -758,6 +831,8 @@ class DiezaTrainer:
             "miou_v6_all23": miou_v6_all23,
             "miou_v7_extra8": miou_v7_extra8,
             "overlap_pixel_f1": overlap_pixel_f1,
+            "per_stratum_miou_rare": per_stratum_miou_rare,
+            "per_stratum_counts": dict(sorted(stratum_counts.items())) if stratum_counts else None,
             "class_ious": class_ious,
             "per_class_metrics": iou_acc.compute_per_class_metrics(),
             "raw_stats": raw_stats,
@@ -928,6 +1003,17 @@ class DiezaTrainer:
     def _write_run_manifest(self) -> dict[str, Any]:
         precision_label = str(self.amp_dtype).replace("torch.", "") if self.use_amp else "float32"
         existing = self.metrics_logger.load_existing_manifest()
+        extra_meta = dict(self.manifest_meta)
+        extra_meta.setdefault(
+            "num_params",
+            int(sum(p.numel() for p in self.model.parameters())),
+        )
+        ds = getattr(self.train_loader, "dataset", None)
+        if ds is not None and "num_train_samples" not in extra_meta:
+            try:
+                extra_meta["num_train_samples"] = len(ds)
+            except TypeError:
+                pass
         manifest = build_run_manifest(
             cfg=self.cfg,
             out_dir=self.out_dir,
@@ -936,7 +1022,7 @@ class DiezaTrainer:
             init_mode=self._init_mode,
             init_source_path=self._init_source_path,
             transfer_ratio=self._transfer_ratio,
-            extra_meta=self.manifest_meta,
+            extra_meta=extra_meta,
             existing_manifest=existing,
         )
         self.metrics_logger.log_manifest(manifest)
@@ -951,7 +1037,23 @@ class DiezaTrainer:
     ) -> dict[str, Any]:
         total_epochs = self.epochs if epochs is None else int(epochs)
         history_path = self.out_dir / "history.jsonl"
-        self._write_run_manifest()
+        manifest = self._write_run_manifest()
+        _resolved_phase, phase_cfg = resolve_phase_config(manifest.get("phase"), self._trajectories)
+        thr_cfg = self._trajectories.get("thresholds") if self._trajectories else None
+
+        # On resumed runs, preload prior epochs.jsonl records so online forecasting keeps full history
+        epochs_jsonl_path = self.out_dir / "epochs.jsonl"
+        if self.start_epoch > 0 and not self.epoch_records and epochs_jsonl_path.is_file():
+            try:
+                for line in epochs_jsonl_path.read_text(encoding="utf-8").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    rec_obj = json.loads(s)
+                    if isinstance(rec_obj, dict) and int(rec_obj.get("epoch", -1)) < self.start_epoch:
+                        self.epoch_records.append(rec_obj)
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
 
         for epoch in range(self.start_epoch, total_epochs):
             if self._stop_requested:
@@ -978,6 +1080,13 @@ class DiezaTrainer:
                 break
 
             val_metrics = self.validate(max_steps=max_val_steps)
+            raw_score: float | None = None
+            ema_vs_raw_gap: float | None = None
+            if self.raw_val_every > 0 and ((epoch + 1) % self.raw_val_every == 0):
+                raw_val = self.validate(max_steps=max_val_steps, eval_module=self.model)
+                raw_score = float(raw_val["score"])
+                ema_vs_raw_gap = round(float(val_metrics["score"]) - raw_score, 6)
+
             self.scheduler.step()
 
             elapsed = time.perf_counter() - t0
@@ -1009,9 +1118,12 @@ class DiezaTrainer:
                 "miou_v6_all23": val_metrics["miou_v6_all23"],
                 "miou_v7_extra8": val_metrics["miou_v7_extra8"],
                 "overlap_pixel_f1": val_metrics["overlap_pixel_f1"],
+                "per_stratum_miou_rare": val_metrics["per_stratum_miou_rare"],
                 "cer": val_metrics["cer"],
                 "wer": val_metrics["wer"],
                 "score": val_metrics["score"],
+                "raw_score": raw_score,
+                "ema_vs_raw_gap": ema_vs_raw_gap,
                 **geom_present,
             }
             if canary_info:
@@ -1041,6 +1153,8 @@ class DiezaTrainer:
                     "loss_geom": val_metrics["val_loss_geom"],
                     "loss_text": val_metrics["val_loss_text"],
                     "score": val_metrics["score"],
+                    "raw_score": raw_score,
+                    "ema_vs_raw_gap": ema_vs_raw_gap,
                 },
                 "anchor": {
                     "miou_v6_core5": val_metrics["miou_v6_core5"],
@@ -1050,6 +1164,8 @@ class DiezaTrainer:
                     "miou_rare": val_metrics["miou_rare"],
                     "miou_v7_extra8": val_metrics["miou_v7_extra8"],
                     "overlap_pixel_f1": val_metrics["overlap_pixel_f1"],
+                    "per_stratum_miou_rare": val_metrics["per_stratum_miou_rare"],
+                    "per_stratum_counts": val_metrics["per_stratum_counts"],
                     "oracle_cer": val_metrics["cer"],
                     "oracle_wer": val_metrics["wer"],
                     **geom_present,
@@ -1059,6 +1175,19 @@ class DiezaTrainer:
                 "canary": canary_info,
             }
             self.epoch_records.append(epoch_record)
+            forecast_info: dict[str, Any] | None = None
+            if phase_cfg is not None:
+                forecast_info = evaluate_run_forecast(
+                    self.epoch_records,
+                    phase_cfg,
+                    thresholds=thr_cfg,
+                    total_epochs=total_epochs,
+                    is_transfer=(self._init_mode == "init_from"),
+                    include_curves=False,
+                )
+            epoch_record["forecast"] = forecast_info
+            if forecast_info is not None:
+                record["forecast_status"] = forecast_info["status"]
             self.metrics_logger.log_epoch(epoch_record)
             self.metrics_logger.flush()
 
@@ -1080,12 +1209,19 @@ class DiezaTrainer:
                 self.checkpoint_callback(last_path, is_best, epoch, record)
 
             cer_part = f" cer={record['cer']:.4f}" if record["cer"] is not None else ""
+            raw_part = f" ema_gap={ema_vs_raw_gap:+.4f}" if ema_vs_raw_gap is not None else ""
+            fc_part = (
+                f" [{forecast_info['status']} z={forecast_info['z_score']:+.2f} "
+                f"P={forecast_info['gate_reach_prob']:.2f}]"
+                if forecast_info is not None
+                else ""
+            )
             best_mark = " *BEST*" if is_best else ""
             print(
                 f"[epoch {epoch + 1:03d}/{total_epochs:03d}] lr={lr_now:.2e} "
                 f"train_loss={record['train_loss']:.4f} val_loss={record['val_loss']:.4f} "
-                f"miou_rare={record['miou_rare']:.4f} v6_core5={record['miou_v6_core5']:.4f}{cer_part} "
-                f"score={record['score']:.4f} ({elapsed:.1f}s){best_mark}",
+                f"miou_rare={record['miou_rare']:.4f} v6_core5={record['miou_v6_core5']:.4f}{cer_part}{raw_part} "
+                f"score={record['score']:.4f}{fc_part} ({elapsed:.1f}s){best_mark}",
                 flush=True,
             )
 
