@@ -38,7 +38,7 @@ if str(_SRC_DIR) not in sys.path:
 from dieza_unet_v7.constants import GEOM_CHANNELS, V7_CLASSES
 from dieza_unet_v7.launch import GCSCheckpointSyncer
 from dieza_unet_v7.models import build_model_from_config, load_config
-from dieza_unet_v7.training import DiezaTrainer, ctc_greedy_decode
+from dieza_unet_v7.training import DiezaTrainer, compute_dataset_fingerprint, ctc_greedy_decode
 from dieza_unet_v7.training.self_train import MixedSyntheticRealDataset
 
 logger = logging.getLogger(__name__)
@@ -706,6 +706,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Export EMA best.pt to ONNX opset 17 with ORT parity check after training",
     )
+    parser.add_argument(
+        "--change-tag",
+        type=str,
+        default=None,
+        help="Short changepoint tag stored in run_manifest.json (e.g. switch-sigmoid-32)",
+    )
+    parser.add_argument(
+        "--change-category",
+        type=str,
+        default=None,
+        help="Optional change category (baseline|data|architecture|loss|head|hyperparams|metric_formula|postprocess)",
+    )
+    parser.add_argument(
+        "--notes",
+        type=str,
+        default=None,
+        help="Optional free-form run notes recorded in run_manifest.json",
+    )
+    parser.add_argument(
+        "--step-log-every",
+        type=int,
+        default=None,
+        help="Emit intra-epoch optimization telemetry to steps.jsonl every N optimizer steps (default: 25)",
+    )
+    parser.add_argument(
+        "--no-tensorboard",
+        action="store_true",
+        help="Disable TensorBoardSink even if tensorboard is installed",
+    )
     return parser.parse_args(argv)
 
 
@@ -737,10 +766,17 @@ def main(argv: list[str] | None = None) -> int:
 
     def _ckpt_callback(last_path: Path, is_best: bool, epoch: int, record: dict[str, Any]) -> None:
         if syncer is not None:
+            out_root = Path(args.out_dir)
             syncer.sync_checkpoint_async(
                 last_path,
                 is_best=is_best,
-                history_path=Path(args.out_dir) / "history.jsonl",
+                history_path=out_root / "history.jsonl",
+                extra_files=(
+                    out_root / "run_manifest.json",
+                    out_root / "epochs.jsonl",
+                    out_root / "steps.jsonl",
+                ),
+                extra_dirs=((out_root / "tb", "tb"),),
             )
 
     canary_cb = (
@@ -748,6 +784,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.holdout_scans_dir is not None and args.holdout_scans_dir.exists()
         else None
     )
+
+    manifest_meta: dict[str, Any] = {
+        "config_path": str(args.config),
+        "dataset_fingerprint": (
+            "smoke_synthetic"
+            if args.smoke_synthetic
+            else compute_dataset_fingerprint(args.train_dir)
+        ),
+        "val_fingerprint": (
+            "smoke_synthetic"
+            if args.smoke_synthetic
+            else compute_dataset_fingerprint(args.val_dir)
+        ),
+        "change_tag": args.change_tag,
+        "change_category": args.change_category,
+        "notes": args.notes,
+    }
 
     model = build_model_from_config(cfg)
     trainer = DiezaTrainer(
@@ -762,6 +815,9 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_callback=_ckpt_callback if syncer is not None else None,
         canary_callback=canary_cb,
         mid_epoch_ckpt_every=args.mid_epoch_ckpt_every,
+        enable_tensorboard=not args.no_tensorboard,
+        step_log_every=args.step_log_every,
+        manifest_meta=manifest_meta,
     )
 
     # Register SIGTERM/SIGINT handler for Spot preemption safety (<30s grace period, U-19)
@@ -807,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
             max_val_steps=args.smoke_steps,
         )
     finally:
+        trainer.close()
         if syncer is not None:
             syncer.close(timeout_sec=25.0)
 

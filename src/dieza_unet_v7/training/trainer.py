@@ -23,11 +23,23 @@ logger = logging.getLogger(__name__)
 from dieza_unet_v7.training.ema import ModelEMA
 from dieza_unet_v7.training.losses import DiezaMultiTaskLoss, ctc_greedy_decode
 from dieza_unet_v7.training.metrics import (
+    GeometryAccumulator,
     IoUAccumulator,
     composite_checkpoint_score,
     compute_cer_wer,
     compute_rare_miou,
-    evaluate_geometry_predictions,
+    compute_v6_all23_miou,
+    compute_v6_core5_miou,
+    compute_v7_extra8_miou,
+)
+from dieza_unet_v7.training.monitoring import (
+    LOG_SCHEMA_VERSION,
+    METRIC_SCHEMA_VERSION,
+    MetricsLogger,
+    build_run_manifest,
+    compute_ema_param_delta,
+    compute_grad_norms_by_group,
+    get_peak_vram_gb,
 )
 
 # Priority glyphs for quota-based RoI subsampling when a batch exceeds max_text_rois_per_batch (U-17)
@@ -207,6 +219,10 @@ class DiezaTrainer:
         checkpoint_callback: Callable[[Path, bool, int, dict[str, Any]], None] | None = None,
         canary_callback: Callable[[nn.Module, int, Path, dict[str, Any]], dict[str, Any] | None] | None = None,
         mid_epoch_ckpt_every: int = 0,
+        metrics_logger: MetricsLogger | None = None,
+        enable_tensorboard: bool | None = None,
+        step_log_every: int | None = None,
+        manifest_meta: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.train_loader = train_loader
@@ -227,6 +243,7 @@ class DiezaTrainer:
 
         model_cfg = cfg.get("model", {})
         train_cfg = cfg.get("train", {})
+        mon_cfg = cfg.get("monitoring", {}) if isinstance(cfg.get("monitoring"), dict) else {}
 
         self.num_classes = int(model_cfg.get("num_classes", 24))
         self.multilabel = str(model_cfg.get("activation", "softmax")).lower() == "sigmoid"
@@ -266,14 +283,39 @@ class DiezaTrainer:
         ema_decay = float(train_cfg.get("ema_decay", 0.999))
         self.ema = ModelEMA(self.model, decay=ema_decay, device=self.device)
 
+        tb_enabled = (
+            bool(enable_tensorboard)
+            if enable_tensorboard is not None
+            else bool(mon_cfg.get("tensorboard", True))
+        )
+        self.metrics_logger = (
+            metrics_logger
+            if metrics_logger is not None
+            else MetricsLogger.create_default(self.out_dir, enable_tensorboard=tb_enabled)
+        )
+        self.step_log_every = max(
+            1,
+            int(step_log_every if step_log_every is not None else mon_cfg.get("step_log_every", 25)),
+        )
+        self.manifest_meta: dict[str, Any] = dict(manifest_meta) if manifest_meta is not None else {}
+
         self.start_epoch = 0
         self.global_step = 0
         self.best_score = float("-inf")
+        self._cum_train_sec = 0.0
+        self._init_mode = "scratch"
+        self._init_source_path: str | None = None
+        self._transfer_ratio: float | None = None
         self.history: list[dict[str, Any]] = []
+        self.epoch_records: list[dict[str, Any]] = []
 
     def request_stop(self) -> None:
         """Signal the trainer to stop cleanly at the next safe checkpoint boundary (SIGTERM, U-19)."""
         self._stop_requested = True
+
+    def close(self) -> None:
+        """Flush and close all attached monitoring sinks."""
+        self.metrics_logger.close()
 
     def _prepare_train_text_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Apply quota-based max_text_rois_per_batch subsampling during training to prevent OOM (U-17)."""
@@ -317,19 +359,83 @@ class DiezaTrainer:
             return out
         return {"logits": out}
 
-    def _optimizer_step(self) -> None:
+    def _optimizer_step(self) -> dict[str, Any]:
         if self.use_scaler:
             self.scaler.unscale_(self.optimizer)
-        if self.max_grad_norm > 0:
+
+        grad_norms, has_nonfinite = compute_grad_norms_by_group(self.model)
+        clipped = bool(
+            not has_nonfinite
+            and self.max_grad_norm > 0
+            and grad_norms.get("total", 0.0) > self.max_grad_norm
+        )
+
+        if not has_nonfinite and self.max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+
+        step_skipped = False
         if self.use_scaler:
+            scale_before = float(self.scaler.get_scale())
             self.scaler.step(self.optimizer)
             self.scaler.update()
+            scale_after = float(self.scaler.get_scale())
+            step_skipped = has_nonfinite or (scale_after < scale_before)
+        elif has_nonfinite:
+            step_skipped = True
         else:
             self.optimizer.step()
+
         self.optimizer.zero_grad(set_to_none=True)
-        self.ema.update(self.model)
+        if not step_skipped:
+            self.ema.update(self.model)
         self.global_step += 1
+        return {
+            "grad_norms": grad_norms,
+            "clipped": clipped,
+            "nan_skipped": int(step_skipped),
+        }
+
+    def _emit_step_telemetry(
+        self,
+        *,
+        epoch: int,
+        win_steps: int,
+        win_micro: int,
+        win_loss_total: float,
+        win_weighted: dict[str, float],
+        win_grad_sum: dict[str, float],
+        win_clipped: int,
+        win_nan_skipped: int,
+        win_data_wait_sec: float,
+        win_compute_sec: float,
+    ) -> None:
+        if win_steps <= 0:
+            return
+        w_denom = sum(win_weighted.values())
+        if w_denom > 0.0:
+            loss_share = {k: round(v / w_denom, 4) for k, v in win_weighted.items()}
+        else:
+            loss_share = {k: 0.0 for k in win_weighted}
+        grad_avg = {k: round(v / win_steps, 6) for k, v in win_grad_sum.items()}
+        total_sec = win_data_wait_sec + win_compute_sec
+        data_wait_ratio = round(win_data_wait_sec / total_sec, 4) if total_sec > 0.0 else 0.0
+        step_time_ms = round((total_sec / win_steps) * 1000.0, 2)
+        step_record = {
+            "schema_version": LOG_SCHEMA_VERSION,
+            "epoch": int(epoch),
+            "global_step": int(self.global_step),
+            "lr": float(self.optimizer.param_groups[0]["lr"]),
+            "loss": round(win_loss_total / max(1, win_micro), 6),
+            "loss_share": loss_share,
+            "grad_norm": grad_avg,
+            "grad_clip_rate": round(win_clipped / win_steps, 4),
+            "nan_skipped": int(win_nan_skipped),
+            "ema_param_delta": round(compute_ema_param_delta(self.model, self.ema.module), 6),
+            "step_time_ms": step_time_ms,
+            "data_wait_ratio": data_wait_ratio,
+            "vram_peak_gb": get_peak_vram_gb(self.device),
+        }
+        self.metrics_logger.log_step(step_record)
 
     def train_epoch(self, epoch: int, max_steps: int | None = None) -> dict[str, float]:
         self.model.train()
@@ -338,6 +444,43 @@ class DiezaTrainer:
         running = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
         num_batches = 0
         pending_accum = 0
+
+        # Intra-epoch telemetry window (flushed every self.step_log_every optimizer steps)
+        win_steps = 0
+        win_micro = 0
+        win_loss_total = 0.0
+        win_weighted = {"omr": 0.0, "ds": 0.0, "geom": 0.0, "text": 0.0}
+        win_grad_sum: dict[str, float] = {}
+        win_clipped = 0
+        win_nan_skipped = 0
+        win_data_wait_sec = 0.0
+        win_compute_sec = 0.0
+
+        geom_w = float(getattr(self.criterion, "geom_loss_weight", 0.0))
+        text_w = float(getattr(self.criterion, "text_loss_weight", 0.0))
+
+        def _reset_window() -> None:
+            nonlocal win_steps, win_micro, win_loss_total, win_clipped, win_nan_skipped
+            nonlocal win_data_wait_sec, win_compute_sec
+            win_steps = 0
+            win_micro = 0
+            win_loss_total = 0.0
+            for key in win_weighted:
+                win_weighted[key] = 0.0
+            win_grad_sum.clear()
+            win_clipped = 0
+            win_nan_skipped = 0
+            win_data_wait_sec = 0.0
+            win_compute_sec = 0.0
+
+        def _record_opt_step(opt_info: dict[str, Any]) -> None:
+            nonlocal win_steps, win_clipped, win_nan_skipped
+            win_steps += 1
+            if opt_info["clipped"]:
+                win_clipped += 1
+            win_nan_skipped += int(opt_info["nan_skipped"])
+            for g_key, g_val in opt_info["grad_norms"].items():
+                win_grad_sum[g_key] = win_grad_sum.get(g_key, 0.0) + float(g_val)
 
         try:
             total_steps = len(self.train_loader)
@@ -348,11 +491,21 @@ class DiezaTrainer:
         log_every = max(1, min(25, total_steps // 4)) if total_steps > 0 else 25
         t_epoch = time.perf_counter()
 
-        for step_idx, raw_batch in enumerate(self.train_loader):
+        train_iter = iter(self.train_loader)
+        step_idx = 0
+        while True:
             if self._stop_requested:
                 break
             if max_steps is not None and step_idx >= max_steps:
                 break
+
+            t_wait0 = time.perf_counter()
+            try:
+                raw_batch = next(train_iter)
+            except StopIteration:
+                break
+            t_comp0 = time.perf_counter()
+            win_data_wait_sec += t_comp0 - t_wait0
 
             batch = _move_batch_to_device(raw_batch, self.device)
             batch = self._prepare_train_text_batch(batch)
@@ -372,16 +525,51 @@ class DiezaTrainer:
 
             pending_accum += 1
             num_batches += 1
-            for k in running:
-                running[k] += float(loss_dict[k].detach().item())
+            step_idx += 1
+
+            l_total = float(loss_dict["loss"].detach().item())
+            l_omr = float(loss_dict["loss_omr"].detach().item())
+            l_ds = float(loss_dict["loss_ds"].detach().item())
+            l_geom = float(loss_dict["loss_geom"].detach().item())
+            l_text = float(loss_dict["loss_text"].detach().item())
+
+            running["loss"] += l_total
+            running["loss_omr"] += l_omr
+            running["loss_ds"] += l_ds
+            running["loss_geom"] += l_geom
+            running["loss_text"] += l_text
+
+            win_micro += 1
+            win_loss_total += l_total
+            win_weighted["omr"] += l_omr
+            win_weighted["ds"] += l_ds
+            win_weighted["geom"] += geom_w * l_geom
+            win_weighted["text"] += text_w * l_text
 
             if pending_accum >= self.grad_accum:
-                self._optimizer_step()
+                opt_info = self._optimizer_step()
                 pending_accum = 0
+                win_compute_sec += time.perf_counter() - t_comp0
+                _record_opt_step(opt_info)
+                if self.global_step % self.step_log_every == 0:
+                    self._emit_step_telemetry(
+                        epoch=epoch,
+                        win_steps=win_steps,
+                        win_micro=win_micro,
+                        win_loss_total=win_loss_total,
+                        win_weighted=win_weighted,
+                        win_grad_sum=win_grad_sum,
+                        win_clipped=win_clipped,
+                        win_nan_skipped=win_nan_skipped,
+                        win_data_wait_sec=win_data_wait_sec,
+                        win_compute_sec=win_compute_sec,
+                    )
+                    _reset_window()
                 if (
                     self.mid_epoch_ckpt_every > 0
                     and self.global_step % self.mid_epoch_ckpt_every == 0
                 ):
+                    self.metrics_logger.flush()
                     ckpt_path = self.save_checkpoint(
                         self.out_dir / "last.pt",
                         epoch=epoch - 1,
@@ -389,6 +577,8 @@ class DiezaTrainer:
                     )
                     if self.checkpoint_callback is not None:
                         self.checkpoint_callback(ckpt_path, False, epoch - 1, {"mid_epoch": epoch})
+            else:
+                win_compute_sec += time.perf_counter() - t_comp0
 
             if num_batches % log_every == 0 or (total_steps > 0 and num_batches == total_steps):
                 avg_loss = running["loss"] / num_batches
@@ -400,7 +590,24 @@ class DiezaTrainer:
                 )
 
         if pending_accum > 0:
-            self._optimizer_step()
+            t_tail = time.perf_counter()
+            opt_info = self._optimizer_step()
+            win_compute_sec += time.perf_counter() - t_tail
+            _record_opt_step(opt_info)
+
+        if win_steps > 0:
+            self._emit_step_telemetry(
+                epoch=epoch,
+                win_steps=win_steps,
+                win_micro=win_micro,
+                win_loss_total=win_loss_total,
+                win_weighted=win_weighted,
+                win_grad_sum=win_grad_sum,
+                win_clipped=win_clipped,
+                win_nan_skipped=win_nan_skipped,
+                win_data_wait_sec=win_data_wait_sec,
+                win_compute_sec=win_compute_sec,
+            )
 
         denom = max(1, num_batches)
         return {f"train_{k}": v / denom for k, v in running.items()}
@@ -410,13 +617,18 @@ class DiezaTrainer:
         eval_model = self.ema.module
         eval_model.eval()
 
-        iou_acc = IoUAccumulator(num_classes=self.num_classes, multilabel=self.multilabel)
+        iou_acc = IoUAccumulator(
+            num_classes=self.num_classes,
+            multilabel=self.multilabel,
+            track_v6_fold=True,
+            track_overlap=self.multilabel,
+        )
+        geom_acc = GeometryAccumulator()
         val_losses = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
         num_batches = 0
 
         pred_texts: list[str] = []
         gt_texts: list[str] = []
-        geom_stats_list: list[dict[str, float]] = []
 
         for step_idx, raw_batch in enumerate(self.val_loader):
             if max_steps is not None and step_idx >= max_steps:
@@ -480,14 +692,12 @@ class DiezaTrainer:
             iou_acc.update(preds, masks)
 
             if "geom" in outputs and batch.get("geom") is not None and outputs["geom"].shape[1] == 8:
-                gm = evaluate_geometry_predictions(
+                geom_acc.update(
                     outputs["geom"],
                     batch["geom"],
                     geom_mask=batch.get("geom_mask"),
                     has_geom_gt=batch.get("has_geom_gt"),
                 )
-                if gm:
-                    geom_stats_list.append(gm)
 
             batch_texts = _extract_texts(batch)
             if (
@@ -506,22 +716,37 @@ class DiezaTrainer:
 
         class_ious = iou_acc.compute()
         miou_rare = compute_rare_miou(class_ious)
+        v6_fold_ious = iou_acc.compute_v6_fold_ious()
+        miou_v6_core5 = compute_v6_core5_miou(v6_fold_ious if v6_fold_ious else class_ious)
+        miou_v6_all23 = compute_v6_all23_miou(v6_fold_ious if v6_fold_ious else class_ious)
+        miou_v7_extra8 = compute_v7_extra8_miou(class_ious)
+        overlap_pixel_f1 = iou_acc.compute_overlap_f1()
 
         cer: float | None = None
         wer: float | None = None
+        ocr_raw: dict[str, int] | None = None
         if gt_texts:
-            ocr_metrics = compute_cer_wer(pred_texts, gt_texts)
-            cer = ocr_metrics["cer"]
-            wer = ocr_metrics["wer"]
+            ocr_metrics = compute_cer_wer(pred_texts, gt_texts, return_counts=True)
+            cer = float(ocr_metrics["cer"])
+            wer = float(ocr_metrics["wer"])
+            ocr_raw = {
+                "char_edits": int(ocr_metrics["char_edits"]),
+                "total_chars": int(ocr_metrics["total_chars"]),
+                "word_edits": int(ocr_metrics["word_edits"]),
+                "total_words": int(ocr_metrics["total_words"]),
+                "num_boxes": len(gt_texts),
+            }
 
         score = composite_checkpoint_score(miou_rare, cer)
         denom = max(1, num_batches)
-        geom_summary: dict[str, float] = {}
-        if geom_stats_list:
-            for key in ("geom_endpoint_f1", "geom_pair_f1", "geom_offset_mae_px", "geom_stem_miou"):
-                vals = [d[key] for d in geom_stats_list if key in d]
-                if vals:
-                    geom_summary[key] = float(sum(vals) / len(vals))
+        geom_summary = geom_acc.compute() if geom_acc.has_samples else {}
+        raw_stats = {
+            "per_class": iou_acc.compute_raw_counts(),
+            "v6_fold_per_class": iou_acc.compute_v6_fold_raw_counts(),
+            "overlap": iou_acc.compute_overlap_raw_counts(),
+            "geom": geom_acc.compute_raw_counts() if geom_acc.has_samples else None,
+            "ocr": ocr_raw,
+        }
         return {
             "val_loss": val_losses["loss"] / denom,
             "val_loss_omr": val_losses["loss_omr"] / denom,
@@ -529,7 +754,13 @@ class DiezaTrainer:
             "val_loss_geom": val_losses["loss_geom"] / denom,
             "val_loss_text": val_losses["loss_text"] / denom,
             "miou_rare": miou_rare,
+            "miou_v6_core5": miou_v6_core5,
+            "miou_v6_all23": miou_v6_all23,
+            "miou_v7_extra8": miou_v7_extra8,
+            "overlap_pixel_f1": overlap_pixel_f1,
             "class_ious": class_ious,
+            "per_class_metrics": iou_acc.compute_per_class_metrics(),
+            "raw_stats": raw_stats,
             "cer": cer,
             "wer": wer,
             "score": score,
@@ -543,6 +774,7 @@ class DiezaTrainer:
             "epoch": int(epoch),
             "global_step": int(self.global_step),
             "best_score": float(self.best_score),
+            "cum_train_sec": float(self._cum_train_sec),
             "model": self.model.state_dict(),
             "ema": self.ema.state_dict(),
             "optimizer": self.optimizer.state_dict(),
@@ -578,6 +810,9 @@ class DiezaTrainer:
         self.start_epoch = int(ckpt.get("epoch", -1)) + 1
         self.global_step = int(ckpt.get("global_step", 0))
         self.best_score = float(ckpt.get("best_score", float("-inf")))
+        self._cum_train_sec = float(ckpt.get("cum_train_sec", 0.0))
+        self._init_mode = "resume"
+        self._init_source_path = str(p)
         return ckpt
 
     def load_pretrained_weights(
@@ -668,8 +903,12 @@ class DiezaTrainer:
         self.start_epoch = 0
         self.global_step = 0
         self.best_score = float("-inf")
+        self._cum_train_sec = 0.0
 
         transfer_ratio = loaded_params / max(1, total_params)
+        self._init_mode = "init_from"
+        self._init_source_path = str(p)
+        self._transfer_ratio = float(transfer_ratio)
         if transfer_ratio < 0.10:
             logger.warning(
                 "Low pretrained transfer ratio %.2f%% from %s (likely width/depth mismatch, U-18)",
@@ -686,6 +925,24 @@ class DiezaTrainer:
             "transfer_ratio": float(transfer_ratio),
         }
 
+    def _write_run_manifest(self) -> dict[str, Any]:
+        precision_label = str(self.amp_dtype).replace("torch.", "") if self.use_amp else "float32"
+        existing = self.metrics_logger.load_existing_manifest()
+        manifest = build_run_manifest(
+            cfg=self.cfg,
+            out_dir=self.out_dir,
+            device=self.device,
+            precision=precision_label,
+            init_mode=self._init_mode,
+            init_source_path=self._init_source_path,
+            transfer_ratio=self._transfer_ratio,
+            extra_meta=self.manifest_meta,
+            existing_manifest=existing,
+        )
+        self.metrics_logger.log_manifest(manifest)
+        self.metrics_logger.flush()
+        return manifest
+
     def fit(
         self,
         epochs: int | None = None,
@@ -694,6 +951,7 @@ class DiezaTrainer:
     ) -> dict[str, Any]:
         total_epochs = self.epochs if epochs is None else int(epochs)
         history_path = self.out_dir / "history.jsonl"
+        self._write_run_manifest()
 
         for epoch in range(self.start_epoch, total_epochs):
             if self._stop_requested:
@@ -709,6 +967,7 @@ class DiezaTrainer:
             train_metrics = self.train_epoch(epoch, max_steps=max_train_steps)
             if self._stop_requested:
                 # Emergency checkpoint on SIGTERM mid-epoch: save epoch-1 so next resume doesn't skip this epoch
+                self.metrics_logger.flush()
                 last_path = self.save_checkpoint(
                     self.out_dir / "last.pt",
                     epoch=epoch - 1,
@@ -722,10 +981,23 @@ class DiezaTrainer:
             self.scheduler.step()
 
             elapsed = time.perf_counter() - t0
-            record = {
+            self._cum_train_sec += elapsed
+            gpu_hours_cum = round(self._cum_train_sec / 3600.0, 6)
+
+            geom_keys = ("geom_endpoint_f1", "geom_pair_f1", "geom_offset_mae_px", "geom_stem_miou")
+            geom_present = {k: val_metrics[k] for k in geom_keys if k in val_metrics}
+
+            canary_info: dict[str, Any] | None = None
+            if self.canary_callback is not None and ((epoch + 1) % self.visual_every == 0):
+                canary_info = self.canary_callback(self.ema.module, epoch, self.out_dir, val_metrics)
+
+            # Backward-compatible flat record for history.jsonl
+            record: dict[str, Any] = {
                 "epoch": epoch,
+                "global_step": self.global_step,
                 "lr": lr_now,
                 "elapsed_sec": round(elapsed, 3),
+                "gpu_hours_cum": gpu_hours_cum,
                 **train_metrics,
                 "val_loss": val_metrics["val_loss"],
                 "val_loss_omr": val_metrics["val_loss_omr"],
@@ -733,16 +1005,62 @@ class DiezaTrainer:
                 "val_loss_geom": val_metrics["val_loss_geom"],
                 "val_loss_text": val_metrics["val_loss_text"],
                 "miou_rare": val_metrics["miou_rare"],
+                "miou_v6_core5": val_metrics["miou_v6_core5"],
+                "miou_v6_all23": val_metrics["miou_v6_all23"],
+                "miou_v7_extra8": val_metrics["miou_v7_extra8"],
+                "overlap_pixel_f1": val_metrics["overlap_pixel_f1"],
                 "cer": val_metrics["cer"],
                 "wer": val_metrics["wer"],
                 "score": val_metrics["score"],
-                **{k: val_metrics[k] for k in ("geom_endpoint_f1", "geom_pair_f1", "geom_offset_mae_px", "geom_stem_miou") if k in val_metrics},
+                **geom_present,
             }
-            if self.canary_callback is not None and ((epoch + 1) % self.visual_every == 0):
-                canary_info = self.canary_callback(self.ema.module, epoch, self.out_dir, val_metrics)
-                if canary_info:
-                    record["canary"] = canary_info
+            if canary_info:
+                record["canary"] = canary_info
             self.history.append(record)
+
+            # Canonical structured epoch record for epochs.jsonl & TensorBoardSink (docs/MONITORING.md §3.4)
+            epoch_record: dict[str, Any] = {
+                "schema_version": LOG_SCHEMA_VERSION,
+                "metric_schema_version": METRIC_SCHEMA_VERSION,
+                "epoch": int(epoch),
+                "global_step": int(self.global_step),
+                "lr": lr_now,
+                "elapsed_sec": round(elapsed, 3),
+                "gpu_hours_cum": gpu_hours_cum,
+                "train": {
+                    "loss": train_metrics["train_loss"],
+                    "loss_omr": train_metrics["train_loss_omr"],
+                    "loss_ds": train_metrics["train_loss_ds"],
+                    "loss_geom": train_metrics["train_loss_geom"],
+                    "loss_text": train_metrics["train_loss_text"],
+                },
+                "val": {
+                    "loss": val_metrics["val_loss"],
+                    "loss_omr": val_metrics["val_loss_omr"],
+                    "loss_ds": val_metrics["val_loss_ds"],
+                    "loss_geom": val_metrics["val_loss_geom"],
+                    "loss_text": val_metrics["val_loss_text"],
+                    "score": val_metrics["score"],
+                },
+                "anchor": {
+                    "miou_v6_core5": val_metrics["miou_v6_core5"],
+                    "miou_v6_all23": val_metrics["miou_v6_all23"],
+                },
+                "phase_metrics": {
+                    "miou_rare": val_metrics["miou_rare"],
+                    "miou_v7_extra8": val_metrics["miou_v7_extra8"],
+                    "overlap_pixel_f1": val_metrics["overlap_pixel_f1"],
+                    "oracle_cer": val_metrics["cer"],
+                    "oracle_wer": val_metrics["wer"],
+                    **geom_present,
+                },
+                "class_ious": val_metrics["class_ious"],
+                "raw_stats": val_metrics["raw_stats"],
+                "canary": canary_info,
+            }
+            self.epoch_records.append(epoch_record)
+            self.metrics_logger.log_epoch(epoch_record)
+            self.metrics_logger.flush()
 
             is_best = val_metrics["score"] >= self.best_score
             if is_best:
@@ -766,7 +1084,7 @@ class DiezaTrainer:
             print(
                 f"[epoch {epoch + 1:03d}/{total_epochs:03d}] lr={lr_now:.2e} "
                 f"train_loss={record['train_loss']:.4f} val_loss={record['val_loss']:.4f} "
-                f"miou_rare={record['miou_rare']:.4f}{cer_part} "
+                f"miou_rare={record['miou_rare']:.4f} v6_core5={record['miou_v6_core5']:.4f}{cer_part} "
                 f"score={record['score']:.4f} ({elapsed:.1f}s){best_mark}",
                 flush=True,
             )
@@ -774,6 +1092,7 @@ class DiezaTrainer:
             if self.visual_callback is not None and ((epoch + 1) % self.visual_every == 0):
                 self.visual_callback(self.ema.module, epoch, self.out_dir, val_metrics)
 
+        self.metrics_logger.flush()
         return {
             "best_score": self.best_score,
             "epochs_completed": total_epochs,
@@ -782,4 +1101,7 @@ class DiezaTrainer:
             "history": self.history,
             "last_checkpoint": str(self.out_dir / "last.pt"),
             "best_checkpoint": str(self.out_dir / "best.pt"),
+            "manifest_path": str(self.out_dir / "run_manifest.json"),
+            "steps_log": str(self.out_dir / "steps.jsonl"),
+            "epochs_log": str(self.out_dir / "epochs.jsonl"),
         }

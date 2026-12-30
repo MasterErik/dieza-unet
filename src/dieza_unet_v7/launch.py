@@ -177,6 +177,7 @@ class GCSCheckpointSyncer:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcs-sync")
         self._pending: Future[None] | None = None
         self._last_error: Exception | None = None
+        self._stage_seq = 0
 
         if self.is_gcs:
             self.bucket_name, self.prefix = parse_gcs_uri(self.remote_uri)
@@ -286,31 +287,69 @@ class GCSCheckpointSyncer:
         *,
         is_best: bool = False,
         history_path: str | Path | None = None,
+        extra_files: Sequence[str | Path] | None = None,
+        extra_dirs: Sequence[tuple[str | Path, str]] | None = None,
     ) -> Future[None]:
-        """Snapshot local ``last.pt`` and asynchronously upload (+ server-side ``best.pt`` copy)."""
+        """Snapshot local ``last.pt`` + telemetry artifacts and asynchronously upload (+ server-side ``best.pt`` copy)."""
+        self._stage_seq += 1
+        seq = self._stage_seq
         src = Path(local_last_path)
-        # Stage a private copy so the next epoch cannot overwrite the file mid-upload
-        staged = src.with_name(src.name + ".upload_stage")
+        # Stage private copies with unique suffix so next-epoch writes cannot race with in-flight uploads
+        staged = src.with_name(f"{src.name}.upload_stage.{seq}")
         shutil.copy2(src, staged)
-        hist_staged: Path | None = None
+
+        staged_extras: list[tuple[Path, str]] = []
         if history_path is not None and Path(history_path).is_file():
             hist_src = Path(history_path)
-            hist_staged = hist_src.with_name(hist_src.name + ".upload_stage")
+            hist_staged = hist_src.with_name(f"{hist_src.name}.upload_stage.{seq}")
             shutil.copy2(hist_src, hist_staged)
+            staged_extras.append((hist_staged, "history.jsonl"))
+
+        seen_rels: set[str] = {rel for _, rel in staged_extras}
+        if extra_files is not None:
+            for item in extra_files:
+                fp = Path(item)
+                if not fp.is_file() or fp.name in seen_rels:
+                    continue
+                tmp_fp = fp.with_name(f"{fp.name}.upload_stage.{seq}")
+                shutil.copy2(fp, tmp_fp)
+                staged_extras.append((tmp_fp, fp.name))
+                seen_rels.add(fp.name)
+
+        if extra_dirs is not None:
+            for dir_path, remote_subdir in extra_dirs:
+                root = Path(dir_path)
+                if not root.is_dir():
+                    continue
+                sub = remote_subdir.strip("/")
+                for fp in sorted(root.rglob("*")):
+                    if not fp.is_file() or ".upload_stage." in fp.name:
+                        continue
+                    rel = f"{sub}/{fp.relative_to(root).as_posix()}" if sub else fp.relative_to(root).as_posix()
+                    if rel in seen_rels:
+                        continue
+                    tmp_fp = fp.with_name(f"{fp.name}.upload_stage.{seq}")
+                    try:
+                        shutil.copy2(fp, tmp_fp)
+                    except OSError:
+                        continue
+                    staged_extras.append((tmp_fp, rel))
+                    seen_rels.add(rel)
 
         def _worker() -> None:
             try:
                 self.upload_file(staged, rel_name="last.pt")
                 if is_best:
                     self.copy_remote("last.pt", "best.pt")
-                if hist_staged is not None and hist_staged.is_file():
-                    self.upload_file(hist_staged, rel_name="history.jsonl")
+                for tmp_fp, rel_name in staged_extras:
+                    if tmp_fp.is_file():
+                        self.upload_file(tmp_fp, rel_name=rel_name)
             except Exception as exc:
                 self._last_error = exc
                 print(f"[gcs-sync] WARNING: async checkpoint upload failed: {exc}", flush=True)
                 raise
             finally:
-                for tmp_f in (staged, hist_staged):
+                for tmp_f in (staged, *(p for p, _ in staged_extras)):
                     if tmp_f is not None and tmp_f.exists():
                         try:
                             tmp_f.unlink()

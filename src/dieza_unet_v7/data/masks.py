@@ -7,58 +7,18 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from dieza_unet_v7.constants import GEOM_CHANNELS, TARGET_INTERLINE, V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.constants import (
+    GEOM_CHANNELS,
+    TARGET_INTERLINE,
+    V6_CLASSES,
+    V6_PRIORITY_ORDER,
+    V7_CLASSES,
+    V7_TO_V6_FOLD,
+)
 
 NUM_V7_CLASSES = len(V7_CLASSES)  # 32
 NUM_V6_CLASSES = len(V6_CLASSES)  # 24
 NUM_GEOM_CHANNELS = len(GEOM_CHANNELS)  # 8
-
-# Lowest-to-highest priority order when projecting multi-label uint32 masks onto
-# single-label Phase 1 V6_CLASSES (0..23). Small/rare symbols sit at the end so they
-# win over background structures like Staff, Ledger, Barline, Stem.
-V6_PRIORITY_ORDER: tuple[int, ...] = (
-    23,  # Other
-    1,   # Staff
-    2,   # Ledger
-    17,  # Barline
-    7,   # Beam
-    6,   # Stem
-    22,  # Text
-    21,  # Timesig
-    15,  # ClefG
-    16,  # ClefF
-    19,  # KeySharp
-    20,  # KeyFlat
-    12,  # RestLong
-    13,  # RestQuarter
-    14,  # RestShort
-    5,   # HeadWhole
-    4,   # HeadHalf
-    3,   # HeadBlack
-    8,   # Flag
-    9,   # Sharp
-    10,  # Flat
-    11,  # Natural
-    18,  # Dot
-)
-
-_V7_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
-
-# Folding of v7-only classes 24..30 onto their V6 parent class for the 24-class
-# drop-in projection. Mirrors C:\go\dieza-omr\go\internal\ml\synthsvg.go, where
-# "dynam"/"mNum"/"reh" render as Text and slur/tie/hairpin/artic/fermata/C-clef
-# fall through to Other. Without this fold these pixels would become BG (0).
-# TextDiacritic (31) is intentionally not folded: it is stamped on top of text ink
-# that already carries the Text (22) bit.
-V7_TO_V6_FOLD: dict[int, int] = {
-    _V7_ID["Slur"]: _V7_ID["Other"],
-    _V7_ID["Tie"]: _V7_ID["Other"],
-    _V7_ID["Hairpin"]: _V7_ID["Other"],
-    _V7_ID["Dynamic"]: _V7_ID["Text"],
-    _V7_ID["Accent"]: _V7_ID["Other"],
-    _V7_ID["BarNumber"]: _V7_ID["Text"],
-    _V7_ID["ClefC"]: _V7_ID["Other"],
-}
 
 
 def encode_multilabel_u32(

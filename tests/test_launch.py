@@ -219,15 +219,34 @@ def test_gcs_checkpoint_syncer_async_and_server_side_best_copy(tmp_path):
     local_dir.mkdir()
     (local_dir / "last.pt").write_bytes(b"weights_epoch_1")
     (local_dir / "history.jsonl").write_text('{"epoch":0}\n', encoding="utf-8")
+    (local_dir / "run_manifest.json").write_text('{"run_id":"v75"}\n', encoding="utf-8")
+    (local_dir / "epochs.jsonl").write_text('{"epoch":0,"schema_version":1}\n', encoding="utf-8")
+    (local_dir / "steps.jsonl").write_text('{"global_step":1}\n', encoding="utf-8")
+    (local_dir / "tb").mkdir()
+    (local_dir / "tb" / "events.out.tfevents.1").write_bytes(b"tb_payload")
 
     syncer.sync_checkpoint_async(
-        local_dir / "last.pt", is_best=True, history_path=local_dir / "history.jsonl"
+        local_dir / "last.pt",
+        is_best=True,
+        history_path=local_dir / "history.jsonl",
+        extra_files=(
+            local_dir / "run_manifest.json",
+            local_dir / "epochs.jsonl",
+            local_dir / "steps.jsonl",
+        ),
+        extra_dirs=((local_dir / "tb", "tb"),),
     )
     assert syncer.flush(timeout_sec=10.0) is True
     assert stored["runs/v75/last.pt"] == b"weights_epoch_1"
     assert stored["runs/v75/best.pt"] == b"weights_epoch_1"
     assert copies == [("runs/v75/last.pt", "runs/v75/best.pt")]
     assert "runs/v75/history.jsonl" in stored
+    assert "runs/v75/run_manifest.json" in stored
+    assert "runs/v75/epochs.jsonl" in stored
+    assert "runs/v75/steps.jsonl" in stored
+    assert stored["runs/v75/tb/events.out.tfevents.1"] == b"tb_payload"
+    # Verify staged temp files were cleaned up locally
+    assert not list(local_dir.rglob("*.upload_stage.*"))
 
     restored = syncer.download_if_exists("last.pt", tmp_path / "restored" / "last.pt")
     assert restored is not None and restored.read_bytes() == b"weights_epoch_1"
