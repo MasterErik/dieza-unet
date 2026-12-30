@@ -36,8 +36,20 @@ def test_choral_alphabet_coverage_and_uniqueness():
     assert CHORAL_ALPHABET[0] == CTC_BLANK
     assert len(CHORAL_ALPHABET) == len(set(CHORAL_ALPHABET))
     assert len(CHAR_TO_ID) == len(CHORAL_ALPHABET)
-    for required in ["ё", "Ё", "й", "ъ", "ѣ", "Ѣ", "і", "І", "ѳ", "Ѳ", "ѵ", "Ѵ", "é", "ł", "š", "č", "ż", "ù", "-"]:
+    for required in [
+        "ё", "Ё", "й", "ъ", "ѣ", "Ѣ", "і", "І", "ѳ", "Ѳ", "ѵ", "Ѵ",
+        "Ґ", "ґ", "é", "ł", "š", "č", "ż", "ù", "-",
+        "Œ", "œ", "Ÿ", "Đ", "đ", "Ő", "ő", "Ű", "ű",
+        "Ā", "ā", "Ē", "ē", "Ī", "ī", "Ō", "ō", "Ū", "ū",
+        "Ė", "ė", "Į", "į", "Ų", "ų", "Ģ", "ģ", "Ķ", "ķ", "Ļ", "ļ", "Ņ", "ņ", "Ŗ", "ŗ",
+        "Ă", "ă", "Ș", "ș", "Ț", "ț", "Ĺ", "ĺ", "Ľ", "ľ", "Ŕ", "ŕ", "Ð", "ð",
+        "¿", "¡", "·",
+        "Α", "Ω", "α", "ω", "ς", "Ά", "Ώ", "ά", "ώ", "ΐ", "ΰ", "ϊ", "ϋ", "Ϊ", "Ϋ",
+    ]:
         assert required in CHAR_TO_ID, f"Missing required glyph {required!r} in CHORAL_ALPHABET"
+    for excluded in ("Ŵ", "ŵ", "Ŷ", "ŷ"):
+        assert excluded not in CHAR_TO_ID, f"Excluded Welsh glyph {excluded!r} must not be in CHORAL_ALPHABET"
+    assert CHORAL_ALPHABET[262] == "#", "Existing token IDs 0..262 must remain stable"
 
 
 def test_geom_channels():

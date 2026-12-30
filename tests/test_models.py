@@ -290,7 +290,7 @@ def test_export_wrapper_contracts(geom_head: bool, text_head: bool, expected_kin
 
 def test_text_head_boxes_and_empty() -> None:
     torch.manual_seed(99)
-    assert len(CHORAL_ALPHABET) == 263
+    assert len(CHORAL_ALPHABET) == 386
 
     text_head = DiezaUNetV7TextHead(
         in_channels=128,
@@ -318,7 +318,7 @@ def test_text_head_boxes_and_empty() -> None:
 
     char_logits, in_lens, kpm = text_head.forward_with_lengths(f4, boxes)
     assert char_logits.dtype == torch.float32
-    assert char_logits.shape == (4, 48, 263)
+    assert char_logits.shape == (4, 48, len(CHORAL_ALPHABET))
     assert in_lens.tolist() == [16, 18, 4, 32]
     assert kpm.dtype == torch.bool and kpm.shape == (4, 48)
     assert bool(kpm[2, 3].item()) is False and bool(kpm[2, 4].item()) is True
@@ -369,10 +369,10 @@ def test_text_head_boxes_and_empty() -> None:
                 diff_np = (pt_full[orig_i, :t_val] - np_out[local_i, :t_val]).abs().max().item()
                 assert diff_np < 1e-4, f"NumPy vs PyTorch RoIAlign mismatch: {diff_np:.2e}"
 
-    # Empty boxes returns [0, T, 263]
+    # Empty boxes returns [0, T, len(CHORAL_ALPHABET)]
     empty_boxes = torch.zeros((0, 5), dtype=torch.float32)
     empty_out = text_head(f4.detach(), empty_boxes)
-    assert empty_out.shape == (0, 40, 263)
+    assert empty_out.shape == (0, 40, len(CHORAL_ALPHABET))
 
     # Full DiezaUNetV7 skips char_logits when boxes is None or empty
     vision = _make_tiny_vision(geom_head=True, text_head=True)

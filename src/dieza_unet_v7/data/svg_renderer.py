@@ -174,9 +174,18 @@ def _has_upper_diacritic(ch: str) -> bool:
     decomp = unicodedata.normalize("NFD", ch)
     if len(decomp) <= 1:
         return False
-    # Check for combining marks that sit above letters (exclude cedilla/ogonek below)
+    # Exclude combining marks placed below letters: comma below (U+0326, Romanian ȘșȚț),
+    # cedilla (U+0327), ogonek (U+0328), and Greek ypogegrammeni / iota subscript (U+0345).
     for c in decomp[1:]:
-        if unicodedata.combining(c) and c not in ("\u0327", "\u0328"):
+        if unicodedata.combining(c) and c not in ("\u0326", "\u0327", "\u0328", "\u0345"):
+            return True
+    return False
+
+
+def _contains_greek(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if 0x0370 <= code <= 0x03FF or 0x1F00 <= code <= 0x1FFF:
             return True
     return False
 
@@ -186,11 +195,17 @@ def _normalize_text_for_choral(text: str) -> str:
         "\u00a0": " ",
         "\u2018": "'",
         "\u2019": "'",
+        "\u201a": "'",
         "\u201c": '"',
         "\u201d": '"',
+        "\u201e": '"',
         "\u2010": "-",
         "\u2011": "-",
         "\u2212": "-",
+        "\u015e": "\u0218",  # obsolete Romanian Ş -> Ș
+        "\u015f": "\u0219",  # obsolete Romanian ş -> ș
+        "\u0162": "\u021a",  # obsolete Romanian Ţ -> Ț
+        "\u0163": "\u021b",  # obsolete Romanian ţ -> ț
     }
     for src, dst in replacements.items():
         text = text.replace(src, dst)
@@ -354,31 +369,39 @@ def _inject_text_font_css(svg_str: str, text_font: str | None) -> str:
             break
 
     # Apply explicit typography directly on non-SMuFL <text>/<tspan> elements (never override Leipzig/Bravura!)
-    if text_font:
-        def _apply(el: etree._Element, in_smufl: bool) -> None:
-            tag = _local_name(el.tag)
-            if tag in _SKIP_TAGS:
-                return
-            el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
-            if not el_smufl and el.text and any(_is_smufl_pua_char(ch) for ch in el.text):
-                el_smufl = True
-            if tag in ("text", "tspan") and not el_smufl:
-                has_smufl_child = any(
-                    _is_smufl_font_family(sub.get("font-family"))
-                    or (sub.text and any(_is_smufl_pua_char(ch) for ch in sub.text))
-                    for sub in el.iter()
-                    if sub is not el
-                )
-                if not has_smufl_child:
-                    el.set("font-family", css_family)
-                    if weight:
-                        el.set("font-weight", weight)
-                    if style:
-                        el.set("font-style", style)
-            for child in el:
-                _apply(child, el_smufl)
+    # Greek glyphs are missing in PT Serif and Charis SIL, so force Tinos/DejaVu Serif on Greek elements.
+    greek_css_family = "'Tinos', 'DejaVu Serif', serif"
+    family_is_greek_safe = (
+        not text_font
+        or family.strip().lower() in ("tinos", "dejavu serif")
+    )
 
-        _apply(root, False)
+    def _apply(el: etree._Element, in_smufl: bool) -> None:
+        tag = _local_name(el.tag)
+        if tag in _SKIP_TAGS:
+            return
+        el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+        if not el_smufl and el.text and any(_is_smufl_pua_char(ch) for ch in el.text):
+            el_smufl = True
+        if tag in ("text", "tspan") and not el_smufl:
+            has_smufl_child = any(
+                _is_smufl_font_family(sub.get("font-family"))
+                or (sub.text and any(_is_smufl_pua_char(ch) for ch in sub.text))
+                for sub in el.iter()
+                if sub is not el
+            )
+            if not has_smufl_child:
+                el_has_greek = _contains_greek("".join(el.itertext()))
+                if text_font or (el_has_greek and not family_is_greek_safe):
+                    el.set("font-family", greek_css_family if el_has_greek and not family_is_greek_safe else css_family)
+                if text_font and weight:
+                    el.set("font-weight", weight)
+                if text_font and style:
+                    el.set("font-style", style)
+        for child in el:
+            _apply(child, el_smufl)
+
+    _apply(root, False)
 
     return etree.tostring(root, encoding="unicode")
 
@@ -854,7 +877,7 @@ def _extract_slur_endpoints(
     return p0, p1
 
 
-_WIDE_CHARS: frozenset[str] = frozenset("шщжмюыфдШЩЖМЮЫФДWMm")
+_WIDE_CHARS: frozenset[str] = frozenset("шщжмюыфдШЩЖМЮЫФДWMmŒœÆæ")
 _NARROW_CHARS: frozenset[str] = frozenset("iIl1.,;:'!| ")
 
 

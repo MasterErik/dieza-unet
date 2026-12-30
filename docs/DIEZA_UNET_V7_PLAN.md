@@ -3,6 +3,7 @@
 **Обновлён:** 2026-12-30 (полный аудит плана/кода, живые замеры `Verovio`/`resvg_py`/`RoIAlign`/`ORT CPU` и разбор `ddkolja/dieza-omr#2`)  
 **Репозиторий:** `MasterErik/dieza-unet` (совместная разработка с `ddkolja`)  
 **Реестр найденных и устранённых проблем:** [trouble.md](trouble.md)  
+**План чистки и упрощения архитектуры (после метрик baseline):** [CLEANUP_PLAN.md](CLEANUP_PLAN.md)  
 **Базовая рабочая модель:** `dieza-unet-v6.onnx` (активный прод-артефакт, 24 класса, `softmax` 1 класс/пиксель, внешний Tesseract; в `C:\go\dieza-omr` локальный fallback — `models/dieza-unet-v3.onnx`, `7 760 280` параметров (`~7.76M`), путь переопределяется через `OMR_MODEL_PATH`).  
 **Ключевые вводные:**
 1. **Собственные веса:** обучение с нуля и поэтапный перенос весов (`--init-from`) на открытом корпусе `PDMX` (Public Domain / CC0) — никаких сторонних проприетарных/GPL чекпоинтов.
@@ -94,7 +95,7 @@
    ├────────────────┤    │   (в ONNX: внешний RoIAlign +   │
    │ Head 2: Geom   │    │    roi[N,C,16,W] + pad_mask)    │
    │ 8 каналов:     │    │   → Conv + Transformer + CTC    │
-   │ start/end hm,  │    │   Алфавит CHORAL_ALPHABET (263) │
+   │ start/end hm,  │    │   Алфавит CHORAL_ALPHABET (386) │
    │ start/end dx,dy│    └─────────────────────────────────┘
    │ (в ед. IL=20), │
    │ stem_up/down   │

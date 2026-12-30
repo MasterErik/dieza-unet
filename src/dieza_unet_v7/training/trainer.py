@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader
 
 logger = logging.getLogger(__name__)
 
+from dieza_unet_v7.constants import CHORAL_ALPHABET
 from dieza_unet_v7.training.ema import ModelEMA
 from dieza_unet_v7.training.forecast import (
     DEFAULT_TRAJECTORIES_PATH,
@@ -55,8 +56,12 @@ from dieza_unet_v7.training.monitoring import (
     resolve_next_attempt_id,
 )
 
-# Priority glyphs for quota-based RoI subsampling when a batch exceeds max_text_rois_per_batch (U-17)
-_PRIORITY_GLYPHS = frozenset("ёЁйЙѣѢіІѳѲѵѴѕЅєЄїЇўЎàáâãäåæçèéêëìíîïñòóôõöøùúûüýþÿąąććččďďęęěěłłńńňňřřśśššťťůůźźżżžž")
+# Priority glyphs derived dynamically from CHORAL_ALPHABET (all non-ASCII letters except base Russian а-я, U-17)
+_PRIORITY_GLYPHS: frozenset[str] = frozenset(
+    ch
+    for ch in CHORAL_ALPHABET[2:]
+    if ch in "ёЁйЙ" or (ord(ch) > 127 and ch.isalpha() and not ("а" <= ch.lower() <= "я"))
+)
 _DYNAMIC_TOKENS = frozenset({"p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "rfz"})
 
 

@@ -6,6 +6,7 @@
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
 - **Как обучать (три среды):** [docs/TRAINING.md](docs/TRAINING.md).
 - **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md) (инженерная спецификация) и [docs/MONITORING_THEORY.md](docs/MONITORING_THEORY.md) (справочник формул с примерами).
+- **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP_PLAN.md](docs/CLEANUP_PLAN.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
 
 ## Примеры запуска

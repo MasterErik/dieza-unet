@@ -45,6 +45,7 @@ from dieza_unet_v7.data.xml_cyrillic import (
     CHORAL_REMARKS,
     CHURCH_SLAVONIC_WORDS,
     EUROPEAN_LATIN_WORDS,
+    GREEK_CHORAL_WORDS,
     RUSSIAN_MODERN_WORDS,
     WORD_BANKS,
     assert_valid_choral_text,
@@ -65,6 +66,7 @@ __all__ = [
     # pdmx_filter
     "DEFAULT_STRATA_RATIOS",
     "EUROPEAN_LATIN_WORDS",
+    "GREEK_CHORAL_WORDS",
     "HARD_FILTER_COLUMNS",
     "HOLDOUT_BLOCKLIST_PATTERNS",
     "MUSIC_FONTS",
