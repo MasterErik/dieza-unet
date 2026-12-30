@@ -1,7 +1,7 @@
 # Система мониторинга, оценки и прогнозирования развития `dieza-unet-v7+`
 
 **Статус:** спецификация и реализация (`v1.1`, 2026-12-30, актуализировано по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md))  
-**Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [quality-log.md](quality-log.md) *(журнал Go E2E замеров)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [TRAINING.md](TRAINING.md) · [trouble.md](trouble.md)
+**Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн Go E2E замеров `v6`)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [TRAINING.md](TRAINING.md) · [trouble.md](trouble.md)
 
 ---
 
@@ -106,7 +106,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
   - `v8.0`: метрики на отложенных реальных сканах и CVAT-валидации + `domain_gap`.
 
 #### Разделение оценки модели (Model-level ONNX) и конечного MusicXML (Go E2E)
-Релизная оценка состоит из **двух строго разделённых уровней**, чтобы ошибки Go-сборщика или вопросы к эталонам не смешивались с качеством самой нейросети (см. [quality-log.md](quality-log.md#local-review-20261230) и [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 6):
+Релизная оценка состоит из **двух строго разделённых уровней**, чтобы ошибки Go-сборщика или вопросы к эталонам не смешивались с качеством самой нейросети (см. [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) и [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 6):
 
 1. **Уровень 1 — Model-level ONNX evaluation (`scripts/monitor_report.py --eval-onnx-baseline`, Python + `onnxruntime`):**
    - Оценка экспортированного `.onnx` на **замороженных `val`-шардах** PDMX (`mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, `overlap_pixel_f1`, метрики Head 2 / Head 3).
