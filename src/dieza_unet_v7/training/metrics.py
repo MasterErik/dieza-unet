@@ -1,4 +1,4 @@
-"""Evaluation metrics for dieza-unet-v7+: per-class IoU, mIoU_rare, CER/WER, composite score."""
+"""Evaluation metrics for dieza-unet-v7+: per-class IoU, raw TP/FP/FN, V6-fold anchors, overlap F1, geometry, CER/WER."""
 
 from __future__ import annotations
 
@@ -10,7 +10,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from dieza_unet_v7.constants import RARE_TRACKED_CLASSES, TARGET_INTERLINE, V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.constants import (
+    RARE_TRACKED_CLASSES,
+    TARGET_INTERLINE,
+    V6_CLASSES,
+    V6_CORE_RARE_CLASSES,
+    V6_PRIORITY_ORDER,
+    V7_CLASSES,
+    V7_EXTRA_CLASSES,
+    V7_TO_V6_FOLD,
+)
 
 
 def _resolve_class_names(num_classes: int, class_names: Sequence[str] | None = None) -> tuple[str, ...]:
@@ -25,6 +34,73 @@ def _resolve_class_names(num_classes: int, class_names: Sequence[str] | None = N
     if num_classes < len(V7_CLASSES):
         return V7_CLASSES[:num_classes]
     return tuple(f"class_{i}" for i in range(num_classes))
+
+
+def project_multilabel_to_v6_indices(bin_mask: torch.Tensor) -> torch.Tensor:
+    """Project boolean ``[B, C, H, W]`` (``C >= 24``) masks to single-label ``[B, H, W]`` V6 indices (0..23).
+
+    Mirrors ``dieza_unet_v7.data.masks.project_u32_to_v6_u8`` bit-for-bit: folds v7-only classes
+    24..30 via ``V7_TO_V6_FOLD`` onto their V6 parent before applying ``V6_PRIORITY_ORDER``.
+    """
+    if bin_mask.ndim != 4 or bin_mask.shape[1] < len(V6_CLASSES):
+        raise ValueError(
+            f"Expected [B, C>=24, H, W] binary mask for V6 projection, got {tuple(bin_mask.shape)}"
+        )
+    folded = bin_mask[:, : len(V6_CLASSES)].bool().clone()
+    num_c = int(bin_mask.shape[1])
+    for src, dst in V7_TO_V6_FOLD.items():
+        if src < num_c:
+            folded[:, dst] |= bin_mask[:, src].bool()
+
+    b, _, h, w = folded.shape
+    out = torch.zeros((b, h, w), dtype=torch.long, device=folded.device)
+    for cid in V6_PRIORITY_ORDER:
+        out = torch.where(folded[:, cid], torch.full_like(out, cid), out)
+    return out
+
+
+def compute_metrics_from_raw_counts(
+    raw_counts: Mapping[str, Mapping[str, int | float]],
+) -> dict[str, dict[str, float]]:
+    """Recompute per-class IoU, Precision, Recall, and F1 from raw ``{cls: {tp, fp, fn}}`` counts."""
+    metrics: dict[str, dict[str, float]] = {}
+    for cls_name, counts in raw_counts.items():
+        tp = float(counts.get("tp", 0))
+        fp = float(counts.get("fp", 0))
+        fn = float(counts.get("fn", 0))
+        union = tp + fp + fn
+        if union <= 0.0:
+            continue
+        iou = tp / union
+        precision = tp / (tp + fp) if (tp + fp) > 0.0 else 0.0
+        recall = tp / (tp + fn) if (tp + fn) > 0.0 else 0.0
+        f1 = (2.0 * tp) / (2.0 * tp + fp + fn) if (2.0 * tp + fp + fn) > 0.0 else 0.0
+        metrics[cls_name] = {
+            "iou": float(iou),
+            "precision": float(precision),
+            "recall": float(recall),
+            "f1": float(f1),
+        }
+    return metrics
+
+
+def _mean_present_class_iou(
+    class_ious: Mapping[str, float],
+    target_classes: Sequence[str],
+    *,
+    empty_value: float | None = 0.0,
+) -> float | None:
+    values: list[float] = []
+    for cls_name in target_classes:
+        if cls_name == "BG":
+            continue
+        if cls_name in class_ious:
+            val = float(class_ious[cls_name])
+            if not math.isnan(val) and not math.isinf(val):
+                values.append(val)
+    if not values:
+        return empty_value
+    return float(sum(values) / len(values))
 
 
 def _to_binary_masks(
@@ -87,7 +163,7 @@ def _to_binary_masks(
 
 
 class IoUAccumulator:
-    """Streaming per-class intersection/union accumulator across an entire validation epoch."""
+    """Streaming per-class TP/FP/FN, IoU, V6-fold anchor, and overlap-zone accumulator."""
 
     def __init__(
         self,
@@ -95,23 +171,77 @@ class IoUAccumulator:
         multilabel: bool = False,
         threshold: float = 0.5,
         class_names: Sequence[str] | None = None,
+        *,
+        track_v6_fold: bool = True,
+        track_overlap: bool | None = None,
     ) -> None:
         self.num_classes = int(num_classes)
         self.multilabel = bool(multilabel)
         self.threshold = float(threshold)
         self.class_names = _resolve_class_names(self.num_classes, class_names)
+        self.tp = torch.zeros(self.num_classes, dtype=torch.int64)
+        self.fp = torch.zeros(self.num_classes, dtype=torch.int64)
+        self.fn = torch.zeros(self.num_classes, dtype=torch.int64)
         self.intersection = torch.zeros(self.num_classes, dtype=torch.float64)
         self.union = torch.zeros(self.num_classes, dtype=torch.float64)
+
+        self.track_v6_fold = bool(
+            track_v6_fold
+            and self.num_classes >= len(V6_CLASSES)
+            and self.class_names[: len(V6_CLASSES)] == V6_CLASSES
+        )
+        self._v6_direct_alias = self.track_v6_fold and self.num_classes == len(V6_CLASSES) and not self.multilabel
+        if self.track_v6_fold and not self._v6_direct_alias:
+            self.v6_tp = torch.zeros(len(V6_CLASSES), dtype=torch.int64)
+            self.v6_fp = torch.zeros(len(V6_CLASSES), dtype=torch.int64)
+            self.v6_fn = torch.zeros(len(V6_CLASSES), dtype=torch.int64)
+        else:
+            self.v6_tp = None
+            self.v6_fp = None
+            self.v6_fn = None
+
+        self.track_overlap = bool(self.multilabel if track_overlap is None else track_overlap) and self.num_classes > 1
+        self.overlap_tp = 0
+        self.overlap_fp = 0
+        self.overlap_fn = 0
+        self.overlap_pixels = 0
 
     @torch.no_grad()
     def update(self, preds: torch.Tensor, targets: torch.Tensor) -> None:
         pred_bin, target_bin = _to_binary_masks(
             preds, targets, self.num_classes, self.multilabel, self.threshold
         )
-        inter = (pred_bin & target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.float64)
-        union = (pred_bin | target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.float64)
-        self.intersection += inter
-        self.union += union
+        tp = (pred_bin & target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+        fp = (pred_bin & ~target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+        fn = (~pred_bin & target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+        self.tp += tp
+        self.fp += fp
+        self.fn += fn
+        self.intersection += tp.to(torch.float64)
+        self.union += (tp + fp + fn).to(torch.float64)
+
+        if self.track_v6_fold and not self._v6_direct_alias:
+            assert self.v6_tp is not None and self.v6_fp is not None and self.v6_fn is not None
+            pred_v6_idx = project_multilabel_to_v6_indices(pred_bin)
+            target_v6_idx = project_multilabel_to_v6_indices(target_bin)
+            pred_v6 = F.one_hot(pred_v6_idx, num_classes=len(V6_CLASSES)).permute(0, 3, 1, 2).bool()
+            target_v6 = F.one_hot(target_v6_idx, num_classes=len(V6_CLASSES)).permute(0, 3, 1, 2).bool()
+            self.v6_tp += (pred_v6 & target_v6).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+            self.v6_fp += (pred_v6 & ~target_v6).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+            self.v6_fn += (~pred_v6 & target_v6).sum(dim=(0, 2, 3)).cpu().to(torch.int64)
+
+        if self.track_overlap:
+            # Foreground channels 1..C-1 on pixels where GT has >= 2 overlapping symbols
+            fg_pred = pred_bin[:, 1:]
+            fg_tgt = target_bin[:, 1:]
+            ov_mask = fg_tgt.sum(dim=1) >= 2  # [B, H, W]
+            ov_px = int(ov_mask.sum().item())
+            if ov_px > 0:
+                self.overlap_pixels += ov_px
+                m = ov_mask.unsqueeze(1)
+                self.overlap_tp += int((fg_pred & fg_tgt & m).sum().item())
+                self.overlap_fp += int((fg_pred & ~fg_tgt & m).sum().item())
+                self.overlap_fn += int((~fg_pred & fg_tgt & m).sum().item())
 
     def compute(self) -> dict[str, float]:
         ious: dict[str, float] = {}
@@ -120,6 +250,58 @@ class IoUAccumulator:
             if u > 0.0:
                 ious[name] = float(self.intersection[idx].item() / u)
         return ious
+
+    def compute_raw_counts(self) -> dict[str, dict[str, int]]:
+        return {
+            name: {
+                "tp": int(self.tp[idx].item()),
+                "fp": int(self.fp[idx].item()),
+                "fn": int(self.fn[idx].item()),
+            }
+            for idx, name in enumerate(self.class_names)
+        }
+
+    def compute_per_class_metrics(self) -> dict[str, dict[str, float]]:
+        return compute_metrics_from_raw_counts(self.compute_raw_counts())
+
+    def compute_v6_fold_raw_counts(self) -> dict[str, dict[str, int]] | None:
+        if not self.track_v6_fold:
+            return None
+        if self._v6_direct_alias:
+            return self.compute_raw_counts()
+        assert self.v6_tp is not None and self.v6_fp is not None and self.v6_fn is not None
+        return {
+            name: {
+                "tp": int(self.v6_tp[idx].item()),
+                "fp": int(self.v6_fp[idx].item()),
+                "fn": int(self.v6_fn[idx].item()),
+            }
+            for idx, name in enumerate(V6_CLASSES)
+        }
+
+    def compute_v6_fold_ious(self) -> dict[str, float]:
+        raw = self.compute_v6_fold_raw_counts()
+        if raw is None:
+            return {}
+        return {name: m["iou"] for name, m in compute_metrics_from_raw_counts(raw).items()}
+
+    def compute_overlap_raw_counts(self) -> dict[str, int] | None:
+        if not self.track_overlap:
+            return None
+        return {
+            "tp": int(self.overlap_tp),
+            "fp": int(self.overlap_fp),
+            "fn": int(self.overlap_fn),
+            "pixels": int(self.overlap_pixels),
+        }
+
+    def compute_overlap_f1(self) -> float | None:
+        if not self.track_overlap:
+            return None
+        denom = 2 * self.overlap_tp + self.overlap_fp + self.overlap_fn
+        if denom <= 0:
+            return None
+        return float((2 * self.overlap_tp) / denom)
 
 
 @torch.no_grad()
@@ -149,6 +331,8 @@ def compute_class_iou(
         multilabel=multilabel,
         threshold=threshold,
         class_names=class_names,
+        track_v6_fold=False,
+        track_overlap=False,
     )
     acc.update(preds, targets)
     return acc.compute()
@@ -160,17 +344,25 @@ def compute_rare_miou(class_ious: Mapping[str, float]) -> float:
     NEVER includes 'BG' (background), even if present in class_ious.
     Returns 0.0 if no tracked rare class has a finite IoU value.
     """
-    values: list[float] = []
-    for cls_name in RARE_TRACKED_CLASSES:
-        if cls_name == "BG":
-            continue
-        if cls_name in class_ious:
-            val = float(class_ious[cls_name])
-            if not math.isnan(val) and not math.isinf(val):
-                values.append(val)
-    if not values:
-        return 0.0
-    return float(sum(values) / len(values))
+    val = _mean_present_class_iou(class_ious, RARE_TRACKED_CLASSES, empty_value=0.0)
+    return float(val if val is not None else 0.0)
+
+
+def compute_v6_core5_miou(class_ious: Mapping[str, float]) -> float:
+    """Average IoU over the 5 invariant V6 core rare classes (Sharp, Flat, Natural, Dot, Flag)."""
+    val = _mean_present_class_iou(class_ious, V6_CORE_RARE_CLASSES, empty_value=0.0)
+    return float(val if val is not None else 0.0)
+
+
+def compute_v6_all23_miou(class_ious: Mapping[str, float]) -> float:
+    """Average IoU over all 23 foreground V6 classes (excluding BG)."""
+    val = _mean_present_class_iou(class_ious, V6_CLASSES[1:], empty_value=0.0)
+    return float(val if val is not None else 0.0)
+
+
+def compute_v7_extra8_miou(class_ious: Mapping[str, float]) -> float | None:
+    """Average IoU over the 8 v7-only classes (24..31), or None when absent (e.g., Phase 1 v7.0)."""
+    return _mean_present_class_iou(class_ious, V7_EXTRA_CLASSES, empty_value=None)
 
 
 def edit_distance(a: Sequence[Any], b: Sequence[Any]) -> int:
@@ -206,14 +398,23 @@ def edit_distance(a: Sequence[Any], b: Sequence[Any]) -> int:
 def compute_cer_wer(
     pred_strings: Sequence[str],
     target_strings: Sequence[str],
-) -> dict[str, float]:
-    """Compute corpus-level Character Error Rate (CER) and Word Error Rate (WER)."""
+    *,
+    return_counts: bool = False,
+) -> dict[str, Any]:
+    """Compute corpus-level Character Error Rate (CER) and Word Error Rate (WER).
+
+    When ``return_counts=True``, also includes raw sufficient statistics
+    (``char_edits``, ``total_chars``, ``word_edits``, ``total_words``) for retrospective recomputation.
+    """
     if len(pred_strings) != len(target_strings):
         raise ValueError(
             f"pred_strings ({len(pred_strings)}) and target_strings ({len(target_strings)}) must have equal length"
         )
     if len(target_strings) == 0:
-        return {"cer": 0.0, "wer": 0.0}
+        out: dict[str, Any] = {"cer": 0.0, "wer": 0.0}
+        if return_counts:
+            out.update({"char_edits": 0, "total_chars": 0, "word_edits": 0, "total_words": 0})
+        return out
 
     char_edits = 0
     total_chars = 0
@@ -239,7 +440,17 @@ def compute_cer_wer(
     else:
         wer = word_edits / total_words
 
-    return {"cer": float(cer), "wer": float(wer)}
+    res: dict[str, Any] = {"cer": float(cer), "wer": float(wer)}
+    if return_counts:
+        res.update(
+            {
+                "char_edits": int(char_edits),
+                "total_chars": int(total_chars),
+                "word_edits": int(word_edits),
+                "total_words": int(total_words),
+            }
+        )
+    return res
 
 
 def composite_checkpoint_score(miou_rare: float, cer_text: float | None = None) -> float:
@@ -297,6 +508,214 @@ def _greedy_match_points(
     return tp, fp, fn
 
 
+class GeometryAccumulator:
+    """Streaming corpus-level accumulator for Head 2 (8-ch) geometry metrics and raw TP/FP/FN counts."""
+
+    def __init__(
+        self,
+        *,
+        peak_thresh: float = 0.3,
+        match_dist_px: float = 6.0,
+        interline: float = TARGET_INTERLINE,
+    ) -> None:
+        self.peak_thresh = float(peak_thresh)
+        self.match_dist_px = float(match_dist_px)
+        self.interline = float(interline)
+
+        self.num_samples = 0
+        self.ep_tp = 0
+        self.ep_fp = 0
+        self.ep_fn = 0
+        self.pair_tp = 0
+        self.pair_fp = 0
+        self.pair_fn = 0
+        self.offset_abs_sum_px = 0.0
+        self.offset_count = 0
+        self.stem_up_tp = 0
+        self.stem_up_fp = 0
+        self.stem_up_fn = 0
+        self.stem_down_tp = 0
+        self.stem_down_fp = 0
+        self.stem_down_fn = 0
+
+    @property
+    def has_samples(self) -> bool:
+        return self.num_samples > 0
+
+    @torch.no_grad()
+    def update(
+        self,
+        geom_logits: torch.Tensor,
+        geom_targets: torch.Tensor,
+        geom_mask: torch.Tensor | None = None,
+        has_geom_gt: torch.Tensor | None = None,
+    ) -> None:
+        logits_f32 = geom_logits.detach().float().cpu()
+        targets_f32 = geom_targets.detach().float().cpu()
+        if has_geom_gt is not None:
+            valid = has_geom_gt.detach().cpu().bool().reshape(-1)
+            if not bool(valid.any().item()):
+                return
+            logits_f32 = logits_f32[valid]
+            targets_f32 = targets_f32[valid]
+            if geom_mask is not None:
+                geom_mask = geom_mask.detach().cpu()[valid]
+        elif geom_mask is not None:
+            geom_mask = geom_mask.detach().cpu()
+
+        b = int(logits_f32.shape[0])
+        if b == 0:
+            return
+        self.num_samples += b
+
+        hm_probs = torch.sigmoid(logits_f32[:, 0:2])
+        for bi in range(b):
+            for ch_idx, off_slice in ((0, slice(2, 4)), (1, slice(4, 6))):
+                pred_peaks = _extract_peaks_2d(hm_probs[bi, ch_idx], thresh=self.peak_thresh)
+                gt_peaks = _extract_peaks_2d(targets_f32[bi, ch_idx], thresh=0.999)
+
+                tp, fp, fn = _greedy_match_points(
+                    [(x, y) for x, y, _ in pred_peaks],
+                    [(x, y) for x, y, _ in gt_peaks],
+                    max_dist=self.match_dist_px,
+                )
+                self.ep_tp += tp
+                self.ep_fp += fp
+                self.ep_fn += fn
+
+                # Pair-of-endpoints evaluation: both endpoint AND predicted target notehead match within match_dist_px
+                pred_pairs: list[tuple[float, float, float, float]] = []
+                for px, py, _ in pred_peaks:
+                    dx = float(logits_f32[bi, off_slice.start, py, px].item()) * self.interline
+                    dy = float(logits_f32[bi, off_slice.start + 1, py, px].item()) * self.interline
+                    pred_pairs.append((px, py, px + dx, py + dy))
+
+                gt_pairs: list[tuple[float, float, float, float]] = []
+                for gx, gy, _ in gt_peaks:
+                    if geom_mask is not None:
+                        m_val = (
+                            float(geom_mask[bi, ch_idx, gy, gx].item())
+                            if geom_mask.ndim == 4 and geom_mask.shape[1] == 2
+                            else float(
+                                geom_mask[bi, gy, gx].item()
+                                if geom_mask.ndim == 3
+                                else geom_mask[bi, 0, gy, gx].item()
+                            )
+                        )
+                        if m_val < 0.5:
+                            continue
+                    gdx = float(targets_f32[bi, off_slice.start, gy, gx].item()) * self.interline
+                    gdy = float(targets_f32[bi, off_slice.start + 1, gy, gx].item()) * self.interline
+                    gt_pairs.append((gx, gy, gx + gdx, gy + gdy))
+
+                used_gt: set[int] = set()
+                p_tp = 0
+                for px, py, ptx, pty in pred_pairs:
+                    best_j = -1
+                    best_d = self.match_dist_px + 1e-6
+                    for j, (gx, gy, gtx, gty) in enumerate(gt_pairs):
+                        if j in used_gt:
+                            continue
+                        d_ep = math.hypot(px - gx, py - gy)
+                        d_tgt = math.hypot(ptx - gtx, pty - gty)
+                        d_max = max(d_ep, d_tgt)
+                        if d_max <= self.match_dist_px and d_max < best_d:
+                            best_d = d_max
+                            best_j = j
+                    if best_j >= 0:
+                        used_gt.add(best_j)
+                        p_tp += 1
+                self.pair_tp += p_tp
+                self.pair_fp += max(0, len(pred_pairs) - p_tp)
+                self.pair_fn += max(0, len(gt_pairs) - p_tp)
+
+        # Offset MAE in pixels over masked pixels
+        if geom_mask is None:
+            start_m = (targets_f32[:, 0:1] > 0.5).float()
+            end_m = (targets_f32[:, 1:2] > 0.5).float()
+        elif geom_mask.ndim == 4 and geom_mask.shape[1] == 2:
+            start_m = geom_mask[:, 0:1].float()
+            end_m = geom_mask[:, 1:2].float()
+        else:
+            m = geom_mask.unsqueeze(1).float() if geom_mask.ndim == 3 else geom_mask.float()
+            start_m = m
+            end_m = m
+
+        err_start = (logits_f32[:, 2:4] - targets_f32[:, 2:4]).abs() * start_m.expand_as(logits_f32[:, 2:4])
+        err_end = (logits_f32[:, 4:6] - targets_f32[:, 4:6]).abs() * end_m.expand_as(logits_f32[:, 4:6])
+        mask_sum = int(
+            round(
+                float(
+                    (start_m.expand_as(logits_f32[:, 2:4]).sum() + end_m.expand_as(logits_f32[:, 4:6]).sum()).item()
+                )
+            )
+        )
+        if mask_sum > 0:
+            self.offset_abs_sum_px += float((err_start.sum() + err_end.sum()).item()) * self.interline
+            self.offset_count += mask_sum
+
+        # Stem up/down TP/FP/FN
+        stem_pred = torch.sigmoid(logits_f32[:, 6:8]) >= 0.5
+        stem_gt = targets_f32[:, 6:8] >= 0.5
+        self.stem_up_tp += int((stem_pred[:, 0] & stem_gt[:, 0]).sum().item())
+        self.stem_up_fp += int((stem_pred[:, 0] & ~stem_gt[:, 0]).sum().item())
+        self.stem_up_fn += int((~stem_pred[:, 0] & stem_gt[:, 0]).sum().item())
+        self.stem_down_tp += int((stem_pred[:, 1] & stem_gt[:, 1]).sum().item())
+        self.stem_down_fp += int((stem_pred[:, 1] & ~stem_gt[:, 1]).sum().item())
+        self.stem_down_fn += int((~stem_pred[:, 1] & stem_gt[:, 1]).sum().item())
+
+    def compute_raw_counts(self) -> dict[str, int | float]:
+        return {
+            "num_samples": int(self.num_samples),
+            "ep_tp": int(self.ep_tp),
+            "ep_fp": int(self.ep_fp),
+            "ep_fn": int(self.ep_fn),
+            "pair_tp": int(self.pair_tp),
+            "pair_fp": int(self.pair_fp),
+            "pair_fn": int(self.pair_fn),
+            "offset_abs_sum_px": round(float(self.offset_abs_sum_px), 4),
+            "offset_count": int(self.offset_count),
+            "stem_up_tp": int(self.stem_up_tp),
+            "stem_up_fp": int(self.stem_up_fp),
+            "stem_up_fn": int(self.stem_up_fn),
+            "stem_down_tp": int(self.stem_down_tp),
+            "stem_down_fp": int(self.stem_down_fp),
+            "stem_down_fn": int(self.stem_down_fn),
+        }
+
+    def compute(self) -> dict[str, float]:
+        if not self.has_samples:
+            return {}
+
+        def _f1(tp_v: int, fp_v: int, fn_v: int) -> float:
+            denom = 2 * tp_v + fp_v + fn_v
+            return float(2 * tp_v / denom) if denom > 0 else 1.0
+
+        offset_mae_px = (
+            float(self.offset_abs_sum_px / self.offset_count) if self.offset_count > 0 else 0.0
+        )
+
+        stem_ious: list[float] = []
+        per_stem: dict[str, float] = {}
+        for name, tp_v, fp_v, fn_v in (
+            ("geom_stem_up_iou", self.stem_up_tp, self.stem_up_fp, self.stem_up_fn),
+            ("geom_stem_down_iou", self.stem_down_tp, self.stem_down_fp, self.stem_down_fn),
+        ):
+            union = tp_v + fp_v + fn_v
+            if union > 0:
+                iou_v = float(tp_v / union)
+                per_stem[name] = iou_v
+                stem_ious.append(iou_v)
+
+        return {
+            "geom_endpoint_f1": _f1(self.ep_tp, self.ep_fp, self.ep_fn),
+            "geom_pair_f1": _f1(self.pair_tp, self.pair_fp, self.pair_fn),
+            "geom_offset_mae_px": float(offset_mae_px),
+            "geom_stem_miou": float(sum(stem_ious) / len(stem_ious)) if stem_ious else 0.0,
+            **per_stem,
+        }
+
+
 @torch.no_grad()
 def evaluate_geometry_predictions(
     geom_logits: torch.Tensor,
@@ -307,127 +726,19 @@ def evaluate_geometry_predictions(
     peak_thresh: float = 0.3,
     match_dist_px: float = 6.0,
     interline: float = TARGET_INTERLINE,
-) -> dict[str, float]:
+    return_counts: bool = False,
+) -> dict[str, float] | tuple[dict[str, float], dict[str, int | float]]:
     """Evaluate Head 2 (8-ch) predictions: endpoint F1, pair-target F1, offset MAE (px), stem IoU (U-25)."""
-    logits_f32 = geom_logits.detach().float().cpu()
-    targets_f32 = geom_targets.detach().float().cpu()
-    if has_geom_gt is not None:
-        valid = has_geom_gt.detach().cpu().bool().reshape(-1)
-        if not bool(valid.any().item()):
-            return {}
-        logits_f32 = logits_f32[valid]
-        targets_f32 = targets_f32[valid]
-        if geom_mask is not None:
-            geom_mask = geom_mask.detach().cpu()[valid]
-    elif geom_mask is not None:
-        geom_mask = geom_mask.detach().cpu()
-
-    b = logits_f32.shape[0]
-    ep_tp = ep_fp = ep_fn = 0
-    pair_tp = pair_fp = pair_fn = 0
-
-    hm_probs = torch.sigmoid(logits_f32[:, 0:2])
-    for bi in range(b):
-        for ch_idx, off_slice in ((0, slice(2, 4)), (1, slice(4, 6))):
-            pred_peaks = _extract_peaks_2d(hm_probs[bi, ch_idx], thresh=peak_thresh)
-            gt_peaks = _extract_peaks_2d(targets_f32[bi, ch_idx], thresh=0.999)
-
-            tp, fp, fn = _greedy_match_points(
-                [(x, y) for x, y, _ in pred_peaks],
-                [(x, y) for x, y, _ in gt_peaks],
-                max_dist=match_dist_px,
-            )
-            ep_tp += tp
-            ep_fp += fp
-            ep_fn += fn
-
-            # Pair-of-endpoints evaluation: both endpoint AND predicted target notehead match within match_dist_px
-            pred_pairs: list[tuple[float, float, float, float]] = []
-            for px, py, _ in pred_peaks:
-                dx = float(logits_f32[bi, off_slice.start, py, px].item()) * interline
-                dy = float(logits_f32[bi, off_slice.start + 1, py, px].item()) * interline
-                pred_pairs.append((px, py, px + dx, py + dy))
-
-            gt_pairs: list[tuple[float, float, float, float]] = []
-            for gx, gy, _ in gt_peaks:
-                if geom_mask is not None:
-                    m_val = (
-                        float(geom_mask[bi, ch_idx, gy, gx].item())
-                        if geom_mask.ndim == 4 and geom_mask.shape[1] == 2
-                        else float(geom_mask[bi, gy, gx].item() if geom_mask.ndim == 3 else geom_mask[bi, 0, gy, gx].item())
-                    )
-                    if m_val < 0.5:
-                        continue
-                gdx = float(targets_f32[bi, off_slice.start, gy, gx].item()) * interline
-                gdy = float(targets_f32[bi, off_slice.start + 1, gy, gx].item()) * interline
-                gt_pairs.append((gx, gy, gx + gdx, gy + gdy))
-
-            used_gt: set[int] = set()
-            p_tp = 0
-            for px, py, ptx, pty in pred_pairs:
-                best_j = -1
-                best_d = match_dist_px + 1e-6
-                for j, (gx, gy, gtx, gty) in enumerate(gt_pairs):
-                    if j in used_gt:
-                        continue
-                    d_ep = math.hypot(px - gx, py - gy)
-                    d_tgt = math.hypot(ptx - gtx, pty - gty)
-                    d_max = max(d_ep, d_tgt)
-                    if d_max <= match_dist_px and d_max < best_d:
-                        best_d = d_max
-                        best_j = j
-                if best_j >= 0:
-                    used_gt.add(best_j)
-                    p_tp += 1
-            pair_tp += p_tp
-            pair_fp += max(0, len(pred_pairs) - p_tp)
-            pair_fn += max(0, len(gt_pairs) - p_tp)
-
-    # Offset MAE in pixels over masked pixels
-    if geom_mask is None:
-        start_m = (targets_f32[:, 0:1] > 0.5).float()
-        end_m = (targets_f32[:, 1:2] > 0.5).float()
-    elif geom_mask.ndim == 4 and geom_mask.shape[1] == 2:
-        start_m = geom_mask[:, 0:1].float()
-        end_m = geom_mask[:, 1:2].float()
-    else:
-        m = geom_mask.unsqueeze(1).float() if geom_mask.ndim == 3 else geom_mask.float()
-        start_m = m
-        end_m = m
-
-    err_start = (logits_f32[:, 2:4] - targets_f32[:, 2:4]).abs() * start_m.expand_as(logits_f32[:, 2:4])
-    err_end = (logits_f32[:, 4:6] - targets_f32[:, 4:6]).abs() * end_m.expand_as(logits_f32[:, 4:6])
-    mask_sum = float((start_m.expand_as(logits_f32[:, 2:4]).sum() + end_m.expand_as(logits_f32[:, 4:6]).sum()).item())
-    offset_mae_px = (
-        float((err_start.sum() + err_end.sum()).item()) / mask_sum * float(interline)
-        if mask_sum > 0.0
-        else 0.0
+    acc = GeometryAccumulator(
+        peak_thresh=peak_thresh,
+        match_dist_px=match_dist_px,
+        interline=interline,
     )
-
-    # Stem up/down IoU
-    stem_pred = torch.sigmoid(logits_f32[:, 6:8]) >= 0.5
-    stem_gt = targets_f32[:, 6:8] >= 0.5
-    stem_ious: list[float] = []
-    per_stem: dict[str, float] = {}
-    for idx, name in ((0, "geom_stem_up_iou"), (1, "geom_stem_down_iou")):
-        inter = float((stem_pred[:, idx] & stem_gt[:, idx]).sum().item())
-        union = float((stem_pred[:, idx] | stem_gt[:, idx]).sum().item())
-        if union > 0.0:
-            iou_v = inter / union
-            per_stem[name] = iou_v
-            stem_ious.append(iou_v)
-
-    def _f1(tp_v: int, fp_v: int, fn_v: int) -> float:
-        denom = 2 * tp_v + fp_v + fn_v
-        return float(2 * tp_v / denom) if denom > 0 else 1.0
-
-    return {
-        "geom_endpoint_f1": _f1(ep_tp, ep_fp, ep_fn),
-        "geom_pair_f1": _f1(pair_tp, pair_fp, pair_fn),
-        "geom_offset_mae_px": float(offset_mae_px),
-        "geom_stem_miou": float(sum(stem_ious) / len(stem_ious)) if stem_ious else 0.0,
-        **per_stem,
-    }
+    acc.update(geom_logits, geom_targets, geom_mask=geom_mask, has_geom_gt=has_geom_gt)
+    metrics = acc.compute()
+    if return_counts:
+        return metrics, (acc.compute_raw_counts() if acc.has_samples else {})
+    return metrics
 
 
 def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
