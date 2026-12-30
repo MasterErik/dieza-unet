@@ -355,6 +355,221 @@ def test_pdmx_openscore_lieder_holdout_and_union_find_keys():
     assert chain_splits.nunique() == 1, f"Chain leaked across splits: {chain_splits.tolist()}"
 
 
+def test_pdmx_blocklist_best_path_all_26_holdout_ids():
+    """U-24 (M2): all 26 OpenScore Lieder IDs in holdout_closed.json are blocked via best_path alone."""
+    import json
+
+    from dieza_unet_v7.data.pdmx_filter import DEFAULT_HOLDOUT_JSON_PATH
+
+    payload = json.loads(DEFAULT_HOLDOUT_JSON_PATH.read_text(encoding="utf-8"))
+    holdout_ids = payload["openscore_lieder_musescore_ids"]
+    assert len(holdout_ids) == 26
+
+    rows = [
+        {
+            "song_id": f"free_{i}",
+            "best_arrangement": f"free_arr_{i}",
+            "best_path": f"./data/free/{i}.json",
+            "composer_name": f"Unrelated Composer {i}",
+            "title": f"Unrelated Piece {i}",
+            "mxl": f"free/{i}.mxl",
+        }
+        for i in range(30)
+    ]
+    for i, lid in enumerate(holdout_ids):
+        best_path_val = f"./data/0/{lid}.json" if i % 2 == 0 else (str(lid) if i % 4 == 1 else f"{lid}.0")
+        rows.append(
+            {
+                "song_id": f"safe_song_{i}",
+                "best_arrangement": f"safe_arr_{i}",
+                "best_path": best_path_val,
+                "composer_name": f"Safe Composer {i}",
+                "title": f"Safe Work {i}",
+                "mxl": f"safe/{i}.mxl",
+            }
+        )
+        assert is_blocklisted_row(
+            composer=f"Safe Composer {i}",
+            title=f"Safe Work {i}",
+            path=best_path_val,
+            song_id=f"safe_song_{i}",
+        )
+
+    sp = split_train_val_test(pd.DataFrame(rows), val_frac=0.35, test_frac=0.05, seed=42)
+    holdout_rows = sp[sp["song_id"].str.startswith("safe_song_")]
+    assert len(holdout_rows) == 26
+    assert (holdout_rows["split"] == "test").all(), (
+        f"OpenScore Lieder holdout leaked via best_path: {holdout_rows[['song_id', 'best_path', 'split']]}"
+    )
+
+    free_rows = sp[sp["song_id"].str.startswith("free_")]
+    assert (free_rows["split"] == "train").any()
+    assert (free_rows["split"] == "val").any()
+
+    # Additional real PDMX path columns (pdf / mid / metadata / mxl_path) are also screened
+    extra_path_df = pd.DataFrame(
+        rows[:20]
+        + [
+            {
+                "song_id": "extra_pdf",
+                "composer_name": "Safe P",
+                "title": "Safe P",
+                "pdf": f"./pdf/{holdout_ids[0]}.pdf",
+                "mid": "",
+                "metadata": "",
+                "mxl_path": "safe/p.mxl",
+            },
+            {
+                "song_id": "extra_mid",
+                "composer_name": "Safe M",
+                "title": "Safe M",
+                "pdf": "",
+                "mid": f"./mid/{holdout_ids[1]}.mid",
+                "metadata": "",
+                "mxl_path": "safe/m.mxl",
+            },
+            {
+                "song_id": "extra_meta",
+                "composer_name": "Safe Meta",
+                "title": "Safe Meta",
+                "pdf": "",
+                "mid": "",
+                "metadata": f"./metadata/{holdout_ids[2]}.json",
+                "mxl_path": "safe/meta.mxl",
+            },
+            {
+                "song_id": "extra_mxl_path",
+                "composer_name": "Safe MxlPath",
+                "title": "Safe MxlPath",
+                "pdf": "",
+                "mid": "",
+                "metadata": "",
+                "mxl_path": f"./mxl/{holdout_ids[3]}.mxl",
+            },
+        ]
+    )
+    sp_extra = split_train_val_test(extra_path_df, val_frac=0.30, test_frac=0.10, seed=42)
+    extra_rows = sp_extra[sp_extra["song_id"].str.startswith("extra_")]
+    assert (extra_rows["split"] == "test").all(), extra_rows[["song_id", "split"]]
+
+
+def test_pdmx_missing_id_values_do_not_merge_components():
+    """U-24 (M2): pd.NA / None / NaN / sentinel strings must not merge unrelated rows into one group."""
+    from dieza_unet_v7.data.pdmx_filter import normalize_song_id
+
+    for missing in (None, pd.NA, pd.NaT, float("nan"), np.nan, "", "   ", "<NA>", "<na>", "nan", "NaN", "None", "none", "null"):
+        assert normalize_song_id(missing) == "", f"Expected '' for {missing!r}"
+    for flag in (True, False, np.bool_(True), np.bool_(False)):
+        assert normalize_song_id(flag) == ""
+
+    assert not is_blocklisted_row(
+        composer="J. S. Bach",
+        title="Jesu, meine Freude",
+        path=pd.NA,
+        song_id=pd.NA,
+    )
+
+    # 1. Nullable Int64 column with pd.NA + one unrelated blocklisted pd.NA row
+    int64_df = pd.DataFrame(
+        {
+            "song_id": pd.Series([pd.NA] * 21, dtype="Int64"),
+            "best_arrangement": pd.Series([pd.NA] * 21, dtype="Int64"),
+            "composer_name": [f"Int64 Composer {i}" for i in range(21)],
+            "title": [f"Work {i}" for i in range(21)],
+            "best_path": [f"./data/ok/{i}.json" for i in range(20)] + ["./data/0/4945676.json"],
+            "mxl": [f"ok/{i}.mxl" for i in range(21)],
+        }
+    )
+    sp_int64 = split_train_val_test(int64_df, val_frac=0.30, test_frac=0.20, seed=42)
+    assert sp_int64.iloc[20]["split"] == "test"
+    non_blocked_int64 = sp_int64.iloc[:20]["split"]
+    assert set(non_blocked_int64.unique()) == {"train", "val", "test"}, (
+        f"Int64 pd.NA rows collapsed into splits: {non_blocked_int64.value_counts().to_dict()}"
+    )
+
+    # 2. Object-dtype ID columns containing None, NaN, empty, and literal sentinel strings
+    sentinels = [None, float("nan"), np.nan, "", "   ", "<NA>", "<na>", "nan", "NaN", "None", "none", "null"]
+    obj_rows = [
+        {
+            "song_id": sentinels[i % len(sentinels)],
+            "best_arrangement": sentinels[(i + 3) % len(sentinels)],
+            "composer_name": f"Obj Composer {i}",
+            "title": f"Obj Work {i}",
+            "best_path": sentinels[(i + 5) % len(sentinels)],
+            "mxl": f"obj/{i}.mxl",
+        }
+        for i in range(24)
+    ]
+    obj_rows.append(
+        {
+            "song_id": "<NA>",
+            "best_arrangement": "None",
+            "composer_name": "Obj Blocked",
+            "title": "Blocked Lied",
+            "best_path": "./data/0/4981984.json",
+            "mxl": "obj/blocked.mxl",
+        }
+    )
+    sp_obj = split_train_val_test(pd.DataFrame(obj_rows), val_frac=0.30, test_frac=0.20, seed=42)
+    assert sp_obj.iloc[24]["split"] == "test"
+    non_blocked_obj = sp_obj.iloc[:24]["split"]
+    assert set(non_blocked_obj.unique()) == {"train", "val", "test"}, (
+        f"Object missing/sentinel ID rows collapsed into splits: {non_blocked_obj.value_counts().to_dict()}"
+    )
+
+
+def test_pdmx_song_id_best_arrangement_and_numeric_normalization_linked():
+    """U-24 (M2): song_id, best_arrangement, and best_path link canonically (12345 vs '12345.0')."""
+    from dieza_unet_v7.data.pdmx_filter import normalize_song_id
+
+    for equiv in (12345, np.int64(12345), 12345.0, np.float64(12345.0), "12345", "12345.0", "12345.00", " 0012345.0 "):
+        assert normalize_song_id(equiv) == "12345", f"Unexpected normalization for {equiv!r}"
+    assert normalize_song_id("12345.5") == "12345.5"
+    assert normalize_song_id(12345.5) == "12345.5"
+    assert normalize_song_id("12345678901234567890.0") == "12345678901234567890"
+
+    base_rows = [
+        {
+            "row_tag": f"bg_{i}",
+            "song_id": f"s_{i}",
+            "best_arrangement": f"arr_{i}",
+            "best_path": f"./data/bg/{i}.json",
+            "composer_name": f"BG Composer {i}",
+            "title": f"BG Work {i}",
+            "mxl": f"bg/{i}.mxl",
+        }
+        for i in range(40)
+    ]
+    linked_rows = [
+        # Group A: song_id=12345 <-> best_arrangement="12345.0" <-> best_path=12345.0
+        {"row_tag": "grp_a1", "song_id": 12345, "best_arrangement": None, "best_path": None, "composer_name": "Alpha One", "title": "A1", "mxl": "a1.mxl"},
+        {"row_tag": "grp_a2", "song_id": "99999", "best_arrangement": "12345.0", "best_path": None, "composer_name": "Beta Two", "title": "A2", "mxl": "a2.mxl"},
+        {"row_tag": "grp_a3", "song_id": None, "best_arrangement": None, "best_path": 12345.0, "composer_name": "Gamma Three", "title": "A3", "mxl": "a3.mxl"},
+        # Group B: holdout propagation across song_id <-> best_arrangement with .0 normalization
+        {"row_tag": "grp_b1", "song_id": 4945676, "best_arrangement": None, "best_path": None, "composer_name": "Delta Four", "title": "B1", "mxl": "b1.mxl"},
+        {"row_tag": "grp_b2", "song_id": "safe_b2", "best_arrangement": "4945676.0", "best_path": None, "composer_name": "Epsilon Five", "title": "B2", "mxl": "b2.mxl"},
+        # Group C: mixed string/float/padded-zero forms across song_id and best_arrangement
+        {"row_tag": "grp_c1", "song_id": "67890", "best_arrangement": None, "best_path": None, "composer_name": "Zeta Six", "title": "C1", "mxl": "c1.mxl"},
+        {"row_tag": "grp_c2", "song_id": 67890.0, "best_arrangement": None, "best_path": None, "composer_name": "Eta Seven", "title": "C2", "mxl": "c2.mxl"},
+        {"row_tag": "grp_c3", "song_id": None, "best_arrangement": "67890.00", "best_path": None, "composer_name": "Theta Eight", "title": "C3", "mxl": "c3.mxl"},
+    ]
+    df = pd.DataFrame(base_rows + linked_rows)
+
+    for seed in (0, 1, 2, 7, 42):
+        sp = split_train_val_test(df, val_frac=0.30, test_frac=0.30, seed=seed)
+        grp_a = sp.loc[sp["row_tag"].isin(["grp_a1", "grp_a2", "grp_a3"]), "split"]
+        assert grp_a.nunique() == 1, f"seed={seed}: group A split apart: {grp_a.tolist()}"
+
+        grp_b = sp.loc[sp["row_tag"].isin(["grp_b1", "grp_b2"]), "split"]
+        assert (grp_b == "test").all(), f"seed={seed}: holdout group B leaked: {grp_b.tolist()}"
+
+        grp_c = sp.loc[sp["row_tag"].isin(["grp_c1", "grp_c2", "grp_c3"]), "split"]
+        assert grp_c.nunique() == 1, f"seed={seed}: group C split apart: {grp_c.tolist()}"
+
+        bg_splits = sp.loc[sp["row_tag"].str.startswith("bg_"), "split"]
+        assert set(bg_splits.unique()) == {"train", "val", "test"}
+
+
 def test_pdmx_real_schema_and_dedup_backfill():
     """Verify real PDMX.csv schema (subset:valid_mxl_pdf, path/song_name, tracks/n_tracks/complexity)
     and priority tiering from subset:rated_deduplicated -> subset:deduplicated backfill."""

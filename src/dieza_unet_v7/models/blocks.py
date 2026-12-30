@@ -17,10 +17,15 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: Tensor) -> Tensor:
-        mean = x.mean(dim=1, keepdim=True)
-        var = (x - mean).pow(2).mean(dim=1, keepdim=True)
-        x_norm = (x - mean) / torch.sqrt(var + self.eps)
-        return x_norm * self.weight + self.bias
+        # Compute statistics, normalization, and affine transform in float32 so FP16
+        # never overflows (|x - mean| >= 256 -> var=inf -> zeros, U-08 / U-15).
+        x_f = x.float()
+        mean = x_f.mean(dim=1, keepdim=True)
+        diff = x_f - mean
+        var = diff.pow(2).mean(dim=1, keepdim=True)
+        x_norm = diff / torch.sqrt(var + self.eps)
+        out = x_norm * self.weight.float() + self.bias.float()
+        return out.to(dtype=x.dtype)
 
 
 class GRN(nn.Module):
@@ -37,13 +42,15 @@ class GRN(nn.Module):
         self.eps = eps
 
     def forward(self, x: Tensor) -> Tensor:
-        # Upcast to float32 so x^2 never overflows FP16 (|x| >= 256 -> 65536 > 65504, U-29)
+        # Upcast to float32 for RMS, x * nx, and affine scale/shift so FP16 never overflows
+        # (|x| >= 256 -> x^2 = inf; x * nx > 65504 -> inf/nan, U-29).
         x_f = x.float()
         gx = torch.sqrt(torch.mean(x_f.pow(2), dim=(2, 3), keepdim=True) + self.eps)
-        nx = (gx / (gx.mean(dim=1, keepdim=True) + self.eps)).to(dtype=x.dtype)
-        gamma = self.gamma.to(dtype=x.dtype)
-        beta = self.beta.to(dtype=x.dtype)
-        return gamma * (x * nx) + beta + x
+        nx_f = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
+        gamma_f = self.gamma.float()
+        beta_f = self.beta.float()
+        out = gamma_f * (x_f * nx_f) + beta_f + x_f
+        return out.to(dtype=x.dtype)
 
 
 class CoordAtt(nn.Module):

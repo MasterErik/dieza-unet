@@ -247,8 +247,11 @@ def _roi_align_single_numpy(
     roi_end_w = float(x2) * spatial_scale - 0.5
     roi_end_h = float(y2) * spatial_scale - 0.5
 
-    roi_width = roi_end_w - roi_start_w
-    roi_height = roi_end_h - roi_start_h
+    roi_width = max(roi_end_w - roi_start_w, 0.0)
+    roi_height = max(roi_end_h - roi_start_h, 0.0)
+    # Match torchvision.ops.roi_align(aligned=True, sampling_ratio=0) on degenerate/inverted boxes (U-15 / M8)
+    if roi_width <= 0.0 or roi_height <= 0.0:
+        return np.zeros((c, pooled_h, pooled_w), dtype=np.float32)
     bin_size_h = roi_height / float(pooled_h)
     bin_size_w = roi_width / float(pooled_w)
 
@@ -469,11 +472,38 @@ class DiezaUNetV7TextHead(nn.Module):
         key_padding_mask: Tensor | None = None,
     ) -> Tensor:
         """Decode pre-extracted RoI features ``[N, C_f4, H_roi, W_roi]`` into ``[N, T, V]``."""
-        feat = self.conv_encoder(roi)  # [N, D, H', T] (H' == 1 for H_roi == 16)
+        if key_padding_mask is not None:
+            # Zero invalid right-pad columns before every conv stage so padded pixels
+            # never leak into valid timesteps via the [4t-11, 4t+11] receptive halo (U-15 / M4).
+            # Uses Where(bool, float, float) to also neutralize inf/NaN right-pad values.
+            kpm = key_padding_mask.to(device=roi.device, dtype=torch.bool)
+            valid_t = torch.logical_not(kpm)  # [N, T]
+            n_boxes = kpm.shape[0]
+            valid_w4 = valid_t.unsqueeze(-1).expand(-1, -1, 4).reshape(n_boxes, 1, 1, -1)
+            valid_w2 = valid_t.unsqueeze(-1).expand(-1, -1, 2).reshape(n_boxes, 1, 1, -1)
+            valid_t_4d = valid_t.unsqueeze(1).unsqueeze(2)
+            # Stage 0: W -> W//2, Stage 1: W//2 -> T, Stages 2-3: T -> T (bias=False convs)
+            stage_masks = (valid_w4, valid_w2, valid_t_4d, valid_t_4d)
+            h = roi
+            for stage_idx, stage_mask in enumerate(stage_masks):
+                base = stage_idx * 3
+                h = torch.where(stage_mask, h, h.new_zeros(()))
+                h = self.conv_encoder[base + 2](
+                    self.conv_encoder[base + 1](self.conv_encoder[base](h))
+                )
+            feat = h
+        else:
+            feat = self.conv_encoder(roi)  # [N, D, H', T] (H' == 1 for H_roi == 16)
         feat = feat.mean(dim=2)  # [N, D, T]
         seq = feat.permute(0, 2, 1)  # [N, T, D]
 
         t = seq.shape[1]
+        max_pos_len = self.pos_embed.shape[1]
+        if not torch.onnx.is_in_onnx_export() and t > max_pos_len:
+            raise ValueError(
+                f"TextHead sequence length T={t} (W_roi={roi.shape[-1]}) exceeds "
+                f"pos_embed max_pos_len={max_pos_len} (max supported W_roi={max_pos_len * 4})"
+            )
         seq = seq + self.pos_embed[:, :t, :].to(device=seq.device, dtype=seq.dtype)
 
         for layer in self.transformer:

@@ -420,3 +420,191 @@ def test_real_dieza_unet_v7_vision_and_text_onnx_export(tmp_path: pathlib.Path) 
     assert res_ml["mask_u32"].shape == (96, 112) and res_ml["mask_u32"].dtype == np.uint32
     assert res_ml["geom"].shape == (8, 96, 112) and res_ml["geom"].dtype == np.float32
     assert res_ml["f4"].shape == (model.vision.f4_channels, 24, 28) and res_ml["f4"].dtype == np.float16
+
+
+def test_tiled_segmenter_blank_tile_geom_and_all_blank(tmp_path: pathlib.Path) -> None:
+    """U-22 (H9): blank tiles emit strong negative geom logits (-10.0) and all-blank pages keep geom/f4."""
+    torch.manual_seed(17)
+    model = _DummyFusableVision(num_classes=32, geom_head=True, text_head=True, f4_channels=16)
+    out_onnx = tmp_path / "v7_blank.onnx"
+    export_vision_onnx(model, out_onnx, opset=17, fuse=True, verify_shapes=((1, 1, 64, 64),))
+
+    seg = TiledOnnxSegmenter(out_onnx, tile_size=64, overlap=16, blend="hann", activation="sigmoid")
+
+    # 1. Mixed page: dark ink only in bottom-right tile so top-left tile is skipped as blank
+    mixed = np.ones((112, 112), dtype=np.float32)
+    mixed[88:110, 88:110] = 0.0
+    res_mixed = seg.predict(mixed)
+    assert res_mixed["skipped_blank_tiles"] > 0
+    assert res_mixed["geom"].shape == (8, 112, 112)
+    assert res_mixed["f4"].shape == (16, 28, 28) and res_mixed["f4"].dtype == np.float16
+    blank_geom = res_mixed["geom"][:, 8, 8]
+    for ch in (0, 1, 6, 7):
+        assert blank_geom[ch] == pytest.approx(-10.0, abs=1e-4)
+        prob = 1.0 / (1.0 + np.exp(-float(blank_geom[ch])))
+        assert prob < 1e-3
+    assert np.allclose(blank_geom[2:6], 0.0, atol=1e-6)
+
+    # 2. All-blank page must still emit geom and f4 with negative geom logits
+    blank_page = np.ones((96, 112), dtype=np.float32)
+    res_blank = seg.predict(blank_page)
+    assert res_blank["skipped_blank_tiles"] == res_blank["num_tiles"]
+    assert "geom" in res_blank and res_blank["geom"].shape == (8, 96, 112)
+    assert "f4" in res_blank and res_blank["f4"].shape == (16, 24, 28) and res_blank["f4"].dtype == np.float16
+    assert np.allclose(res_blank["geom"][[0, 1, 6, 7]], -10.0, atol=1e-4)
+    assert np.allclose(res_blank["geom"][2:6], 0.0, atol=1e-6)
+    assert np.max(1.0 / (1.0 + np.exp(-res_blank["geom"][[0, 1, 6, 7]]))) < 1e-3
+    assert np.all(res_blank["f4"] == 0.0)
+
+
+def test_tiled_segmenter_deferred_blank_jobs_update_f4_weight_and_geom(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """U-22 (H9): deferred blank tiles (dynamic output channels) update acc_f4_weight and geom logits."""
+
+    class _FakeIO:
+        def __init__(self, name: str, shape: list[object]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class _FakeDynamicSession:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.calls = 0
+
+        def get_inputs(self) -> list[_FakeIO]:
+            return [_FakeIO("input", ["b", 1, "h", "w"])]
+
+        def get_outputs(self) -> list[_FakeIO]:
+            return [
+                _FakeIO("logits", ["b", "c", "h", "w"]),
+                _FakeIO("geom", ["b", "g", "h", "w"]),
+                _FakeIO("f4", ["b", "f", "h4", "w4"]),
+            ]
+
+        def run(self, output_names: list[str], feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+            self.calls += 1
+            x = feeds["input"]
+            _, _, hh, ww = x.shape
+            outs = {
+                "logits": np.full((1, 32, hh, ww), -2.0, dtype=np.float32),
+                "geom": np.full((1, 8, hh, ww), 1.5, dtype=np.float32),
+                "f4": np.full((1, 6, hh // 4, ww // 4), 2.0, dtype=np.float32),
+            }
+            return [outs[name] for name in output_names]
+
+    monkeypatch.setattr(ort, "InferenceSession", _FakeDynamicSession)
+    seg = TiledOnnxSegmenter(
+        tmp_path / "dynamic_stub.onnx", tile_size=64, overlap=16, blend="mean", activation="sigmoid"
+    )
+
+    # 64x128 with step 48 -> tiles at x=0, x=48, x=64. Put ink only at x in [104, 128)
+    # so tile 0 (x=0..64) is blank & deferred, tile 1 (x=48..112) runs and overlaps tile 0 on x=[48, 64).
+    mixed = np.ones((64, 128), dtype=np.float32)
+    mixed[:, 104:128] = 0.0
+    res_mixed = seg.predict(mixed)
+    assert res_mixed["skipped_blank_tiles"] == 1
+    assert res_mixed["geom"].shape == (8, 64, 128)
+    assert res_mixed["f4"].shape == (6, 16, 32)
+    # Purely blank region x=4 (< 48): geom logits must be -10.0, dx/dy must be 0.0
+    assert np.allclose(res_mixed["geom"][[0, 1, 6, 7], :, 4], -10.0, atol=1e-4)
+    assert np.allclose(res_mixed["geom"][2:6, :, 4], 0.0, atol=1e-6)
+    # Overlap region x4=13 (x=52, covered by blank tile 0 + non-blank tile 1 with equal mean weight 1.0):
+    # acc_f4 = 2.0, acc_f4_weight = 2.0 -> 1.0 (NOT 2.0!).
+    assert float(res_mixed["f4"][0, 4, 13]) == pytest.approx(1.0, abs=1e-2)
+
+    # All-blank dynamic-channel page must probe once and still emit geom + f4
+    res_blank = seg.predict(np.ones((64, 96), dtype=np.float32))
+    assert "geom" in res_blank and res_blank["geom"].shape == (8, 64, 96)
+    assert "f4" in res_blank and res_blank["f4"].shape == (6, 16, 24) and res_blank["f4"].dtype == np.float16
+    assert np.allclose(res_blank["geom"][[0, 1, 6, 7]], -10.0, atol=1e-4)
+    assert np.allclose(res_blank["geom"][2:6], 0.0, atol=1e-6)
+    assert np.all(res_blank["f4"] == 0.0)
+
+
+def test_roi_align_numpy_degenerate_and_inverted_boxes() -> None:
+    """U-15 (M8): _roi_align_single_numpy matches torchvision.ops.roi_align on degenerate/inverted boxes."""
+    from dieza_unet_v7.models.heads import _roi_align_single_numpy
+
+    rng = np.random.default_rng(7)
+    feat_np = rng.standard_normal((8, 16, 24)).astype(np.float32)
+    feat_t = torch.from_numpy(feat_np).unsqueeze(0)
+
+    tv_cases = [
+        ("normal", (4.0, 4.0, 40.0, 20.0)),
+        ("subpixel", (4.3, 2.7, 19.9, 15.1)),
+        ("degen_x", (10.0, 4.0, 10.0, 20.0)),
+        ("degen_y", (4.0, 10.0, 40.0, 10.0)),
+        ("degen_both", (10.0, 10.0, 10.0, 10.0)),
+        ("invert_x", (40.0, 4.0, 10.0, 20.0)),
+        ("invert_y_small", (4.0, 12.0, 40.0, 8.0)),
+        ("invert_both", (40.0, 20.0, 10.0, 4.0)),
+        ("tiny_x", (10.0, 4.0, 10.1, 20.0)),
+        ("tiny_y", (4.0, 10.0, 40.0, 10.1)),
+    ]
+    for name, (x1, y1, x2, y2) in tv_cases:
+        boxes = torch.tensor([[0.0, x1, y1, x2, y2]], dtype=torch.float32)
+        pt = tv_ops.roi_align(
+            feat_t, boxes, output_size=(4, 8), spatial_scale=0.25, sampling_ratio=0, aligned=True
+        )[0].numpy()
+        got = _roi_align_single_numpy(feat_np, x1, y1, x2, y2, 4, 8, 0.25)
+        assert got.shape == pt.shape and got.dtype == np.float32
+        assert np.allclose(got, pt, atol=1e-6), f"{name}: max_diff={np.max(np.abs(got - pt)):.3e}"
+
+    # Larger inverted-y box (where torchvision 0.29 CPU raises RuntimeError: vector too long)
+    # must safely clamp roi_height=0 and return finite zeros.
+    inv_y = _roi_align_single_numpy(feat_np, 4.0, 20.0, 40.0, 4.0, 4, 8, 0.25)
+    assert inv_y.shape == (8, 4, 8) and inv_y.dtype == np.float32
+    assert np.all(inv_y == 0.0)
+
+
+def test_text_head_onnx_parity_with_varied_right_pad_garbage(tmp_path: pathlib.Path) -> None:
+    """U-15 (M4): FP32 PyTorch vs ORT parity < 1e-4 and zero sensitivity to right-pad at x >= w_valid."""
+    from dieza_unet_v7.models import DiezaUNetV7TextHead
+
+    torch.manual_seed(31)
+    head = DiezaUNetV7TextHead(
+        in_channels=16,
+        d_model=32,
+        num_layers=2,
+        nhead=4,
+        roi_size=(16, 160),
+        roi_buckets=(48, 96, 192, 384),
+        feature_stride=4,
+    ).eval()
+
+    text_onnx = tmp_path / "text_right_pad.onnx"
+    report = export_text_onnx(head, text_onnx, f4_channels=16, opset=17, atol=1e-4, mode="roi")
+    assert report["max_abs_diff"] < 1e-4
+
+    sess = ort.InferenceSession(str(text_onnx), providers=["CPUExecutionProvider"])
+    wrapper = head.export_roi_wrapper().eval()
+
+    rng = np.random.default_rng(99)
+    base_roi = rng.standard_normal((2, 16, 16, 96)).astype(np.float32)
+    kpm = np.zeros((2, 24), dtype=np.bool_)
+    kpm[0, 16:] = True  # w_valid = 64
+    kpm[1, 10:] = True  # w_valid = 40
+
+    (ort_base,) = sess.run(["char_logits"], {"roi": base_roi, "key_padding_mask": kpm})
+    with torch.no_grad():
+        pt_base = wrapper(torch.from_numpy(base_roi), torch.from_numpy(kpm)).numpy()
+    assert float(np.max(np.abs(pt_base - ort_base))) < 1e-4
+
+    for fill_val in (50.0, -999.0, 1e4):
+        mutated = base_roi.copy()
+        mutated[0, :, :, 64:] = fill_val
+        mutated[1, :, :, 40:] = -fill_val
+        (ort_mut,) = sess.run(["char_logits"], {"roi": mutated, "key_padding_mask": kpm})
+        with torch.no_grad():
+            pt_mut = wrapper(torch.from_numpy(mutated), torch.from_numpy(kpm)).numpy()
+        assert float(np.max(np.abs(pt_mut - ort_mut))) < 1e-4
+        assert float(np.max(np.abs(ort_mut - ort_base))) == 0.0
+        assert float(np.max(np.abs(pt_mut - pt_base))) == 0.0
+
+    # Even inf / NaN in right-pad at x >= w_valid must produce finite, identical ORT outputs
+    nan_inf_roi = base_roi.copy()
+    nan_inf_roi[0, :, :, 64:] = np.nan
+    nan_inf_roi[1, :, :, 40:] = np.inf
+    (ort_nan_inf,) = sess.run(["char_logits"], {"roi": nan_inf_roi, "key_padding_mask": kpm})
+    assert np.all(np.isfinite(ort_nan_inf))
+    assert float(np.max(np.abs(ort_nan_inf - ort_base))) == 0.0
