@@ -32,6 +32,7 @@ from dieza_unet_v7.data import (
     CHORAL_REMARKS,
     CHURCH_SLAVONIC_WORDS,
     EUROPEAN_LATIN_WORDS,
+    GREEK_CHORAL_WORDS,
     RUSSIAN_MODERN_WORDS,
     ChoralOmrDataset,
     ScanAugmentor,
@@ -634,15 +635,19 @@ def test_xml_banks_coverage_and_zero_unk():
         assert ch in ru_text, f"Missing modern Russian char {ch!r}"
 
     cs_text = "".join("".join(w) for w in CHURCH_SLAVONIC_WORDS)
-    for ch in "ѣѢіІѳѲѵѴъ":
-        assert ch in cs_text, f"Missing Church Slavonic char {ch!r}"
+    for ch in "ѣѢіІѳѲѵѴъҐґ":
+        assert ch in cs_text, f"Missing Church Slavonic / East-Slavic char {ch!r}"
 
     eu_text = "".join("".join(w) for w in EUROPEAN_LATIN_WORDS)
-    for ch in "éèùłščžżóöüäñß":
+    for ch in "éèùłščžżóöüäñßŒœŸĐđŐőŰűĀāĒēĪīŌōŪūĖėĮįŲųĢģĶķĻļŅņŖŗĂăȘșȚțĹĺĽľŔŕÐð¿¡·":
         assert ch in eu_text, f"Missing European diacritic char {ch!r}"
 
+    grk_text = "".join("".join(w) for w in GREEK_CHORAL_WORDS)
+    for ch in "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρσςτυφχψωΆΈΉΊΌΎΏάέήίόύώΐΰϊϋΪΫ":
+        assert ch in grk_text, f"Missing Greek char {ch!r}"
+
     # Verify EVERY character in every bank and remark is in CHORAL_ALPHABET (zero <unk> leaks)
-    for bank in (RUSSIAN_MODERN_WORDS, CHURCH_SLAVONIC_WORDS, EUROPEAN_LATIN_WORDS):
+    for bank in (RUSSIAN_MODERN_WORDS, CHURCH_SLAVONIC_WORDS, EUROPEAN_LATIN_WORDS, GREEK_CHORAL_WORDS):
         for word in bank:
             for syl in word:
                 assert validate_choral_text(syl), f"Invalid char in {syl!r}"
@@ -656,7 +661,7 @@ def test_xml_banks_coverage_and_zero_unk():
 
 
 def test_xml_and_mxl_injection_preserves_syllabic_and_extend():
-    for mode in ("russian", "slavonic", "european", "mixed"):
+    for mode in ("russian", "slavonic", "european", "greek", "mixed"):
         out_xml, records = inject_lyrics_into_musicxml(_SAMPLE_MUSICXML, mode=mode, seed=123)
         assert len(records) == 7  # 6 lyrics + 1 direction remark
         for rec in records:

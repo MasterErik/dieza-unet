@@ -389,7 +389,7 @@ class DiezaUNetV7TextHead(nn.Module):
          (per-pixel channel-only ``LayerNorm2d`` avoids both BatchNorm running-stats drift and
          GroupNorm spatial leakage from right-padded columns into valid timesteps).
       3. 1D positional encoding + ONNX-safe Transformer Encoder with explicit ``key_padding_mask``.
-      4. Linear projection to ``len(CHORAL_ALPHABET)`` (263 classes, index 0 = CTC blank).
+      4. Linear projection to ``len(CHORAL_ALPHABET)`` (index 0 = CTC blank).
     """
 
     def __init__(

@@ -149,6 +149,9 @@ CHURCH_SLAVONIC_WORDS: tuple[tuple[str, ...], ...] = (
     ("мо", "ле", "ні", "емъ"),
     ("мѵ", "ро", "но", "сицъ"),
     ("благо", "слов", "ле", "ніе"),
+    # Regional East-Slavic Cyrillic extension (Ґґ)
+    ("ґрунтъ",),
+    ("Ґре", "ки"),
 )
 
 EUROPEAN_LATIN_WORDS: tuple[tuple[str, ...], ...] = (
@@ -208,6 +211,111 @@ EUROPEAN_LATIN_WORDS: tuple[tuple[str, ...], ...] = (
     ("ma", "ña", "ni", "ta"),
     ("é", "cla", "tan", "te"),
     ("fröh", "li", "che", "re"),
+    # French (ŒœŸ), South Slavic (Đđ), Hungarian (ŐőŰű), Baltic (LV/LT),
+    # Romanian (ĂăȘșȚț), Czech/Slovak (ĹĺĽľŔŕ), Icelandic/Faroese (Ðð), ES/CA (¿¡·)
+    ("cœur",),
+    ("Œu", "vre"),
+    ("Ÿ", "ser"),
+    ("đur", "đev"),
+    ("Đa", "ko", "vo"),
+    ("ő", "sz"),
+    ("Ő", "si"),
+    ("ű", "r"),
+    ("Ű", "z"),
+    ("Ā", "men"),
+    ("ā", "rā"),
+    ("Ē", "riks"),
+    ("ē", "da"),
+    ("Ī", "va"),
+    ("ī", "ss"),
+    ("Ō", "di"),
+    ("ō", "la"),
+    ("Ū", "de", "nis"),
+    ("ū", "dens"),
+    ("Ė", "jo"),
+    ("ė", "d"),
+    ("Į", "sta", "ta"),
+    ("į", "e"),
+    ("Ų", "kiai"),
+    ("ų", "ū"),
+    ("Ģ", "ir", "ts"),
+    ("ģ", "i", "me", "ne"),
+    ("Ķ", "er", "s"),
+    ("ķ", "i", "rs"),
+    ("Ļ", "au", "dis"),
+    ("ļ", "o", "ti"),
+    ("Ņ", "e", "m"),
+    ("ņ", "e", "mt"),
+    ("Ŗ", "a", "d"),
+    ("ŗ", "i"),
+    ("Ă", "s"),
+    ("ă", "t"),
+    ("Ș", "i"),
+    ("ș", "i"),
+    ("Ț", "a", "ră"),
+    ("ț", "a"),
+    ("Ĺ", "u", "bi"),
+    ("ĺ", "n"),
+    ("Ľ", "ud"),
+    ("ľ", "u", "dia"),
+    ("Ŕ", "u", "ta"),
+    ("ŕ", "t"),
+    ("Ð", "ó"),
+    ("ð", "i"),
+    ("¿Qué?",),
+    ("¡Vi", "va!"),
+    ("a·la",),
+)
+
+GREEK_CHORAL_WORDS: tuple[tuple[str, ...], ...] = (
+    # Covers monotonic Greek Α..Ω, α..ω, ς, ΆΈΉΊΌΎΏ, άέήίόύώ, ΐΰϊϋΪΫ
+    ("Κύ", "ρι", "ε"),
+    ("ε", "λέ", "η", "σον"),
+    ("Α", "μήν"),
+    ("Δό", "ξα"),
+    ("Ά", "γι", "ος"),
+    ("Ω", "σαν", "νά"),
+    ("Ι", "η", "σούς"),
+    ("Χρι", "στός"),
+    ("Πνεύ", "μα"),
+    ("Θε", "ός"),
+    ("Φως",),
+    ("Ζω", "ή"),
+    ("Σο", "φί", "α"),
+    ("Ψαλ", "μός"),
+    ("Χαί", "ρε"),
+    ("Πα", "τήρ"),
+    ("Μή", "τηρ"),
+    ("Νυν",),
+    ("Τι", "μή"),
+    ("Λό", "γος"),
+    ("Ύ", "μνος"),
+    ("Έ", "λε", "ος"),
+    ("Ή", "χος"),
+    ("Ό", "ρθρος"),
+    ("Ί", "δι", "ος"),
+    ("Βα", "σι", "λεύς"),
+    ("Γα", "λή", "νη"),
+    ("Ξέ", "νος"),
+    ("Ρή", "μα"),
+    ("Ει", "ρή", "νη"),
+    ("Α", "γά", "πη"),
+    ("Ζέ", "σις"),
+    ("ΐ", "α"),
+    ("πρα", "ΰς"),
+    ("ϊ", "δού"),
+    ("ϋ", "μνος"),
+    ("Ϊ", "δε"),
+    ("Ϋ", "δα"),
+    ("Ώ", "ρα"),
+    ("Η", "μέ", "ρα"),
+    ("Ο", "υ", "ρα", "νός"),
+    ("Υ", "ι", "ός"),
+    ("βα", "σι", "λεί", "α"),
+    ("ζω", "ή"),
+    ("κύ", "ρι", "ε"),
+    ("ψυ", "χή"),
+    ("α", "ιώ", "να"),
 )
 
 CHORAL_REMARKS: tuple[str, ...] = (
@@ -240,6 +348,7 @@ WORD_BANKS: dict[str, tuple[tuple[str, ...], ...]] = {
     "russian": RUSSIAN_MODERN_WORDS,
     "slavonic": CHURCH_SLAVONIC_WORDS,
     "european": EUROPEAN_LATIN_WORDS,
+    "greek": GREEK_CHORAL_WORDS,
 }
 
 _FORBIDDEN_TOKENS: frozenset[str] = frozenset({CTC_BLANK, TEXT_UNK})
@@ -327,14 +436,18 @@ def _choose_bank_name(mode: str, rng: np.random.Generator) -> str:
     if mode in WORD_BANKS:
         return mode
     if mode == "mixed":
-        # 50% modern Russian, 30% Church Slavonic, 20% European Latin
+        # 45% modern Russian, 25% Church Slavonic, 20% European Latin, 10% Greek
         p = float(rng.random())
-        if p < 0.50:
+        if p < 0.45:
             return "russian"
-        if p < 0.80:
+        if p < 0.70:
             return "slavonic"
-        return "european"
-    raise ValueError(f"Unknown injection mode {mode!r}; expected 'mixed', 'russian', 'slavonic', or 'european'")
+        if p < 0.90:
+            return "european"
+        return "greek"
+    raise ValueError(
+        f"Unknown injection mode {mode!r}; expected 'mixed', 'russian', 'slavonic', 'european', or 'greek'"
+    )
 
 
 def _inject_into_xml_tree(

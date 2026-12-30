@@ -550,3 +550,33 @@ def test_build_shards_survives_native_renderer_crash(tmp_path: pathlib.Path):
     assert summary["failed_scores"] == 1
     assert summary["errors"][0]["score_id"].startswith("crash")
     assert "crashed" in summary["errors"][0]["error"]
+
+
+def test_european_and_greek_text_normalization_diacritics_and_font_guard():
+    from lxml import etree
+
+    from dieza_unet_v7.data.svg_renderer import (
+        _has_upper_diacritic,
+        _inject_text_font_css,
+        _normalize_text_for_choral,
+    )
+
+    assert _normalize_text_for_choral("„Hallo“ ‚Welt’ Şi Ţară") == '"Hallo" \'Welt\' Și Țară'
+
+    for below_ch in "ȘșȚțĢģĶķĻļŅņŖŗĮįŲųᾳῃῳ":
+        assert not _has_upper_diacritic(below_ch), f"{below_ch!r} must not be marked as upper diacritic"
+    for upper_ch in "ŸŐőŰűĀāĖėĂăĹĺĽľŔŕΆάΈέώΐ":
+        assert _has_upper_diacritic(upper_ch), f"{upper_ch!r} must be marked as upper diacritic"
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" class="definition-scale">'
+        '<g class="syl"><text id="t_grk">Κύριε</text><text id="t_lat">schön</text></g>'
+        '</svg>'
+    )
+    for bad_font in ("PT Serif", "Charis SIL"):
+        patched = _inject_text_font_css(svg, text_font=bad_font)
+        root = etree.fromstring(patched.encode("utf-8"))
+        t_grk = root.xpath("//*[@id='t_grk']")[0]
+        t_lat = root.xpath("//*[@id='t_lat']")[0]
+        assert t_grk.get("font-family") == "'Tinos', 'DejaVu Serif', serif"
+        assert bad_font in (t_lat.get("font-family") or "")

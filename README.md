@@ -6,6 +6,7 @@
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
 - **Как обучать (три среды):** [docs/TRAINING.md](docs/TRAINING.md).
 - **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md).
+- **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP_PLAN.md](docs/CLEANUP_PLAN.md).
 - **Архив отчётов Этапа 0** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` отклонены как OMR): [docs/archive/](docs/archive/).
 
 ## Структура репозитория

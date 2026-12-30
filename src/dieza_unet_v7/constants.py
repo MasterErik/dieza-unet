@@ -134,12 +134,31 @@ _LATIN_DIACRITICS = (
     "ĄąĆćČčĎďĘęĚěŁłŃńŇňŘřŚśŠšŤťŮůŹźŻżŽž"
 )
 _DIGITS_AND_PUNCT = '0123456789 -–—.,;:!?()\'"«»/+=№[]#'
+# Appended strictly at the end so existing token IDs 0..262 stay unchanged.
+# Welsh (ŴŵŶŷ) is intentionally excluded; German quotes „“‚’ and obsolete Romanian ŞşŢţ
+# are normalized in svg_renderer._normalize_text_for_choral().
+_CYRILLIC_EXT = "Ґґ"
+_LATIN_EUROPEAN_EXT = "ŒœŸĐđŐőŰűĀāĒēĪīŌōŪūĖėĮįŲųĢģĶķĻļŅņŖŗĂăȘșȚțĹĺĽľŔŕÐð"
+_EUROPEAN_PUNCT_EXT = "¿¡·"
+_GREEK_MONOTONIC = (
+    "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ"
+    "αβγδεζηθικλμνξοπρσςτυφχψω"
+    "ΆΈΉΊΌΎΏάέήίόύώΐΰϊϋΪΫ"
+)
 
 CHORAL_ALPHABET: tuple[str, ...] = (
     CTC_BLANK,
     TEXT_UNK,
     *dict.fromkeys(
-        _CYRILLIC_MODERN + _CYRILLIC_ARCHAIC + _LATIN_BASIC + _LATIN_DIACRITICS + _DIGITS_AND_PUNCT
+        _CYRILLIC_MODERN
+        + _CYRILLIC_ARCHAIC
+        + _LATIN_BASIC
+        + _LATIN_DIACRITICS
+        + _DIGITS_AND_PUNCT
+        + _CYRILLIC_EXT
+        + _LATIN_EUROPEAN_EXT
+        + _EUROPEAN_PUNCT_EXT
+        + _GREEK_MONOTONIC
     ),
 )
 
