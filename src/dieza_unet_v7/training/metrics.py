@@ -107,8 +107,8 @@ class IoUAccumulator:
         pred_bin, target_bin = _to_binary_masks(
             preds, targets, self.num_classes, self.multilabel, self.threshold
         )
-        inter = (pred_bin & target_bin).sum(dim=(0, 2, 3)).to(dtype=torch.float64, device="cpu")
-        union = (pred_bin | target_bin).sum(dim=(0, 2, 3)).to(dtype=torch.float64, device="cpu")
+        inter = (pred_bin & target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.float64)
+        union = (pred_bin | target_bin).sum(dim=(0, 2, 3)).cpu().to(torch.float64)
         self.intersection += inter
         self.union += union
 
