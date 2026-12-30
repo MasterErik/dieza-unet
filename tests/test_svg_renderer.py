@@ -580,3 +580,295 @@ def test_european_and_greek_text_normalization_diacritics_and_font_guard():
         t_lat = root.xpath("//*[@id='t_lat']")[0]
         assert t_grk.get("font-family") == "'Tinos', 'DejaVu Serif', serif"
         assert bad_font in (t_lat.get("font-family") or "")
+
+
+def test_fail_on_empty_text_isolated_from_dynamic_use_glyphs(tmp_path: pathlib.Path):
+    """U-01 (M1): <g class='dynam'><use> glyphs must neither cause false positives nor mask 0-ink <text>."""
+    from lxml import etree
+
+    empty_dir = tmp_path / "empty_fonts"
+    empty_dir.mkdir()
+
+    # Valid dynamic-only SVG (<use> path, NO <text> anywhere) must NOT falsely raise
+    xml_dyn_use = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type><dynamics><f/></dynamics></direction-type>
+      </direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    svg_use_root = etree.fromstring(render_musicxml_to_svgs(xml_dyn_use, font="Leipzig", text_font="Tinos")[0])
+    # Strip <g class="mNum"> and <g class="label"> so ONLY <g class="dynam"><use> remains as text-like class
+    for el in list(svg_use_root.iter()):
+        cls = set((el.get("class") or "").split())
+        if cls & {"mNum", "label", "labelAbbr"}:
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+    svg_use_only = etree.tostring(svg_use_root, encoding="utf-8")
+    res_use_only = rasterize_svg_to_multilabel(
+        svg_use_only,
+        dpi_scale=1.0,
+        normalize_interline=True,
+        font_dirs=[empty_dir],
+        skip_system_fonts=True,
+        fail_on_empty_text=True,
+    )
+    assert _bit_count(res_use_only["mask_u32"], "Dynamic") > 0
+
+    # Adding <g class="dynam"><text>cresc.</text></g> alongside <g class="dynam"><use> MUST raise
+    xml_dyn_text = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type><dynamics><f/></dynamics></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><dynamics><other-dynamics>cresc.</other-dynamics></dynamics></direction-type>
+      </direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    svg_dyn_text_root = etree.fromstring(
+        render_musicxml_to_svgs(xml_dyn_text, font="Leipzig", text_font="Tinos")[0]
+    )
+    for el in list(svg_dyn_text_root.iter()):
+        cls = set((el.get("class") or "").split())
+        if cls & {"mNum", "label", "labelAbbr"}:
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+    with pytest.raises(RuntimeError, match="Dynamic"):
+        rasterize_svg_to_multilabel(
+            etree.tostring(svg_dyn_text_root, encoding="utf-8"),
+            dpi_scale=1.0,
+            normalize_interline=True,
+            font_dirs=[empty_dir],
+            skip_system_fonts=True,
+            fail_on_empty_text=True,
+        )
+
+    # <g class="mNum"><text>1</text></g> alongside <g class="dynam"><use> MUST raise mentioning BarNumber
+    svg_mnum_root = etree.fromstring(render_musicxml_to_svgs(xml_dyn_use, font="Leipzig", text_font="Tinos")[0])
+    for el in list(svg_mnum_root.iter()):
+        cls = set((el.get("class") or "").split())
+        if cls & {"label", "labelAbbr"}:
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+    with pytest.raises(RuntimeError, match="BarNumber"):
+        rasterize_svg_to_multilabel(
+            etree.tostring(svg_mnum_root, encoding="utf-8"),
+            dpi_scale=1.0,
+            normalize_interline=True,
+            font_dirs=[empty_dir],
+            skip_system_fonts=True,
+            fail_on_empty_text=True,
+        )
+
+
+def test_spanning_slurs_and_ties_on_page1_invalidate_distant_endpoints():
+    """U-02 (H5): distant cross-system slur/tie endpoints on Page 1 must get valid=False."""
+    import math
+
+    from lxml import etree
+
+    measures = []
+    for m in range(1, 17):
+        tie_s = '<tied type="start"/>' if m in (1, 3, 5, 7, 9, 11, 13, 15) else ""
+        tie_e = '<tied type="stop"/>' if m in (2, 4, 6, 8, 10, 12, 14, 16) else ""
+        slur_s = '<slur type="start" number="1"/>' if m in (2, 6, 10, 14) else ""
+        slur_e = '<slur type="stop" number="1"/>' if m in (3, 7, 11, 15) else ""
+        attrs = (
+            "<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time>"
+            "<clef><sign>G</sign><line>2</line></clef></attributes>"
+            if m == 1
+            else ""
+        )
+        if m % 2 == 1:
+            measures.append(
+                f'<measure number="{m}">{attrs}'
+                f'<note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice>'
+                f"<type>half</type><notations>{tie_e}{slur_e}</notations></note>"
+                f'<note><pitch><step>E</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice>'
+                f"<type>half</type><notations>{tie_s}</notations></note></measure>"
+            )
+        else:
+            measures.append(
+                f'<measure number="{m}">'
+                f'<note><pitch><step>E</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice>'
+                f"<type>half</type><notations>{tie_e}</notations></note>"
+                f'<note><pitch><step>G</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice>'
+                f"<type>half</type><notations>{slur_s}</notations></note></measure>"
+            )
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<score-partwise version="3.1">'
+        '<part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>'
+        f'<part id="P1">{"".join(measures)}</part></score-partwise>'
+    ).encode()
+
+    svgs = render_musicxml_to_svgs(xml, font="Leipzig", scale=100, page_width=1050, page_height=1000, max_pages=2)
+    assert len(svgs) >= 1
+    root = etree.fromstring(svgs[0])
+    dom_classes = [
+        set((el.get("class") or "").split())
+        for el in root.iter()
+        if (el.tag.rsplit("}", 1)[-1] == "g") and (set((el.get("class") or "").split()) & {"slur", "tie"})
+    ]
+    assert any("spanning" in c and "slur" in c for c in dom_classes)
+    assert any("spanning" in c and "tie" in c for c in dom_classes)
+
+    res = rasterize_svg_to_multilabel(svgs[0], dpi_scale=1.0, normalize_interline=True)
+    il = res["interline_px"]
+    assert len(res["slurs"]) == len(dom_classes)
+
+    # Every continuation spanning arc must have start_valid=False (distant startid on previous system)
+    # and every distant cross-system endpoint must stay within the local threshold when marked valid.
+    saw_invalid_spanning_start = False
+    saw_invalid_first_half_end = False
+    for cls, s in zip(dom_classes, res["slurs"], strict=True):
+        ds = math.hypot(s["start_xy"][0] - s["target_start_xy"][0], s["start_xy"][1] - s["target_start_xy"][1])
+        de = math.hypot(s["end_xy"][0] - s["target_end_xy"][0], s["end_xy"][1] - s["target_end_xy"][1])
+        if s["start_valid"]:
+            assert ds <= 8.0 * il, f"Valid start endpoint too far: {ds:.1f}px ({ds / il:.2f} IL), cls={cls}"
+        else:
+            assert ds == 0.0
+        if s["end_valid"]:
+            assert de <= 8.0 * il, f"Valid end endpoint too far: {de:.1f}px ({de / il:.2f} IL), cls={cls}"
+        else:
+            assert de == 0.0
+        if "spanning" in cls and not s["start_valid"]:
+            saw_invalid_spanning_start = True
+        if "spanning" not in cls and not s["end_valid"]:
+            saw_invalid_first_half_end = True
+
+    assert saw_invalid_spanning_start
+    assert saw_invalid_first_half_end
+
+    # Legitimate steep 2-octave stem-side and cross-chord slurs on the same system must stay valid
+    steep_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time>
+      <clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type>
+      <stem>up</stem><notations><slur type="start" number="1" placement="above"/></notations></note>
+      <note><chord/><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+      <note><pitch><step>C</step><octave>6</octave></pitch><duration>2</duration><voice>1</voice><type>half</type>
+      <stem>down</stem><notations><slur type="stop" number="1"/></notations></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    steep_res = rasterize_svg_to_multilabel(
+        render_musicxml_to_svgs(steep_xml, font="Leipzig", page_width=2100, max_pages=1)[0],
+        normalize_interline=True,
+    )
+    assert len(steep_res["slurs"]) == 1
+    assert steep_res["slurs"][0]["start_valid"] and steep_res["slurs"][0]["end_valid"]
+
+
+@pytest.mark.parametrize("font", ["Leipzig", "Bravura"])
+def test_mixed_words_and_dynamics_isolated_bboxes_and_classes(font: str):
+    """U-27 (H6): prose in mixed <words>+<dynamics> goes to Text (22) and mf keeps full dynamic bbox."""
+    mixed_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type><words>Più mosso</words></direction-type>
+        <direction-type><dynamics><mf/></dynamics></direction-type>
+      </direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <direction placement="below">
+        <direction-type><words>poco</words></direction-type>
+        <direction-type><dynamics><f/></dynamics></direction-type>
+        <direction-type><words>espr.</words></direction-type>
+      </direction>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>""".encode()
+
+    svgs = render_musicxml_to_svgs(mixed_xml, font=font, text_font="Tinos")
+    res = rasterize_svg_to_multilabel(
+        svgs[0],
+        dpi_scale=1.0,
+        normalize_interline=True,
+        skip_system_fonts=True,
+    )
+    by_text = {tb["text"]: tb for tb in res["text_boxes"]}
+
+    assert "Più mosso" in by_text
+    assert "mf" in by_text
+    assert "poco" in by_text
+    assert "f" in by_text
+    assert "espr." in by_text
+
+    piu = by_text["Più mosso"]
+    mf = by_text["mf"]
+    assert piu["kind"] == "other"
+    assert mf["kind"] == "dynamic"
+
+    piu_w = piu["bbox"][2] - piu["bbox"][0]
+    piu_h = piu["bbox"][3] - piu["bbox"][1]
+    mf_w = mf["bbox"][2] - mf["bbox"][0]
+    mf_h = mf["bbox"][3] - mf["bbox"][1]
+    # Real rasterized bboxes (previously mf collapsed to 3x5 on Leipzig and 12x20 on Bravura)
+    assert 150.0 <= piu_w <= 220.0 and 25.0 <= piu_h <= 45.0, f"{font} Più mosso bbox={piu['bbox']}"
+    assert 50.0 <= mf_w <= 80.0 and 40.0 <= mf_h <= 70.0, f"{font} mf bbox={mf['bbox']}"
+
+    # Verify prose 'Più mosso' sits in Text (22) and NOT falsely in Dynamic (27)
+    mask_u32 = res["mask_u32"]
+    txt_bit = np.uint32(1) << np.uint32(CLASS_TO_ID["Text"])
+    dyn_bit = np.uint32(1) << np.uint32(CLASS_TO_ID["Dynamic"])
+    x1, y1, x2, y2 = (int(v) for v in piu["bbox"])
+    safe_x2 = max(x1 + 1, x2 - 15)  # exclude minor natural glyph overlap right beside mf
+    piu_crop = mask_u32[y1:y2, x1:safe_x2]
+    assert int(np.count_nonzero((piu_crop & txt_bit) != 0)) > 500
+    assert int(np.count_nonzero((piu_crop & dyn_bit) != 0)) == 0
+
+    mx1, my1, mx2, my2 = (int(v) for v in mf["bbox"])
+    safe_mx1 = min(mx2 - 1, mx1 + 10)  # exclude minor edge overlap with Più mosso on left
+    safe_mx2 = max(safe_mx1 + 1, mx2 - 10)  # exclude descender edge overlap with 'poco' in bar 2 on right
+    mf_crop = mask_u32[my1:my2, safe_mx1:safe_mx2]
+    assert int(np.count_nonzero((mf_crop & dyn_bit) != 0)) > 500
+    assert int(np.count_nonzero((mf_crop & txt_bit) != 0)) == 0
+
+    # TextDiacritic (31) captures 'ù' in Più mosso without painting blank paper
+    dia_mask = (mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["TextDiacritic"]))) != 0
+    txt_union = ((mask_u32 & txt_bit) != 0) | ((mask_u32 & dyn_bit) != 0) | (
+        (mask_u32 & (np.uint32(1) << np.uint32(CLASS_TO_ID["BarNumber"]))) != 0
+    )
+    assert int(dia_mask.sum()) > 0
+    assert int((dia_mask & ~txt_union).sum()) == 0

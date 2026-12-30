@@ -16,11 +16,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from dieza_unet_v7.constants import CHAR_TO_ID, CTC_BLANK, ID_TO_CHAR, TEXT_UNK
+from dieza_unet_v7.constants import CHAR_TO_ID, CTC_BLANK, ID_TO_CHAR, TEXT_UNK, V6_CLASSES
 from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER
 
 _CTC_BLANK_ID = CHAR_TO_ID[CTC_BLANK]
 _TEXT_UNK_ID = CHAR_TO_ID[TEXT_UNK]
+_STAFF_CLASS_ID = V6_CLASSES.index("Staff")
 
 
 def encode_text_targets(strings: Sequence[str]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -177,31 +178,32 @@ class FocalTverskyLoss(nn.Module):
                 pt = torch.exp(-ce).clamp(min=self.eps, max=1.0)
                 focal_map = ((1.0 - pt) ** self.gamma) * ce
 
-                # Accumulate in float64 on CPU/CUDA (avoids FP32 cancellation in sum(p)-tp, U-30; MPS uses f32)
-                acc_dtype = torch.float32 if logits.device.type == "mps" else torch.float64
                 if w3 is not None:
                     focal_loss = (focal_map * w3).sum() / w3.sum().clamp_min(self.eps)
-                    w_flat = w3.reshape(-1).to(acc_dtype)
-                    wp_sum = (probs.to(acc_dtype) * w4.to(acc_dtype)).sum(dim=(0, 2, 3))
                 else:
                     focal_loss = focal_map.mean()
-                    w_flat = None
-                    wp_sum = probs.to(acc_dtype).sum(dim=(0, 2, 3))
 
-                # Memory-efficient exact Tversky without allocating [B, H, W, C] int64 one_hot
-                idx_flat = targets_idx.reshape(-1)
-                p_y = probs.gather(1, targets_idx.unsqueeze(1)).squeeze(1).reshape(-1).to(acc_dtype)
-                tp = torch.zeros(c, device=logits.device, dtype=acc_dtype)
-                wy = torch.zeros(c, device=logits.device, dtype=acc_dtype)
-                if w_flat is not None:
-                    tp = tp.scatter_add(0, idx_flat, p_y * w_flat)
-                    wy = wy.scatter_add(0, idx_flat, w_flat)
-                else:
-                    tp = tp.scatter_add(0, idx_flat, p_y)
-                    wy = wy.scatter_add(0, idx_flat, torch.ones_like(p_y))
-                fp = (wp_sum - tp).clamp_min(0.0).float()
-                fn = (wy - tp).clamp_min(0.0).float()
-                tp = tp.float()
+                # Direct float32 tp/fp/fn without float64 casting, [B, H, W, C] one_hot, or
+                # wp_sum - tp / wy - tp cancellation (U-F04 / U-30). Row-wise scatter_add keeps
+                # reduction error near float32 epsilon with only [H, C] scratch memory.
+                tp = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                fp = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                fn = torch.zeros(c, device=logits.device, dtype=torch.float32)
+                zeros_hc = torch.zeros((h, c), device=logits.device, dtype=torch.float32)
+                for bi in range(b):
+                    idx_bi = targets_idx[bi]
+                    idx_bi_1 = idx_bi.unsqueeze(0)
+                    p_bi = probs[bi]
+                    wp_bi = p_bi * w4[bi] if w4 is not None else p_bi
+                    fp = fp + wp_bi.scatter(0, idx_bi_1, 0.0).sum(dim=(1, 2))
+                    p_y_bi = p_bi.gather(0, idx_bi_1).squeeze(0)
+                    fn_y_bi = 1.0 - p_y_bi
+                    if w3 is not None:
+                        w_bi = w3[bi]
+                        p_y_bi = p_y_bi * w_bi
+                        fn_y_bi = fn_y_bi * w_bi
+                    tp = tp + zeros_hc.scatter_add(1, idx_bi, p_y_bi).sum(dim=0)
+                    fn = fn + zeros_hc.scatter_add(1, idx_bi, fn_y_bi).sum(dim=0)
             elif targets.ndim == 4:
                 targets_oh = targets.to(device=logits.device, dtype=torch.float32)
                 ce = -(targets_oh * log_probs).sum(dim=1)
@@ -506,6 +508,16 @@ class DiezaMultiTaskLoss(nn.Module):
         )
 
     @staticmethod
+    def _normalize_weight_4d(weight: torch.Tensor, name: str) -> torch.Tensor:
+        if weight.ndim == 3:
+            return weight.unsqueeze(1).float()
+        if weight.ndim == 4 and weight.shape[1] == 1:
+            return weight.float()
+        raise ValueError(
+            f"Expected {name} of shape [B, H, W] or [B, 1, H, W], got {tuple(weight.shape)}"
+        )
+
+    @staticmethod
     def _downsample_targets_for_ds(
         targets: torch.Tensor,
         size: tuple[int, int],
@@ -514,10 +526,12 @@ class DiezaMultiTaskLoss(nn.Module):
     ) -> torch.Tensor:
         """Stroke-preserving Deep Supervision downsampling (U-09).
 
-        - Softmax 3D int64 [B, H, W]: per-class binary adaptive_max_pool2d projected via V6_PRIORITY_ORDER
-          so 1-2px staff lines, dots, and accidentals survive without Other(23) overwriting them.
-        - Sigmoid 4D float32 [B, C, H, W]: adaptive_max_pool2d on FG channels 1..C-1 for 1/2 & 1/4
-          (adaptive_avg_pool2d thresholded at 0.25 for 1/8 so 2.5px staff spacing doesn't merge),
+        - Softmax 3D int64 [B, H, W]: per-class binary pooling projected via V6_PRIORITY_ORDER
+          so thin symbols survive without Other(23) overwriting them. At 1/8 scale (scale_idx >= 2),
+          the >= 0.25 adaptive_avg_pool2d threshold is restricted to Staff (class 1) so adjacent
+          staff lines don't merge while 1 px Dot/Slur/etc. strokes survive via max pooling.
+        - Sigmoid 4D float32 [B, C, H, W]: adaptive_max_pool2d on FG channels 1..C-1; at 1/8 scale
+          (scale_idx >= 2), only Staff (class 1, fg index 0) uses adaptive_avg_pool2d >= 0.25,
           with BG channel 0 strictly recomputed as ``1 - max(fg_ds)``.
         """
         if targets.shape[-2:] == size:
@@ -532,10 +546,10 @@ class DiezaMultiTaskLoss(nn.Module):
             remaining = [c for c in range(1, num_classes) if c not in priority]
             for cid in priority + remaining:
                 cls_bin = (targets == cid).unsqueeze(1).float()
-                if scale_idx < 2:
-                    pooled = F.adaptive_max_pool2d(cls_bin, size).squeeze(1) > 0.5
-                else:
+                if scale_idx >= 2 and cid == _STAFF_CLASS_ID:
                     pooled = F.adaptive_avg_pool2d(cls_bin, size).squeeze(1) >= 0.25
+                else:
+                    pooled = F.adaptive_max_pool2d(cls_bin, size).squeeze(1) > 0.5
                 out = torch.where(pooled, torch.full_like(out, cid), out)
             return out
 
@@ -545,45 +559,52 @@ class DiezaMultiTaskLoss(nn.Module):
             return F.adaptive_max_pool2d(t_f, size).to(dtype=targets.dtype)
 
         fg = t_f[:, 1:]
-        if scale_idx < 2:
-            fg_ds = F.adaptive_max_pool2d(fg, size)
+        if scale_idx >= 2:
+            # Restrict >= 0.25 density threshold on 1/8 scale to Staff (class 1, fg index 0)
+            # so 2.5px staff spacing doesn't merge while 1 px Dot/Slur strokes survive.
+            staff_ds = (F.adaptive_avg_pool2d(fg[:, 0:1], size) >= 0.25).float()
+            if fg.shape[1] > 1:
+                other_fg_ds = F.adaptive_max_pool2d(fg[:, 1:], size)
+                fg_ds = torch.cat([staff_ds, other_fg_ds], dim=1)
+            else:
+                fg_ds = staff_ds
         else:
-            # On 1/8 scale (2.5px staff spacing), avoid max_pool merging adjacent staff lines
-            fg_ds = (F.adaptive_avg_pool2d(fg, size) >= 0.25).float()
+            fg_ds = F.adaptive_max_pool2d(fg, size)
         bg_ds = (1.0 - fg_ds.max(dim=1, keepdim=True).values).clamp(0.0, 1.0)
         return torch.cat([bg_ds, fg_ds], dim=1).to(dtype=targets.dtype)
 
-    @staticmethod
+    @classmethod
     def _downsample_weights_for_ds(
+        cls,
         overlap_weight: torch.Tensor | None,
         confidence_weight: torch.Tensor | None,
         size: tuple[int, int],
     ) -> torch.Tensor | None:
         """Pool overlap_weight and confidence_weight SEPARATELY before multiplying (U-09 / U-20).
 
-        Prevents max_pool from pulling an uncertain (0.0) cell up to 3.0 via a single confident pixel.
+        Normalizes both inputs to [B, 1, H, W] before combining so mixed [B, H, W] / [B, 1, H, W]
+        shapes never broadcast to [B, B, H, W]. Prevents max_pool from pulling an uncertain (0.0)
+        cell up to 3.0 via a single confident pixel.
         """
         ds_ow: torch.Tensor | None = None
         if overlap_weight is not None:
-            ow_4d = overlap_weight.unsqueeze(1).float() if overlap_weight.ndim == 3 else overlap_weight.float()
+            ow_4d = cls._normalize_weight_4d(overlap_weight, "overlap_weight")
             ds_ow = F.adaptive_avg_pool2d(ow_4d, size)
-            if overlap_weight.ndim == 3:
-                ds_ow = ds_ow.squeeze(1)
 
         ds_conf: torch.Tensor | None = None
         if confidence_weight is not None:
-            cw_4d = (
-                confidence_weight.unsqueeze(1).float()
-                if confidence_weight.ndim == 3
-                else confidence_weight.float()
-            )
+            cw_4d = cls._normalize_weight_4d(confidence_weight, "confidence_weight")
             avg_c = F.adaptive_avg_pool2d(cw_4d, size)
             # Conservative gate: cells dominated by uncertain pixels (< 0.75 avg confidence) drop to 0.0
             ds_conf = torch.where(avg_c >= 0.75, avg_c, torch.zeros_like(avg_c))
-            if confidence_weight.ndim == 3:
-                ds_conf = ds_conf.squeeze(1)
 
         if ds_ow is not None and ds_conf is not None:
+            ds_conf = ds_conf.to(device=ds_ow.device)
+            if ds_ow.shape != ds_conf.shape:
+                raise ValueError(
+                    f"Downsampled overlap_weight shape {tuple(ds_ow.shape)} does not match "
+                    f"confidence_weight shape {tuple(ds_conf.shape)}"
+                )
             return ds_ow * ds_conf
         return ds_ow if ds_ow is not None else ds_conf
 
@@ -624,9 +645,16 @@ class DiezaMultiTaskLoss(nn.Module):
         overlap_weight = self._resolve_overlap_weight(batch, targets)
         confidence_weight = batch.get("confidence_weight")
         if overlap_weight is not None and confidence_weight is not None:
-            full_weight: torch.Tensor | None = overlap_weight.float() * confidence_weight.to(
-                device=overlap_weight.device, dtype=torch.float32
+            ow_4d = self._normalize_weight_4d(overlap_weight, "overlap_weight")
+            cw_4d = self._normalize_weight_4d(confidence_weight, "confidence_weight").to(
+                device=ow_4d.device
             )
+            if ow_4d.shape != cw_4d.shape:
+                raise ValueError(
+                    f"overlap_weight shape {tuple(ow_4d.shape)} does not match "
+                    f"confidence_weight shape {tuple(cw_4d.shape)}"
+                )
+            full_weight: torch.Tensor | None = ow_4d * cw_4d
         elif overlap_weight is not None:
             full_weight = overlap_weight
         else:

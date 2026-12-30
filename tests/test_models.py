@@ -326,18 +326,43 @@ def test_text_head_boxes_and_empty() -> None:
     char_logits.mean().backward()
     assert f4.grad is not None and f4.grad.abs().sum().item() > 0.0
 
-    # Verify LayerNorm2d + key_padding_mask completely isolate ALL valid tokens t=0..15
-    # from extreme right-pad mutations outside the 11-px conv halo (x >= 76) AND direct Transformer masking (U-15)
+    # Verify conv-stage masking + LayerNorm2d + key_padding_mask completely isolate ALL valid
+    # tokens t=0..15 from ANY right-pad mutation strictly at x >= w_valid (64, NOT 76) (U-15 / M4).
     text_head.eval()
     roi_a = torch.randn(1, 128, 16, 96)
     roi_b = roi_a.clone()
-    roi_b[:, :, :, 76:] = 50.0  # outside conv receptive field of t=0..15 (max x = 4*15 + 11 = 71)
+    roi_b[:, :, :, 64:] = 50.0  # strictly at x >= w_valid=64 (inside the conv receptive halo [64:72])
     kpm_ab = torch.zeros((1, 24), dtype=torch.bool)
     kpm_ab[0, 16:] = True
     with torch.no_grad():
         out_a = text_head.forward_from_roi(roi_a, key_padding_mask=kpm_ab)
         out_b = text_head.forward_from_roi(roi_b, key_padding_mask=kpm_ab)
-    assert (out_a[:, :16, :] - out_b[:, :16, :]).abs().max().item() < 1e-5
+    assert torch.equal(out_a[:, :16, :], out_b[:, :16, :])
+    assert torch.equal(out_a, out_b)
+
+    # Also verify inf/NaN right-pad at x >= w_valid yields identical finite logits and finite grads
+    roi_nan = roi_a.clone()
+    roi_nan[:, :, :, 64:] = float("nan")
+    roi_nan[:, :, :, 80:] = float("inf")
+    roi_nan.requires_grad_(True)
+    out_nan = text_head.forward_from_roi(roi_nan, key_padding_mask=kpm_ab)
+    assert torch.isfinite(out_nan).all()
+    assert torch.equal(out_a[:, :16, :], out_nan[:, :16, :])
+    out_nan[:, :16, :].mean().backward()
+    assert roi_nan.grad is not None and torch.isfinite(roi_nan.grad).all()
+    assert float(roi_nan.grad[:, :, :, 64:].abs().max().item()) == 0.0
+
+    # Unpadded W_roi=64 must match right-padded W_roi=96 (w_valid=64) on valid tokens t=0..15
+    kpm_64 = torch.zeros((1, 16), dtype=torch.bool)
+    with torch.no_grad():
+        out_64 = text_head.forward_from_roi(roi_a[:, :, :, :64], key_padding_mask=kpm_64)
+    assert (out_64 - out_b[:, :16, :]).abs().max().item() < 1e-5
+
+    # Explicit bounds guard when T > pos_embed max_pos_len (U-15 / L3)
+    too_wide_w = (text_head.pos_embed.shape[1] + 4) * 4
+    too_wide_roi = torch.zeros((1, 128, 16, too_wide_w))
+    with pytest.raises(ValueError, match="max_pos_len"):
+        _ = text_head.forward_from_roi(too_wide_roi, key_padding_mask=None)
 
     # Direct TransformerEncoderLayer isolation test: mutating any masked token t=16..23 has 0 effect on t=0..15
     seq_a = torch.randn(1, 24, 128)

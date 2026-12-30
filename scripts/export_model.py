@@ -143,6 +143,39 @@ def _artifact_base_record(
     }
 
 
+def _finalize_quantized_artifact(
+    path: Path,
+    component: str,
+    precision: str,
+    quant_info: dict[str, Any],
+    *,
+    bench_inputs: dict[str, np.ndarray] | None = None,
+    benchmark: bool = False,
+    benchmark_warmup: int = 2,
+    benchmark_runs: int = 5,
+    note: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Record artifact metadata and remove unaccepted files when a gate fails (U-21)."""
+    passed = bool(quant_info.get("passed", False))
+    rec = _artifact_base_record(path, component=component, precision=precision)
+    rec["accepted"] = passed
+    rec["quantization"] = quant_info
+    if note is not None:
+        rec["note"] = note
+    if passed and benchmark and bench_inputs is not None:
+        rec["benchmark"] = benchmark_onnx_model(
+            path,
+            bench_inputs,
+            warmup=benchmark_warmup,
+            runs=benchmark_runs,
+        )
+    elif not passed and path.exists():
+        path.unlink()
+        rec["path"] = None
+        rec["rejected_path_removed"] = str(path)
+    return rec, passed
+
+
 def export_pipeline(
     config_path: str | Path,
     out_dir: str | Path,
@@ -150,11 +183,15 @@ def export_pipeline(
     name_prefix: str = "dieza-v7",
     fp16: bool = False,
     int8: bool = False,
-    int8_mode: str = "auto",
+    int8_mode: str = "static",
     calib_dir: str | Path | None = None,
     calib_samples: int = 64,
     benchmark: bool = False,
     atol: float = 1e-4,
+    fp16_atol: float | None = 5e-2,
+    int8_atol: float | None = 0.5,
+    max_miou_rare_drop: float = 0.005,
+    max_latency_ratio: float = 1.0,
     opset: int | None = None,
     prefer_ema: bool = True,
     benchmark_warmup: int = 2,
@@ -165,6 +202,19 @@ def export_pipeline(
     cfg_path = Path(config_path)
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+
+    resolved_int8_mode = str(int8_mode).lower().strip()
+    if int8:
+        if resolved_int8_mode == "static":
+            if calib_dir is None:
+                raise ValueError(
+                    "--int8 (mode=static) requires --calib-dir with validation .tar shards; "
+                    "pass --int8-mode dynamic explicitly for CPU dynamic fallback (U-21)"
+                )
+        elif resolved_int8_mode != "dynamic":
+            raise ValueError(
+                f"Unsupported --int8-mode {int8_mode!r}; expected 'static' or 'dynamic'"
+            )
 
     cfg = load_config(cfg_path)
     export_cfg = cfg.get("export", {})
@@ -201,6 +251,7 @@ def export_pipeline(
         raise RuntimeError("DeepSupervision was not stripped before ONNX export")
 
     artifacts: dict[str, dict[str, Any]] = {}
+    failed_artifacts: list[str] = []
     in_channels = int(model_cfg.get("in_channels", model.vision.in_channels))
 
     # 1. Vision FP32 export + mandatory ORT parity check (< atol)
@@ -250,53 +301,66 @@ def export_pipeline(
             vision_fp16_path,
             keep_io_types=True,
             sample_inputs=vision_bench_inputs,
+            max_abs_diff_tol=fp16_atol,
         )
-        vision_fp16_rec = _artifact_base_record(vision_fp16_path, component="vision", precision="fp16")
-        vision_fp16_rec["quantization"] = fp16_info
-        if benchmark:
-            vision_fp16_rec["benchmark"] = benchmark_onnx_model(
-                vision_fp16_path,
-                vision_bench_inputs,
-                warmup=benchmark_warmup,
-                runs=benchmark_runs,
-            )
+        vision_fp16_rec, fp16_ok = _finalize_quantized_artifact(
+            vision_fp16_path,
+            component="vision",
+            precision="fp16",
+            quant_info=fp16_info,
+            bench_inputs=vision_bench_inputs,
+            benchmark=benchmark,
+            benchmark_warmup=benchmark_warmup,
+            benchmark_runs=benchmark_runs,
+        )
         artifacts["vision_fp16"] = vision_fp16_rec
+        if not fp16_ok:
+            failed_artifacts.append("vision_fp16")
 
-    # Optional Vision INT8 (Static QDQ when --calib-dir provided, dynamic fallback otherwise, U-21)
+    # Optional Vision INT8 (explicit mode; static QDQ requires --calib-dir, U-21)
     if int8:
         vision_int8_path = out_path / f"{name_prefix}-vision_int8.onnx"
-        use_static = (int8_mode == "static") or (int8_mode == "auto" and calib_dir is not None)
-        if use_static:
-            if calib_dir is None:
-                raise ValueError("--int8-mode static requires --calib-dir with validation .tar shards")
+        if resolved_int8_mode == "static":
+            assert calib_dir is not None
             int8_info = quantize_onnx_int8_static(
                 vision_fp32_path,
                 vision_int8_path,
                 calib_dir=calib_dir,
                 tile_size=resolved_bench_size,
                 max_calib_samples=calib_samples,
-                sample_inputs=vision_bench_inputs,
+                sample_inputs=None,
+                max_abs_diff_tol=int8_atol,
+                max_miou_rare_drop=max_miou_rare_drop,
+                max_latency_ratio=max_latency_ratio,
                 check_speed=benchmark,
                 benchmark_warmup=benchmark_warmup,
                 benchmark_runs=benchmark_runs,
             )
+            int8_note = None
         else:
             int8_info = quantize_onnx_int8_dynamic(
                 vision_fp32_path,
                 vision_int8_path,
                 sample_inputs=vision_bench_inputs,
-                check_speed=False,
+                max_abs_diff_tol=int8_atol,
+                check_speed=benchmark,
+                max_latency_ratio=max_latency_ratio,
             )
-        vision_int8_rec = _artifact_base_record(vision_int8_path, component="vision", precision="int8")
-        vision_int8_rec["quantization"] = int8_info
-        if benchmark:
-            vision_int8_rec["benchmark"] = benchmark_onnx_model(
-                vision_int8_path,
-                vision_bench_inputs,
-                warmup=benchmark_warmup,
-                runs=benchmark_runs,
-            )
+            int8_note = "explicit dynamic QUInt8 CPU fallback (no static calibration)"
+        vision_int8_rec, int8_ok = _finalize_quantized_artifact(
+            vision_int8_path,
+            component="vision",
+            precision="int8",
+            quant_info=int8_info,
+            bench_inputs=vision_bench_inputs,
+            benchmark=benchmark,
+            benchmark_warmup=benchmark_warmup,
+            benchmark_runs=benchmark_runs,
+            note=int8_note,
+        )
         artifacts["vision_int8"] = vision_int8_rec
+        if not int8_ok:
+            failed_artifacts.append("vision_int8")
 
     # 2. Optional TextHead export + mandatory ORT parity check (< atol)
     if model.text_head is not None:
@@ -345,36 +409,49 @@ def export_pipeline(
                 text_fp16_path,
                 keep_io_types=True,
                 sample_inputs=text_bench_inputs,
+                max_abs_diff_tol=fp16_atol,
             )
-            text_fp16_rec = _artifact_base_record(text_fp16_path, component="text", precision="fp16")
-            text_fp16_rec["quantization"] = text_fp16_info
-            if benchmark:
-                text_fp16_rec["benchmark"] = benchmark_onnx_model(
-                    text_fp16_path,
-                    text_bench_inputs,
-                    warmup=benchmark_warmup,
-                    runs=benchmark_runs,
-                )
+            text_fp16_rec, text_fp16_ok = _finalize_quantized_artifact(
+                text_fp16_path,
+                component="text",
+                precision="fp16",
+                quant_info=text_fp16_info,
+                bench_inputs=text_bench_inputs,
+                benchmark=benchmark,
+                benchmark_warmup=benchmark_warmup,
+                benchmark_runs=benchmark_runs,
+            )
             artifacts["text_fp16"] = text_fp16_rec
+            if not text_fp16_ok:
+                failed_artifacts.append("text_fp16")
 
         if int8:
             text_int8_path = out_path / f"{name_prefix}-text_int8.onnx"
+            # TextHead INT8 always uses dynamic QUInt8 (no ROI calibration shards available).
             text_int8_info = quantize_onnx_int8_dynamic(
                 text_fp32_path,
                 text_int8_path,
                 sample_inputs=text_bench_inputs,
+                max_abs_diff_tol=int8_atol,
+                check_speed=benchmark,
+                max_latency_ratio=max_latency_ratio,
             )
-            text_int8_rec = _artifact_base_record(text_int8_path, component="text", precision="int8")
-            text_int8_rec["quantization"] = text_int8_info
-            if benchmark:
-                text_int8_rec["benchmark"] = benchmark_onnx_model(
-                    text_int8_path,
-                    text_bench_inputs,
-                    warmup=benchmark_warmup,
-                    runs=benchmark_runs,
-                )
+            text_int8_rec, text_int8_ok = _finalize_quantized_artifact(
+                text_int8_path,
+                component="text",
+                precision="int8",
+                quant_info=text_int8_info,
+                bench_inputs=text_bench_inputs,
+                benchmark=benchmark,
+                benchmark_warmup=benchmark_warmup,
+                benchmark_runs=benchmark_runs,
+                note="text_head INT8 uses dynamic QUInt8 quantization (no ROI calibration shards)",
+            )
             artifacts["text_int8"] = text_int8_rec
+            if not text_int8_ok:
+                failed_artifacts.append("text_int8")
 
+    all_passed = len(failed_artifacts) == 0
     report: dict[str, Any] = {
         "name_prefix": name_prefix,
         "experiment": cfg.get("experiment", ""),
@@ -383,6 +460,14 @@ def export_pipeline(
         "weights_source": weights_source,
         "opset": resolved_opset,
         "atol": float(atol),
+        "fp16_atol": float(fp16_atol) if fp16_atol is not None else None,
+        "int8_atol": float(int8_atol) if int8_atol is not None else None,
+        "max_miou_rare_drop": float(max_miou_rare_drop),
+        "max_latency_ratio": float(max_latency_ratio),
+        "int8_mode": resolved_int8_mode if int8 else None,
+        "text_int8_mode": "dynamic" if (int8 and model.text_head is not None) else None,
+        "passed": all_passed,
+        "failed_artifacts": failed_artifacts,
         "fused_rep_blocks": fused_rep_blocks,
         "deep_supervision_stripped": True,
         "has_geom_head": model.vision.geom_head is not None,
@@ -437,13 +522,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--int8",
         action="store_true",
-        help="Emit INT8 ONNX models (*_int8.onnx); uses static QDQ when --calib-dir is provided",
+        help=(
+            "Emit INT8 ONNX models (*_int8.onnx). Vision defaults to static QDQ requiring --calib-dir "
+            "(pass --int8-mode dynamic explicitly for CPU dynamic fallback). "
+            "TextHead INT8 always uses dynamic QUInt8 (no ROI calibration shards)."
+        ),
     )
     parser.add_argument(
         "--int8-mode",
-        choices=("auto", "static", "dynamic"),
-        default="auto",
-        help="INT8 quantization strategy (default: auto = static QDQ if --calib-dir else dynamic)",
+        choices=("static", "dynamic"),
+        default="static",
+        help=(
+            "Vision INT8 quantization strategy (default: static, requiring --calib-dir; "
+            "pass 'dynamic' explicitly to opt into dynamic QUInt8 fallback; text_int8 is always dynamic)"
+        ),
+    )
+    parser.add_argument(
+        "--fp16-atol",
+        type=float,
+        default=5e-2,
+        help="Max abs diff gate for FP16 ORT validation (default: 5e-2)",
+    )
+    parser.add_argument(
+        "--int8-atol",
+        type=float,
+        default=0.5,
+        help="Max abs diff gate for INT8 ORT validation (default: 0.5)",
+    )
+    parser.add_argument(
+        "--max-miou-rare-drop",
+        type=float,
+        default=0.005,
+        help="Maximum allowed mIoU_rare drop for static INT8 QDQ when eval masks exist (default: 0.005)",
+    )
+    parser.add_argument(
+        "--max-latency-ratio",
+        type=float,
+        default=1.0,
+        help="Maximum allowed INT8/FP32 median latency ratio when --benchmark is set (default: 1.0)",
     )
     parser.add_argument(
         "--calib-dir",
@@ -491,37 +607,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    report = export_pipeline(
-        config_path=args.config,
-        out_dir=args.out_dir,
-        checkpoint_path=args.checkpoint,
-        name_prefix=args.name_prefix,
-        fp16=args.fp16,
-        int8=args.int8,
-        int8_mode=args.int8_mode,
-        calib_dir=args.calib_dir,
-        calib_samples=args.calib_samples,
-        benchmark=args.benchmark,
-        atol=args.atol,
-        opset=args.opset,
-        prefer_ema=not args.use_raw_weights,
-        benchmark_warmup=args.benchmark_warmup,
-        benchmark_runs=args.benchmark_runs,
-        benchmark_size=args.benchmark_size,
-    )
+    try:
+        report = export_pipeline(
+            config_path=args.config,
+            out_dir=args.out_dir,
+            checkpoint_path=args.checkpoint,
+            name_prefix=args.name_prefix,
+            fp16=args.fp16,
+            int8=args.int8,
+            int8_mode=args.int8_mode,
+            calib_dir=args.calib_dir,
+            calib_samples=args.calib_samples,
+            benchmark=args.benchmark,
+            atol=args.atol,
+            fp16_atol=args.fp16_atol,
+            int8_atol=args.int8_atol,
+            max_miou_rare_drop=args.max_miou_rare_drop,
+            max_latency_ratio=args.max_latency_ratio,
+            opset=args.opset,
+            prefer_ema=not args.use_raw_weights,
+            benchmark_warmup=args.benchmark_warmup,
+            benchmark_runs=args.benchmark_runs,
+            benchmark_size=args.benchmark_size,
+        )
+    except ValueError as exc:
+        print(f"[dieza-v7 export] ERROR: {exc}", file=sys.stderr)
+        return 2
     summary_lines = [
         (
             f"[dieza-v7 export] prefix={report['name_prefix']} | weights={report['weights_source']} | "
-            f"opset={report['opset']} | fused_rep_blocks={report['fused_rep_blocks']}"
+            f"opset={report['opset']} | fused_rep_blocks={report['fused_rep_blocks']} | "
+            f"passed={report['passed']}"
         )
     ]
     for key, art in report["artifacts"].items():
         bench = art.get("benchmark")
         bench_str = f" | median={bench['median_ms']:.2f}ms" if bench else ""
+        quant = art.get("quantization") or {}
+        mode_str = f" [{quant['quant_mode']}]" if "quant_mode" in quant else ""
+        status_str = "" if art.get("accepted", True) else " [REJECTED]"
         summary_lines.append(
-            f"  - {key}: {art['filename']} ({art['file_size_mb']:.2f} MB, sha256={art['sha256'][:12]}...){bench_str}"
+            f"  - {key}{mode_str}{status_str}: {art['filename']} ({art['file_size_mb']:.2f} MB, "
+            f"sha256={art['sha256'][:12]}...){bench_str}"
         )
     print("\n".join(summary_lines))
+    if not report["passed"]:
+        print(
+            f"[dieza-v7 export] FAILED artifacts removed: {', '.join(report['failed_artifacts'])}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

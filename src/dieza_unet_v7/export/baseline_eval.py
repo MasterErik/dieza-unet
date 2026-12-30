@@ -16,6 +16,10 @@ from dieza_unet_v7.constants import V6_CLASSES, V7_CLASSES
 from dieza_unet_v7.data.masks import V6_PRIORITY_ORDER
 
 _V7_PREVIEW_PRIORITY: tuple[int, ...] = (*V6_PRIORITY_ORDER, 24, 25, 26, 27, 28, 29, 30, 31)
+# Geometry logit channels (GEOM_CHANNELS: slur_start=0, slur_end=1, stem_up=6, stem_down=7).
+# Regression offset channels (2..5: dx/dy) stay 0.0 on blank tiles.
+_GEOM_LOGIT_CHANNELS: tuple[int, ...] = (0, 1, 6, 7)
+_BLANK_NEG_LOGIT: float = -10.0
 
 # Distinct RGB palette for up to 32 OMR classes (index 0 = BG is kept transparent on overlays)
 CLASS_PALETTE: tuple[tuple[int, int, int], ...] = (
@@ -181,8 +185,16 @@ class TiledOnnxSegmenter:
         self.multilabel_threshold = 0.5
         self.f4_stride = 4
 
-        out_shape = self.session.get_outputs()[0].shape
+        outputs_meta = self.session.get_outputs()
+        out_shape = outputs_meta[0].shape
         self.num_classes: int | None = int(out_shape[1]) if len(out_shape) >= 2 and isinstance(out_shape[1], int) else None
+        self.geom_channels: int | None = None
+        self.f4_channels: int | None = None
+        for meta in outputs_meta:
+            if meta.name == "geom" and len(meta.shape) >= 2 and isinstance(meta.shape[1], int):
+                self.geom_channels = int(meta.shape[1])
+            elif meta.name == "f4" and len(meta.shape) >= 2 and isinstance(meta.shape[1], int):
+                self.f4_channels = int(meta.shape[1])
 
         if class_names is not None:
             self._class_names: tuple[str, ...] | None = tuple(class_names)
@@ -294,6 +306,51 @@ class TiledOnnxSegmenter:
             res["f4"] = (acc_f4 / safe_f4_w)[:, :h4_orig, :w4_orig].astype(np.float16)
         return res
 
+    def _add_blank_cls(
+        self,
+        acc_logits: np.ndarray,
+        acc_probs: np.ndarray,
+        y: int,
+        x: int,
+        h_t: int,
+        w_t: int,
+        win: np.ndarray,
+    ) -> None:
+        n_classes = int(acc_logits.shape[0])
+        acc_probs[0, y : y + h_t, x : x + w_t] += win
+        acc_logits[0, y : y + h_t, x : x + w_t] += 10.0 * win
+        if n_classes > 1:
+            acc_logits[1:, y : y + h_t, x : x + w_t] += _BLANK_NEG_LOGIT * win[None, :, :]
+
+    def _add_blank_geom(
+        self,
+        acc_geom: np.ndarray,
+        y: int,
+        x: int,
+        h_t: int,
+        w_t: int,
+        win: np.ndarray,
+    ) -> None:
+        g_ch = int(acc_geom.shape[0])
+        for ch in _GEOM_LOGIT_CHANNELS:
+            if ch < g_ch:
+                acc_geom[ch, y : y + h_t, x : x + w_t] += _BLANK_NEG_LOGIT * win
+
+    def _add_blank_f4_weight(
+        self,
+        acc_f4_weight: np.ndarray,
+        y: int,
+        x: int,
+        h_t: int,
+        w_t: int,
+        mode: Literal["hann", "mean"],
+    ) -> None:
+        y4, x4 = y // self.f4_stride, x // self.f4_stride
+        h4_t, w4_t = h_t // self.f4_stride, w_t // self.f4_stride
+        if h4_t > 0 and w4_t > 0:
+            win4 = self._get_window(h4_t, w4_t, mode)
+            acc_f4_weight[y4 : y4 + h4_t, x4 : x4 + w4_t] += win4
+
     def _run_tiles(
         self,
         gray_img: np.ndarray,
@@ -331,6 +388,12 @@ class TiledOnnxSegmenter:
         if self.has_f4_output:
             for m in modes:
                 acc_f4_weight[m] = np.zeros((hh4, ww4), dtype=np.float32)
+                if self.f4_channels is not None:
+                    acc_f4[m] = np.zeros((self.f4_channels, hh4, ww4), dtype=np.float32)
+
+        if self.has_geom_output and self.geom_channels is not None:
+            for m in modes:
+                acc_geom[m] = np.zeros((self.geom_channels, hh, ww), dtype=np.float32)
 
         n_classes = self.num_classes
         if n_classes is not None:
@@ -340,6 +403,7 @@ class TiledOnnxSegmenter:
 
         skipped_blank = 0
         deferred_blank_jobs: list[tuple[int, int, int, int]] = []
+        deferred_geom_blank_jobs: list[tuple[int, int, int, int]] = []
 
         for y, x, h_t, w_t in jobs:
             patch = padded[y : y + h_t, x : x + w_t]
@@ -349,21 +413,21 @@ class TiledOnnxSegmenter:
             dark_ratio = float(np.count_nonzero(patch < (128.0 / 255.0))) / float(h_t * w_t)
             if self.skip_blank_tiles and dark_ratio < self.blank_dark_thresh:
                 skipped_blank += 1
+                # Always accumulate tile weights (including f4 weight) so deferred blank jobs
+                # never leave blank regions under-weighted in overlap seams (U-22 / H9).
+                for m in modes:
+                    win = self._get_window(h_t, w_t, m)
+                    acc_weight[m][y : y + h_t, x : x + w_t] += win
+                    if self.has_f4_output and acc_f4_weight[m] is not None:
+                        self._add_blank_f4_weight(acc_f4_weight[m], y, x, h_t, w_t, m)
+                    if acc_logits[m] is not None and acc_probs[m] is not None:
+                        self._add_blank_cls(acc_logits[m], acc_probs[m], y, x, h_t, w_t, win)
+                    if self.has_geom_output and acc_geom[m] is not None:
+                        self._add_blank_geom(acc_geom[m], y, x, h_t, w_t, win)
                 if n_classes is None:
                     deferred_blank_jobs.append((y, x, h_t, w_t))
-                else:
-                    for m in modes:
-                        win = self._get_window(h_t, w_t, m)
-                        acc_probs[m][0, y : y + h_t, x : x + w_t] += win  # type: ignore[index]
-                        acc_logits[m][0, y : y + h_t, x : x + w_t] += 10.0 * win  # type: ignore[index]
-                        if n_classes > 1:
-                            acc_logits[m][1:, y : y + h_t, x : x + w_t] += -10.0 * win[None, :, :]  # type: ignore[index]
-                        acc_weight[m][y : y + h_t, x : x + w_t] += win
-                        if self.has_f4_output and acc_f4_weight[m] is not None:
-                            y4, x4 = y // self.f4_stride, x // self.f4_stride
-                            h4_t, w4_t = h_t // self.f4_stride, w_t // self.f4_stride
-                            win4 = self._get_window(h4_t, w4_t, m)
-                            acc_f4_weight[m][y4 : y4 + h4_t, x4 : x4 + w4_t] += win4
+                if self.has_geom_output and acc_geom[modes[0]] is None:
+                    deferred_geom_blank_jobs.append((y, x, h_t, w_t))
                 continue
 
             ort_in = patch[None, None, :, :].astype(np.float32, copy=False)
@@ -378,11 +442,7 @@ class TiledOnnxSegmenter:
                 for by, bx, bh, bw in deferred_blank_jobs:
                     for m in modes:
                         bwin = self._get_window(bh, bw, m)
-                        acc_probs[m][0, by : by + bh, bx : bx + bw] += bwin  # type: ignore[index]
-                        acc_logits[m][0, by : by + bh, bx : bx + bw] += 10.0 * bwin  # type: ignore[index]
-                        if n_classes > 1:
-                            acc_logits[m][1:, by : by + bh, bx : bx + bw] += -10.0 * bwin[None, :, :]  # type: ignore[index]
-                        acc_weight[m][by : by + bh, bx : bx + bw] += bwin
+                        self._add_blank_cls(acc_logits[m], acc_probs[m], by, bx, bh, bw, bwin)  # type: ignore[arg-type]
                 deferred_blank_jobs.clear()
 
             tile_probs = _softmax_channels(tile_logits) if self.activation == "softmax" else _sigmoid(tile_logits)
@@ -393,6 +453,11 @@ class TiledOnnxSegmenter:
                 g_ch = int(tile_geom.shape[0])
                 for m in modes:
                     acc_geom[m] = np.zeros((g_ch, hh, ww), dtype=np.float32)
+                for by, bx, bh, bw in deferred_geom_blank_jobs:
+                    for m in modes:
+                        bwin = self._get_window(bh, bw, m)
+                        self._add_blank_geom(acc_geom[m], by, bx, bh, bw, bwin)  # type: ignore[arg-type]
+                deferred_geom_blank_jobs.clear()
             if tile_f4 is not None and acc_f4[modes[0]] is None:
                 f4_ch = int(tile_f4.shape[0])
                 for m in modes:
@@ -412,26 +477,41 @@ class TiledOnnxSegmenter:
                     acc_f4[m][:, y4 : y4 + h4_t, x4 : x4 + w4_t] += tile_f4 * win4[None, :, :]
                     acc_f4_weight[m][y4 : y4 + h4_t, x4 : x4 + w4_t] += win4
 
-        # Edge case: completely blank image where n_classes was unknown dynamically
-        if n_classes is None:
+        # Edge case: completely blank image where one or more output channel counts are dynamic
+        need_cls_probe = n_classes is None
+        need_geom_probe = self.has_geom_output and acc_geom[modes[0]] is None
+        need_f4_probe = self.has_f4_output and acc_f4[modes[0]] is None
+        if need_cls_probe or need_geom_probe or need_f4_probe:
             probe_h = min(hh, self.pad_multiple)
             probe_w = min(ww, self.pad_multiple)
-            probe_out = self.session.run(
-                [self.output_name],
+            probe_raw = self.session.run(
+                self.output_names,
                 {self.input_name: np.ones((1, 1, probe_h, probe_w), dtype=np.float32)},
-            )[0]
-            n_classes = int(probe_out.shape[1])
-            for m in modes:
-                acc_logits[m] = np.zeros((n_classes, hh, ww), dtype=np.float32)
-                acc_probs[m] = np.zeros((n_classes, hh, ww), dtype=np.float32)
-            for by, bx, bh, bw in deferred_blank_jobs:
+            )
+            probe_dict = dict(zip(self.output_names, probe_raw))
+            if need_cls_probe:
+                n_classes = int(probe_dict[self.output_name].shape[1])
                 for m in modes:
-                    bwin = self._get_window(bh, bw, m)
-                    acc_probs[m][0, by : by + bh, bx : bx + bw] += bwin  # type: ignore[index]
-                    acc_logits[m][0, by : by + bh, bx : bx + bw] += 10.0 * bwin  # type: ignore[index]
-                    if n_classes > 1:
-                        acc_logits[m][1:, by : by + bh, bx : bx + bw] += -10.0 * bwin[None, :, :]  # type: ignore[index]
-                    acc_weight[m][by : by + bh, bx : bx + bw] += bwin
+                    acc_logits[m] = np.zeros((n_classes, hh, ww), dtype=np.float32)
+                    acc_probs[m] = np.zeros((n_classes, hh, ww), dtype=np.float32)
+                for by, bx, bh, bw in deferred_blank_jobs:
+                    for m in modes:
+                        bwin = self._get_window(bh, bw, m)
+                        self._add_blank_cls(acc_logits[m], acc_probs[m], by, bx, bh, bw, bwin)  # type: ignore[arg-type]
+                deferred_blank_jobs.clear()
+            if need_geom_probe and "geom" in probe_dict:
+                g_ch = int(probe_dict["geom"].shape[1])
+                for m in modes:
+                    acc_geom[m] = np.zeros((g_ch, hh, ww), dtype=np.float32)
+                for by, bx, bh, bw in deferred_geom_blank_jobs:
+                    for m in modes:
+                        bwin = self._get_window(bh, bw, m)
+                        self._add_blank_geom(acc_geom[m], by, bx, bh, bw, bwin)  # type: ignore[arg-type]
+                deferred_geom_blank_jobs.clear()
+            if need_f4_probe and "f4" in probe_dict:
+                f4_ch = int(probe_dict["f4"].shape[1])
+                for m in modes:
+                    acc_f4[m] = np.zeros((f4_ch, hh4, ww4), dtype=np.float32)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         results: dict[str, dict[str, Any]] = {}

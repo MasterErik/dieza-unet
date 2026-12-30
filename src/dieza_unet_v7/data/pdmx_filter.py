@@ -216,6 +216,52 @@ _GM_PIANO_PROGRAMS: frozenset[int] = frozenset(range(8))
 _GM_ORGAN_HARPSICHORD_PROGRAMS: frozenset[int] = frozenset({6, 7, 16, 17, 18, 19, 20, 21, 22, 23})
 
 
+_MISSING_ID_SENTINELS: frozenset[str] = frozenset(
+    {"", "<na>", "<nat>", "nan", "none", "null"}
+)
+_INT_STR_RE = re.compile(r"[+-]?\d+")
+_INT_FLOAT_STR_RE = re.compile(r"([+-]?\d+)\.0+")
+
+
+def _is_missing_value(value: object) -> bool:
+    """Return True for scalar missing values (None, NaN, pd.NA, pd.NaT)."""
+    if value is None:
+        return True
+    if isinstance(value, (pd.Series, pd.DataFrame, np.ndarray, list, tuple, set, dict)):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def normalize_song_id(value: object) -> str:
+    """Canonicalize a song/arrangement ID for grouping; returns '' for missing/sentinel values.
+
+    Normalizes integer-like floats and strings (e.g. ``12345.0``, ``"12345.00"``)
+    to canonical integer strings (``"12345"``) so equivalent IDs link across columns.
+    """
+    if _is_missing_value(value) or isinstance(value, (bool, np.bool_)):
+        return ""
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return ""
+        if float(value).is_integer():
+            return str(int(value))
+        return str(value).strip()
+    text = str(value).strip()
+    if text.lower() in _MISSING_ID_SENTINELS:
+        return ""
+    m = _INT_FLOAT_STR_RE.fullmatch(text)
+    if m is not None:
+        return str(int(m.group(1)))
+    if _INT_STR_RE.fullmatch(text):
+        return str(int(text))
+    return text
+
+
 def _to_bool_series(series: pd.Series) -> pd.Series:
     """Coerce boolean / numeric / string column to strict boolean Series."""
     if pd.api.types.is_bool_dtype(series):
@@ -228,7 +274,7 @@ def _to_bool_series(series: pd.Series) -> pd.Series:
 
 def normalize_text_key(value: object) -> str:
     """Normalize composer or title string for leak-free grouping and blocklist matching."""
-    if value is None or (isinstance(value, float) and np.isnan(value)):
+    if _is_missing_value(value):
         return ""
     text = str(value).strip().lower()
     text = text.replace("ё", "е")
@@ -282,13 +328,15 @@ def is_blocklisted_row(
     raw_id_haystack = " ".join(
         str(v)
         for v in (song_id, path, title, composer)
-        if v is not None and not (isinstance(v, float) and np.isnan(v))
+        if not _is_missing_value(v) and str(v).strip().lower() not in _MISSING_ID_SENTINELS
     )
     if holdout_ids is not None and _matches_holdout_id(raw_id_haystack, holdout_ids):
         return True
 
     haystack = " ".join(
-        normalize_text_key(v) for v in (composer, title, path, song_id) if v is not None
+        normalize_text_key(v)
+        for v in (composer, title, path, song_id)
+        if not _is_missing_value(v)
     )
     if not haystack:
         return False
@@ -612,10 +660,13 @@ def split_train_val_test(
     holdout_ids: Iterable[str] | None = None,
     holdout_json: str | pathlib.Path | None = None,
 ) -> pd.DataFrame:
-    """Leak-free train/val/test split grouped by song_id, best_arrangement, and normalized composer/artist.
+    """Leak-free train/val/test split grouped by song_id, best_arrangement, best_path, and normalized composer/artist.
 
     Guarantees:
-    - No song_id or best_arrangement ever appears in more than one split.
+    - No song_id, best_arrangement, or best_path (including integer-like float/string
+      equivalents such as ``12345`` vs ``"12345.0"``) ever appears in more than one split.
+    - Missing/sentinel IDs (``pd.NA``, ``None``, ``NaN``, ``""``, ``"<NA>"``, ``"nan"``,
+      ``"None"``, ``"null"``) are ignored during grouping so unrelated rows never merge.
     - No non-generic normalized composer_name or artist_name ever appears in more than one split.
     - Any row matching HOLDOUT_BLOCKLIST_PATTERNS or closed OpenScore Lieder holdout IDs
       (and its entire connected group) is forced into 'test' and strictly excluded from 'train' and 'val'.
@@ -637,7 +688,7 @@ def split_train_val_test(
     )
     merged_extra_patterns = tuple(dict.fromkeys((*loaded_patterns, *tuple(extra_blocklist))))
 
-    # Union on BOTH song_id AND best_arrangement/best_path when present (falls back to path/mxl/id)
+    # Union on song_id, best_arrangement, and best_path when present (falls back to path/mxl/id)
     primary_song_cols = [c for c in ("song_id", "best_arrangement", "best_path") if c in out.columns]
     if not primary_song_cols:
         fallback_song = next((c for c in ("path", "mxl", "id") if c in out.columns), None)
@@ -648,11 +699,36 @@ def split_train_val_test(
     ]
     blocklist_comp_cols = composer_group_cols
     blocklist_title_cols = [c for c in ("title", "song_name", "metadata:title", "name", "subtitle") if c in out.columns]
-    blocklist_path_cols = [c for c in ("mxl", "path", "file_path", "filename", "best_arrangement", "url") if c in out.columns]
-    blocklist_id_cols = [c for c in ("song_id", "id", "score_id", "musescore_id", "metadata:id") if c in out.columns]
+    blocklist_path_cols = [
+        c
+        for c in (
+            "mxl",
+            "mxl_path",
+            "musicxml",
+            "path",
+            "file_path",
+            "filename",
+            "best_path",
+            "best_arrangement",
+            "pdf",
+            "mid",
+            "metadata",
+            "url",
+            "metadata:url",
+            "musescore_url",
+        )
+        if c in out.columns
+    ]
+    blocklist_id_cols = [
+        c
+        for c in ("song_id", "id", "score_id", "musescore_id", "metadata:id", "arrangement_id")
+        if c in out.columns
+    ]
 
     uf = _UnionFind(n)
-    song_first: dict[tuple[str, str], int] = {}
+    # Shared canonical ID namespace across song_id, best_arrangement, and best_path
+    # (kept separate from composer_first so IDs never collide with normalized names).
+    song_first: dict[str, int] = {}
     composer_first: dict[str, int] = {}
     row_blocklisted = np.zeros(n, dtype=bool)
 
@@ -660,14 +736,12 @@ def split_train_val_test(
         row = out.iloc[pos]
 
         for scol in primary_song_cols:
-            song_val = row[scol]
-            song_key = "" if (song_val is None or (isinstance(song_val, float) and np.isnan(song_val))) else str(song_val).strip()
+            song_key = normalize_song_id(row[scol])
             if song_key:
-                typed_key = (scol, song_key)
-                if typed_key in song_first:
-                    uf.union(pos, song_first[typed_key])
+                if song_key in song_first:
+                    uf.union(pos, song_first[song_key])
                 else:
-                    song_first[typed_key] = pos
+                    song_first[song_key] = pos
 
         for ccol in composer_group_cols:
             comp_key = normalize_composer_name(row[ccol])
@@ -677,10 +751,26 @@ def split_train_val_test(
                 else:
                     composer_first[comp_key] = pos
 
-        comp_joined = " ".join(str(row[c]) for c in blocklist_comp_cols if pd.notna(row[c]))
-        title_joined = " ".join(str(row[c]) for c in blocklist_title_cols if pd.notna(row[c]))
-        path_joined = " ".join(str(row[c]) for c in blocklist_path_cols if pd.notna(row[c]))
-        id_joined = " ".join(str(row[c]) for c in blocklist_id_cols if pd.notna(row[c]))
+        comp_joined = " ".join(
+            str(row[c])
+            for c in blocklist_comp_cols
+            if not _is_missing_value(row[c]) and str(row[c]).strip().lower() not in _MISSING_ID_SENTINELS
+        )
+        title_joined = " ".join(
+            str(row[c])
+            for c in blocklist_title_cols
+            if not _is_missing_value(row[c]) and str(row[c]).strip().lower() not in _MISSING_ID_SENTINELS
+        )
+        path_joined = " ".join(
+            str(row[c])
+            for c in blocklist_path_cols
+            if not _is_missing_value(row[c]) and str(row[c]).strip().lower() not in _MISSING_ID_SENTINELS
+        )
+        id_joined = " ".join(
+            str(row[c])
+            for c in blocklist_id_cols
+            if not _is_missing_value(row[c]) and str(row[c]).strip().lower() not in _MISSING_ID_SENTINELS
+        )
         if is_blocklisted_row(
             comp_joined,
             title_joined,

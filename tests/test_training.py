@@ -313,6 +313,212 @@ def test_multitask_loss_deep_supervision_geom_and_text():
     assert FocalTverskyLoss(mode="softmax").do_bg is True
 
 
+def test_multitask_loss_mixed_weight_ndim_b2():
+    """U-09 (H4): mixed [B, H, W] and [B, 1, H, W] weights never broadcast to [B, B, H, W]."""
+    torch.manual_seed(7)
+    b, h, w = 2, 32, 32
+
+    for activation, num_classes in (("softmax", 24), ("sigmoid", 32)):
+        cfg = {
+            "model": {"num_classes": num_classes, "activation": activation},
+            "data": {"overlap_pixel_weight": 3.0 if activation == "sigmoid" else 1.0},
+            "train": {"ds_weight_decay": 0.4},
+        }
+        criterion = DiezaMultiTaskLoss(cfg)
+
+        logits = torch.randn(b, num_classes, h, w, requires_grad=True)
+        ds_logits = [
+            torch.randn(b, num_classes, h // 2, w // 2, requires_grad=True),
+            torch.randn(b, num_classes, h // 4, w // 4, requires_grad=True),
+            torch.randn(b, num_classes, h // 8, w // 8, requires_grad=True),
+        ]
+        if activation == "softmax":
+            mask = torch.zeros(b, h, w, dtype=torch.long)
+            mask[:, 4:10, 4:10] = 9
+            mask[1, 16:20, :] = 1
+        else:
+            mask = torch.zeros(b, num_classes, h, w, dtype=torch.float32)
+            mask[:, 0] = 1.0
+            mask[:, 9, 4:10, 4:10] = 1.0
+            mask[:, 24, 4:10, 4:10] = 1.0
+
+        ow_3d = torch.ones(b, h, w, dtype=torch.float32)
+        ow_3d[0, 4:10, 4:10] = 3.0
+        cw_3d = torch.ones(b, h, w, dtype=torch.float32)
+        cw_3d[1, 0:8, 0:8] = 0.0
+
+        outputs = {"logits": logits, "ds_logits": ds_logits}
+        ref = criterion(outputs, {"mask": mask, "overlap_weight": ow_3d, "confidence_weight": cw_3d})
+        mix_a = criterion(
+            outputs, {"mask": mask, "overlap_weight": ow_3d, "confidence_weight": cw_3d.unsqueeze(1)}
+        )
+        mix_b = criterion(
+            outputs, {"mask": mask, "overlap_weight": ow_3d.unsqueeze(1), "confidence_weight": cw_3d}
+        )
+
+        for key in ("loss", "loss_omr", "loss_ds"):
+            assert torch.isfinite(mix_a[key]) and torch.isfinite(mix_b[key])
+            assert torch.isclose(mix_a[key], ref[key], atol=1e-6), f"{activation} mix_a {key}"
+            assert torch.isclose(mix_b[key], ref[key], atol=1e-6), f"{activation} mix_b {key}"
+
+        ds_w_a = criterion._downsample_weights_for_ds(ow_3d, cw_3d.unsqueeze(1), (h // 8, w // 8))
+        ds_w_b = criterion._downsample_weights_for_ds(ow_3d.unsqueeze(1), cw_3d, (h // 8, w // 8))
+        assert ds_w_a is not None and ds_w_a.shape == (b, 1, h // 8, w // 8)
+        assert ds_w_b is not None and ds_w_b.shape == (b, 1, h // 8, w // 8)
+        assert torch.allclose(ds_w_a, ds_w_b)
+
+        mix_a["loss"].backward()
+        assert logits.grad is not None and torch.isfinite(logits.grad).all()
+        assert all(d.grad is not None and torch.isfinite(d.grad).all() for d in ds_logits)
+
+        with pytest.raises(ValueError, match="overlap_weight"):
+            criterion._downsample_weights_for_ds(torch.ones(b, 2, h, w), cw_3d, (h // 2, w // 2))
+        with pytest.raises(ValueError, match="does not match"):
+            criterion(
+                outputs,
+                {"mask": mask, "overlap_weight": ow_3d, "confidence_weight": torch.ones(b + 1, 1, h, w)},
+            )
+
+
+def test_downsample_targets_ds_one_eighth_preserves_thin_strokes():
+    """U-09 (M5): at 1/8 scale, >= 0.25 density threshold applies only to Staff (1)."""
+    num_classes = len(V7_CLASSES)
+    h, w = 64, 64
+    ds_size = (h // 8, w // 8)
+
+    # 3D softmax path
+    t3 = torch.zeros(1, h, w, dtype=torch.long)
+    t3[0, 0, :] = 1       # 1 px Staff line -> 8/64 = 0.125 < 0.25 (suppressed at 1/8)
+    t3[0, 16:18, :] = 1   # 2 px interior Staff line -> 16/64 = 0.25 (kept at 1/8)
+    t3[0, 35, 35] = 18    # 1 px Dot in cell (4, 4) -> 1/64 (kept via max pool)
+    t3[0, 43, 43] = 24    # 1 px Slur in cell (5, 5) -> 1/64 (kept via max pool)
+    out3 = DiezaMultiTaskLoss._downsample_targets_for_ds(t3, ds_size, num_classes=num_classes, scale_idx=2)
+    assert out3.shape == (1, *ds_size)
+    assert int((out3[0, 0] == 1).sum().item()) == 0
+    assert int((out3[0, 2] == 1).sum().item()) == ds_size[1]
+    assert int(out3[0, 4, 4].item()) == 18
+    assert int(out3[0, 5, 5].item()) == 24
+
+    # 4D sigmoid path
+    t4 = torch.zeros(1, num_classes, h, w, dtype=torch.float32)
+    t4[0, 0] = 1.0
+    t4[0, 1, 0, :] = 1.0
+    t4[0, 1, 16:18, :] = 1.0
+    t4[0, 18, 35, 35] = 1.0
+    t4[0, 24, 43, 43] = 1.0
+    t4[0, 0] = (1.0 - t4[0, 1:].max(dim=0).values).clamp(0.0, 1.0)
+    out4 = DiezaMultiTaskLoss._downsample_targets_for_ds(t4, ds_size, num_classes=num_classes, scale_idx=2)
+    assert out4.shape == (1, num_classes, *ds_size)
+    assert float(out4[0, 1, 0].sum().item()) == 0.0
+    assert float(out4[0, 1, 2].sum().item()) == float(ds_size[1])
+    assert float(out4[0, 18, 4, 4].item()) == 1.0
+    assert float(out4[0, 24, 5, 5].item()) == 1.0
+    expected_bg = (1.0 - out4[:, 1:].max(dim=1, keepdim=True).values).clamp(0.0, 1.0)
+    assert torch.allclose(out4[:, 0:1], expected_bg)
+
+    # 4D edge case with only BG + Staff channels (C=2)
+    t2 = torch.zeros(1, 2, h, w, dtype=torch.float32)
+    t2[0, 1, 0, :] = 1.0
+    t2[0, 1, 16:18, :] = 1.0
+    t2[0, 0] = 1.0 - t2[0, 1]
+    out2 = DiezaMultiTaskLoss._downsample_targets_for_ds(t2, ds_size, num_classes=2, scale_idx=2)
+    assert out2.shape == (1, 2, *ds_size)
+    assert float(out2[0, 1, 0].sum().item()) == 0.0
+    assert float(out2[0, 1, 2].sum().item()) == float(ds_size[1])
+
+
+def test_focal_tversky_softmax_3d_accuracy_without_float64(monkeypatch: pytest.MonkeyPatch):
+    """U-30 (M6): 3D softmax avoids float64 allocation and cancellation at 512x512."""
+    torch.manual_seed(11)
+    b, c, h, w = 1, 24, 512, 512
+    logits_base = torch.randn(b, c, h, w, dtype=torch.float32) * 2.0
+    logits_base[:, 0] += 10.0  # strongly imbalanced BG (~0.9999)
+    targets = torch.zeros(b, h, w, dtype=torch.long)
+    targets[:, ::20, :] = 1
+    targets[:, 5:10, 5:10] = 9
+    targets[:, 20, 20] = 18
+    ow = torch.ones(b, h, w, dtype=torch.float32)
+    ow[:, 5:10, 5:10] = 3.0
+
+    # Pure FN-sensitive Tversky reference in float64 (alpha=0, beta=1, focal_weight=0)
+    with torch.no_grad():
+        lp64 = torch.nn.functional.log_softmax(logits_base.double(), dim=1)
+        p64 = lp64.exp()
+        oh64 = torch.nn.functional.one_hot(targets, c).permute(0, 3, 1, 2).double()
+        w64 = ow.unsqueeze(1).double()
+        tp_ref = (p64 * w64 * oh64).sum(dim=(0, 2, 3))
+        fp_ref = (p64 * w64 * (1.0 - oh64)).sum(dim=(0, 2, 3))
+        fn_ref = ((1.0 - p64) * w64 * oh64).sum(dim=(0, 2, 3))
+        fn_only_ref = (1.0 - (tp_ref + 1.0) / (tp_ref + fn_ref + 1.0)).mean()
+        comb_tv_ref = (1.0 - (tp_ref + 1.0) / (tp_ref + 0.3 * fp_ref + 0.7 * fn_ref + 1.0)).mean()
+
+    # Forbid any float64 conversion or saved tensor inside FocalTverskyLoss
+    orig_to = torch.Tensor.to
+    saw_float64: list[str] = []
+
+    def _checked_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        dtype_arg = kwargs.get("dtype")
+        if args and isinstance(args[0], torch.dtype):
+            dtype_arg = args[0]
+        if dtype_arg == torch.float64:
+            saw_float64.append("to(float64)")
+        return orig_to(self, *args, **kwargs)
+
+    def _pack(t: torch.Tensor) -> torch.Tensor:
+        if t.dtype == torch.float64:
+            saw_float64.append("saved(float64)")
+        return t
+
+    monkeypatch.setattr(torch.Tensor, "to", _checked_to)
+    fn_only_loss = FocalTverskyLoss(
+        mode="softmax", alpha=0.0, beta=1.0, focal_weight=0.0, tversky_weight=1.0, smooth=1.0
+    )
+    comb_loss_fn = FocalTverskyLoss(
+        mode="softmax", alpha=0.3, beta=0.7, gamma=2.0, focal_weight=0.0, tversky_weight=1.0, smooth=1.0
+    )
+
+    logits_fn = logits_base.clone().requires_grad_(True)
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+        val_fn_only = fn_only_loss(logits_fn, targets, overlap_weight=ow)
+        val_fn_only.backward()
+    assert not saw_float64, f"Unexpected float64 usage: {saw_float64}"
+    rel_err_fn_loss = abs(float(val_fn_only.detach().double() - fn_only_ref)) / float(fn_only_ref.abs())
+    assert rel_err_fn_loss < 1e-5
+    assert logits_fn.grad is not None and torch.isfinite(logits_fn.grad).all()
+
+    logits_comb = logits_base.clone().requires_grad_(True)
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+        val_comb = comb_loss_fn(logits_comb, targets, overlap_weight=ow)
+        val_comb.backward()
+    assert not saw_float64, f"Unexpected float64 usage: {saw_float64}"
+    assert abs(float(val_comb.detach().double() - comb_tv_ref)) < 1e-6
+    assert logits_comb.grad is not None and torch.isfinite(logits_comb.grad).all()
+
+    # Unweighted path matches 4D one-hot reference too
+    targets_oh = torch.nn.functional.one_hot(targets, c).permute(0, 3, 1, 2).float()
+    val_unw = comb_loss_fn(logits_base, targets)
+    val_unw_oh = comb_loss_fn(logits_base, targets_oh)
+    assert torch.isclose(val_unw, val_unw_oh, atol=1e-6)
+
+    # All-BG target isolates FN catastrophic cancellation (old f32 sub gives ~1.67e-2 rel err)
+    targets_bg = torch.zeros(b, h, w, dtype=torch.long)
+    with torch.no_grad():
+        lp64_bg = torch.nn.functional.log_softmax(logits_base.double(), dim=1)
+        p64_bg = lp64_bg.exp()
+        tp_bg = p64_bg[:, 0].sum()
+        fn_bg = (1.0 - p64_bg[:, 0]).sum()
+        # Classes 1..C-1 have tp=fn=0 -> tversky=1.0, so mean(1-tversky) == bg_err / C
+        bg_fn_ref = (1.0 - (tp_bg + 1.0) / (tp_bg + fn_bg + 1.0)) / c
+    logits_bg = logits_base.clone().requires_grad_(True)
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+        val_bg = fn_only_loss(logits_bg, targets_bg)
+        val_bg.backward()
+    assert not saw_float64, f"Unexpected float64 usage: {saw_float64}"
+    bg_rel_err = abs(float(val_bg.detach().double() - bg_fn_ref)) / float(bg_fn_ref.abs())
+    assert bg_rel_err < 1e-5
+    assert logits_bg.grad is not None and torch.isfinite(logits_bg.grad).all()
+
+
 # ---------------------------------------------------------------------------
 # 5. Metrics tests
 # ---------------------------------------------------------------------------

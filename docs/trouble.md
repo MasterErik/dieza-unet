@@ -10,20 +10,21 @@
 
 ---
 
-## Сводка (состояние на 2026-12-30, по итогам read-only аудита HEAD `82ab433`)
+## Сводка (состояние на 2026-12-30, working tree на `reserch` поверх `0cef427`, не закоммичено)
 
-> Базовый фикс-коммит `82ab433` закрыл `10` пунктов аудита полностью, но перекрёстный аудит + живые micro-probe выявили **`11 HIGH`**, **`12 MEDIUM`** и **`6` групп `LOW`** (включая 2 регрессии и остатки в 19 пунктах). Статусы этих 19 пунктов снижены до `ЧАСТИЧНО` до отдельного fix-pass.
+> Базовый фикс-коммит `82ab433` закрыл `10` пунктов аудита полностью, но перекрёстный аудит + живые micro-probe выявили **`11 HIGH`**, **`12 MEDIUM`** и **`6` групп `LOW`** (включая 2 регрессии и остатки в 19 пунктах).  
+> Фикс-коммит `b4da6dc` на ветке `reserch` (база `0cef427`) полностью закрыл и подтвердил проверками **`8`** пунктов (`U-02`, `U-08`, `U-09`, `U-21`, `U-22`, `U-27`, `U-29`, `U-30`) и частично закрыл подпункты в **`4`** пунктах (`U-01` `M1`, `U-15` `H3`/`M4`/`M8`/`L3 pos_embed`, `U-20` `H11`/`M12`, `U-24` `M2`). Общий прогон: `ruff check` → `All checks passed!`, `pytest` → `131 passed, 2 skipped, 61 warnings in 107.72s`.
 
 | Группа | Открыто | Частично | Исправлено | Всего |
 |---|---:|---:|---:|---:|
-| Данные, SVG и PDMX | 1 | 6 | 5 | 12 |
-| Архитектура и лоссы | 0 | 4 | 4 | 8 |
+| Данные, SVG и PDMX | 1 | 4 | 7 | 12 |
+| Архитектура и лоссы | 0 | 0 | 8 | 8 |
 | Head 2 (Геометрия лиг и штилей) | 0 | 0 | 3 | 3 |
 | Head 3 (Встроенный OCR) | 0 | 2 | 1 | 3 |
 | Обучение, инфраструктура и Фаза 4 | 0 | 5 | 4 | 9 |
-| Экспорт, квантизация и сшивка тайлов | 0 | 2 | 0 | 2 |
+| Экспорт, квантизация и сшивка тайлов | 0 | 0 | 2 | 2 |
 | Интеграция Go (`dieza-omr`) | 1 | 0 | 0 | 1 |
-| **Итого** | **2** | **19** | **17** | **38** |
+| **Итого** | **2** | **11** | **25** | **38** |
 
 ### Сводка по ID
 
@@ -33,28 +34,28 @@
 - [ ] **U-28** *(HIGH / PDMX)* — Включение `header/footer: auto` создаёт неразмеченные `pgHead`-чернила и логотип `footer.svg` при `adjustPageHeight=False` (намеренно держится `header="none", footer="none"` до реализации парсера `pgHead`/`pgFoot`)
 - [ ] **U-23** *(Go Фаза 1b)* — В `dieza-omr/go/internal/ml/segment.go:259` `if c < 1 { c = 1 }` и пустые тайлы `+= 1` без окна сломают 2D-окно Ханна (отдельный PR в соседнем репозитории `dieza-omr` по подтверждению пользователя)
 
-**Частично устранённые — остатки аудита `82ab433` (19):**
-- [~] **U-01** *(PDMX / v7.0, M1/L4)* — Шрифты и `font_dirs` добавлены, но `fail_on_empty_text` обходится `<use>`-глифами `Dynamic`; `assets/fonts` не упакованы для non-editable установок
-- [~] **U-02** *(PDMX / v7.5, **H5**)* — `svgAdditionalAttribute` добавлен, но продолжения `spanning`-лиг на Page 1 получают `start_valid=True` (`242–685 px`, `if ref_id:` раньше `if is_spanning:`)
+**Частично устранённые (11):**
+- [~] **U-01** *(PDMX / v7.0, осталось L4)* — `M1` исправлен и проверен (`fail_on_empty_text` проверяет `<text>` отдельно от `<use>`); `L4` (`assets/fonts` в `pyproject.toml` для non-editable установок) отложено до merge `check-plan`
 - [~] **U-04** *(v7.5 / v8.0, **H1 регрессия**/L2)* — `BG=1` и `*_xy` исправлены, но `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` (`5/6` утечек); тест стартует с `0`
 - [~] **U-06** *(PDMX / v7.0, **H7**/M3/L4)* — `--no-resume` + `completed_scores.jsonl` + `--config` добавлены, но resume неатомарен (нет `.tmp`+`fsync`+`os.replace`, `ok: True` до сброса хвоста, `ok: False` пропускаются, `row_idx` в ключе); `_page_cache` не потокобезопасен
-- [~] **U-08** *(v7.0, **H3**)* — `StripConvNeXtBlock.norm` переведён на `LayerNorm2d`, но `LayerNorm2d` молча зануляет признаки в `FP16` при `|x - mean| >= 256`
-- [~] **U-09** *(v7.0 / v7.5 / v8.0, **H4**/M5)* — Сохраняющий штрихи DS и раздельный пулинг добавлены, но смешанные `[B,H,W]`/`[B,1,H,W]` веса бродкастятся в `[B,B,H,W]`, а `1/8` (`avg >= 0.25`) стирает `1 px` `Staff`/`Dot`/`Slur`
-- [~] **U-15** *(v7.8, **H3**/M4/M8/L3)* — Width-bucketed `RoIAlign` и `mode="roi"` ONNX добавлены, но `LayerNorm2d` обнуляется в `FP16`, halo `[64:72]` протекает из right-pad, `_roi_align_single_numpy` расходится на вырожденных/инвертированных боксах, `pos_embed` ограничен `256`
+- [~] **U-15** *(v7.8, осталось L3)* — `H3` (`LayerNorm2d` FP16), `M4` (right-pad invariance), `M8` (вырожденный/инвертированный `RoIAlign`) и `L3` (`pos_embed` guard) исправлены и проверены; остались legacy `f4_boxes` fallback в `scripts/train.py` и сторонний `TracerWarning` в `torchvision.ops._utils.check_roi_boxes_shape`
 - [~] **U-17** *(v7.8, M9/L3)* — Квота `256` и `'\ufffd'` добавлены, но `_prepare_train_text_batch` при tensor-only `text_targets` режет только `boxes`; OOV `9999` даёт `'\ufffd'` vs `""`
 - [~] **U-18** *(v7.5, L1)* — `--init-from`, `v7_5_multilabel_large.yaml` и fail-fast `--resume` добавлены; `load_pretrained_weights` расширяет 1D `.bias` при пропуске `.weight` (`0.0121%` вместо `0.0006%`), нет prior-shift `[0:24]` `softmax→sigmoid`
 - [~] **U-19** *(v7.0 Vertex, **H8**/M10/L1)* — SSD + `GCSCheckpointSyncer` добавлены, но гонка на общих `*.upload_stage` теряет эпохи; в `vertex_entry.py` нет прямых обработчиков `SIGTERM`/`SIGINT`, exit `143` бросает `RuntimeError`, нет timeout у `upload_from_filename`
-- [~] **U-20** *(v8.0, **H1 регрессия**/**H11**/M12)* — Фаза 4 подключена, но `valid_mask` не варпится, `import_cvat.py` либо игнорирует PNG-правки, либо затирает multi-label перекрытия, а `run_pseudo_labeling()` держит `~17.5 ГБ` на 200 сканов в RAM
-- [~] **U-21** *(v7.0 релиз, **H10**/M11)* — Статический `INT8 QDQ` и `--calib-dir` добавлены, но гейт выродился в `isfinite()` (нет `mIoU_rare > 0.5%`, `passed=False` игнорируется с exit `0`), а `collect_sensitive_nodes()` оставляет финальный `Conv` выхода `f4` квантизованным
-- [~] **U-22** *(v7.5 / v7.8, **H9**)* — `TiledOnnxSegmenter` сшивает `mask_u32`/`geom`/`f4`, но blank-tile fast-path даёт `geom=0.0` (`sigmoid=0.50`) и забывает обновить `acc_f4_weight` в `deferred_blank_jobs`
-- [~] **U-24** *(PDMX / v7.0, M2/L4)* — `configs/holdout_closed.json` добавлен, но `best_path` отсутствует в `blocklist_path_cols` (**`26/26` ID Lieder проходят!**), `pd.NA` сливается в `"<NA>"`, `(scol, song_key)` не объединяет `song_id` с `best_arrangement`
+- [~] **U-20** *(v8.0, осталось **H1 регрессия**)* — `H11` (diff-merge в `import_cvat.py`) и `M12` (2-проходный дисковый стрим в `pseudo_label.py`) исправлены и проверены; `H1` (`valid_mask` warping в `dataset.py`, см. `U-04`) отложен до merge `check-plan`
+- [~] **U-24** *(PDMX / v7.0, осталось L4)* — `M2` исправлен и проверен (`best_path`/алиасы в blocklist, пропуск `pd.NA`/sentinel-значений, общий канонический ID-namespace); `L4` (внешняя сверка 26 ID с `C:\go\dieza-omr\testsets\closed.json`) не выполнена (файл отсутствует/ограничение guardrail)
 - [~] **U-25** *(v7.0 / v7.5 / v7.8, M7/L3)* — Метрики и canary добавлены, но `evaluate_geometry_predictions` не исключает `pred_peaks` на замаскированных GT (`F1=0.6667`), F1 усредняется невзвешенно по батчам, `evaluate_predicted_box_ocr` нигде не вызывается
-- [~] **U-27** *(HIGH / PDMX, **H6**)* — Разделение `<words>+<dynamics>` добавлено, но bbox `mf` сжимается до `3×5 px` (`Leipzig`) / `12×20 px` (`Bravura`), а проза `Più mosso` попадает в `Dynamic (27)`
-- [~] **U-29** *(MEDIUM / v7.0, **H2**)* — В `GRN.forward` добавлен `float32` upcast только для RMS, но `x * nx` всё ещё переполняется в `FP16` (`inf` при `|x|=1000`), а `convert_onnx_to_fp16` сносит `/grn/Cast` в `FLOAT16`
-- [~] **U-30** *(MEDIUM / v7.5, M6)* — Прямой Sigmoid `fp`/`fn` добавлен, но 3D softmax откатывается на `fp32` вычитание на MPS (`2.95e-3`) и аллоцирует `0.84–1.69 GiB` `float64` на CPU/CUDA
 - [~] **U-31** *(MEDIUM / v7.0, L1)* — Intel `XPU` `BF16` добавлен в `trainer.py`, но отсутствует проверка `torch.xpu.is_bf16_supported()`
 
-**Устранённые полностью (17: 11 из аудита `82ab433`/`check-plan` + 6 исторических `U-F01`…`U-F06`):**
+**Устранённые полностью (25: 8 из fix-pass `reserch`/`0cef427` + 11 из аудита `82ab433`/`check-plan` + 6 исторических `U-F01`…`U-F06`):**
+- [x] **U-02** *(PDMX / v7.5, H5)* — В `_resolve_endpoint` проверка `is_spanning` перенесена до `ref_id`, добавлены лимиты дистанции `endpoint→notehead` в единицах `IL` (`6.0` / `8.0`) (`b4da6dc`)
+- [x] **U-08** *(v7.0, H3)* — `LayerNorm2d` исправлен для `FP16`, сохранение FP32-подграфа norm в ONNX FP16 (`b4da6dc`)
+- [x] **U-09** *(v7.0 / v7.5 / v8.0, H4/M5)* — Нормализация весов в `[B,1,H,W]` `float32` через `_normalize_weight_4d`, порог `avg >= 0.25` на `1/8` ограничен `Staff (1)` с сохранением `1 px` `Dot`/`Slur` (`b4da6dc`)
+- [x] **U-21** *(v7.0 релиз, H10/M11)* — Защита `f4` `Conv` в `collect_sensitive_nodes`, реальные гейты качества/`mIoU_rare`/скорости, строгий `--calib-dir`, ненулевой exit и удаление отклонённых артефактов, явная документация dynamic `text_int8` (`b4da6dc`)
+- [x] **U-22** *(v7.5 / v7.8, H9)* — Исправлен blank-tile fast-path в `TiledOnnxSegmenter`: `geom` логиты, выпуск `geom`/`f4` на полностью пустой странице и обновление `acc_f4_weight` в `deferred_blank_jobs` (`b4da6dc`)
+- [x] **U-27** *(PDMX / v7.8, H6)* — Смешанные `<g class="dynam"><text>` делятся на чистые `<tspan>`-прогоны с независимым кеглем (`405 px` проза vs `720 px` SMuFL), проза идёт в `Text (22)`, SMuFL остаётся в `Dynamic (27)`, изоляция `visibility='hidden'` (`b4da6dc`)
+- [x] **U-29** *(v7.0, H2)* — Внутренние вычисления `GRN` в `FP32` и сохранение оригинальных `Cast`/`FP32`-подграфов в ONNX FP16 (без клэмпа: точный FP32 `> 65504` штатно даёт `inf` в FP16) (`b4da6dc`)
+- [x] **U-30** *(v7.0 / v7.5, M6)* — Прямой расчёт `tp`/`fp`/`fn` в 3D softmax `FocalTverskyLoss` в `float32` без `float64` и вычитания (`rel_err` `1.67e-2 → 1.18e-6`) (`b4da6dc`)
 - [x] **U-03** *(PDMX)* — Fail-fast валидация SMuFL-шрифтов Verovio, `["Leipzig", "Bravura"]` в конфигах, `scale ∈ [75, 125]` и `spacingSystem` (`L4`: зажать `scale` до `[75, 125]` вместо `max(10, ...)`)
 - [x] **U-05** *(v7.0)* — Детерминированная валидация в `ChoralOmrDataset` без `_call_counter`, `'Text'` в `RARE_CROP_CLASSES`, удалён устаревший `TarShardOMRDataset` из `scripts/train.py`
 - [x] **U-07** *(PDMX / v7.8)* — Расширенная оценка ширины кириллических боксов, `TextDiacritic` по объединению `Text | Dynamic | BarNumber` без прямоугольного fallback (включая `prepare_pdmx.py`)
@@ -99,27 +100,20 @@
 
 ---
 
-## Частично устранённые проблемы (остатки аудита `82ab433`)
+## Частично устранённые проблемы
 
-> Приоритет перед полной сборкой PDMX (`25–30k` стр.): **`U-02` (`H5`)**, **`U-27` (`H6`)**, **`U-06` (`H7`)**, **`U-24` (`M2`)**, **`U-01` (`M1`)**.  
-> Приоритет перед FP16 / ONNX / Vertex / Фазой 4: **`U-04`/`U-20` (`H1`)**, **`U-29` (`H2`)**, **`U-08`/`U-15` (`H3`)**, **`U-09` (`H4`)**, **`U-19` (`H8`)**, **`U-22` (`H9`)**, **`U-21` (`H10`)**, **`U-20` (`H11`)**.
+> Приоритет перед полной сборкой PDMX (`25–30k` стр.): **`U-06` (`H7`)**, **`U-24` (`L4`, внешняя сверка ID)**. *(Пункты `U-02` `H5`, `U-27` `H6`, `U-01` `M1`, `U-24` `M2` закрыты в working tree `reserch` поверх `0cef427`.)*  
+> Приоритет перед Vertex / Фазой 4 / `v7.5` / `v7.8`: **`U-04`/`U-20` (`H1`)**, **`U-19` (`H8`)**, **`U-17` (`M9`)**, **`U-25` (`M7`)**, **`U-15` (`L3` legacy `f4_boxes`)**, **`U-18` (`L1`)**, **`U-31` (`L1`)**. *(Пункты `U-29` `H2`, `U-08`/`U-15` `H3`, `U-09` `H4`, `U-22` `H9`, `U-21` `H10`, `U-20` `H11`/`M12` закрыты в working tree `reserch` поверх `0cef427`.)*
 
-#### U-01 — Вендоренные `.ttf`-шрифты и `font_dirs` (остатки `M1`, `L4`)
-- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py:1500-1515`, `pyproject.toml`, `assets/fonts/`
+#### U-01 — Вендоренные `.ttf`-шрифты и `font_dirs` (остаток `L4`)
+- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py`, `pyproject.toml`, `assets/fonts/`
 - **Что уже сделано (`82ab433`):** Вендорены открытые `.ttf`/`.otf` (`Tinos`, `PT Serif`, `DejaVu Serif`, `Charis SIL`, `Leipzig.ttf`, `Bravura.otf` + лицензии), добавлены `COPY assets ./assets` и `resolve_font_dirs()` в `docker/vertex/Dockerfile`.
-- **Осталось (аудит `82ab433`):**
-  - **`M1` (`MEDIUM`):** `fail_on_empty_text` обходится для `<text>` в `Dynamic`/`BarNumber` при наличии `<g class="dynam"><use>` (`Dynamic px: 100, Text/BarNumber px: 0` без `RuntimeError`). Проверять каждый класс из `visible_text_cids` отдельно от `<use>`.
-  - **`L4` (`LOW`):** `pyproject.toml` не пакует `assets/fonts` для non-editable установок.
+- **Исправлено и проверено (`b4da6dc`):**
+  - **`M1` (`MEDIUM`):** `fail_on_empty_text` в `src/dieza_unet_v7/data/svg_renderer.py` проверяет чернила `<text>` отдельно от не-`<text>` листьев (например, `<g class="dynam"><use>`) для каждого класса в `visible_text_cids` (с отслеживанием `display='none'` у предков) и бросает `RuntimeError` с именами пустых классов без ложных срабатываний на `<use>`-only `Dynamic`. Регрессионные тесты добавлены в `tests/test_svg_renderer.py`.
+  - **Проверка:** `ruff check src/dieza_unet_v7/data/svg_renderer.py tests/test_svg_renderer.py` (`All checks passed!`, exit 0); `pytest tests/test_svg_renderer.py -q` (`11 passed in 29.51s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Осталось:**
+  - **`L4` (`LOW`):** `pyproject.toml` не пакует `assets/fonts` для non-editable установок (отложено до merge `check-plan`).
 - **Блокирует фазу:** `PDMX-сборка`, `v7.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-02 — Привязка `spanning`-лиг на Page 1 (остаток **`H5`**)
-- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py:1557-1583`
-- **Что уже сделано (`82ab433`):** Передаются `svgAdditionalAttribute` (`slur@startid`, `slur@endid`, `tie@startid`, `tie@endid`, `staff@n`), `grandparent_t` в `_extract_stem_direction`, пропуск `<rect>` в `<g class="reh">`.
-- **Осталось (аудит `82ab433`):**
-  - **`H5` (`HIGH`, блокер PDMX):** в `_resolve_endpoint` проверка `if ref_id:` возвращает `(hit, True)` **до** `if is_spanning:` (`L1576`). На 2-страничном SVG Page 1 три `spanning`-арки с `data-startid="#h9y4ao4"` получили `start_valid=True` при дистанциях `241.6 / 453.8 / 684.6 px`.
-  - **Фикс:** проверять `is_spanning` и локальную дистанцию `endpoint → notehead` (в единицах `interline`) до доверия `ref_id`; добавить регрессионный тест multi-system Page 1.
-- **Блокирует фазу:** `PDMX-сборка`, `v7.5`
 - **Статус:** `ЧАСТИЧНО`
 
 #### U-04 — Регрессия: `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` (**`H1`**, `L2`)
@@ -142,32 +136,17 @@
 - **Блокирует фазу:** `PDMX-сборка`, `v7.0`
 - **Статус:** `ЧАСТИЧНО`
 
-#### U-08 — `LayerNorm2d` молча зануляет признаки в `FP16` (остаток **`H3`**)
-- **Где найдено:** `src/dieza_unet_v7/models/blocks.py:19-23`
-- **Что уже сделано (`82ab433`):** `StripConvNeXtBlock.norm` переведён на `LayerNorm2d(dim)` (без `StripConvNeXtBlock.fuse()`).
-- **Осталось (аудит `82ab433`):**
-  - **`H3` (`HIGH`):** `(x - mean).pow(2)` считается в `x.dtype` без upcast. Проба `LayerNorm2d(4).half()` на `[256, -256, 256, -256]` даёт `[0.0, 0.0, 0.0, 0.0]` (`var=inf` → тихое обнуление во всех `StripConvNeXtBlock` и 4 слоях `conv_encoder` `TextHead`).
-  - **Фикс:** вычислять `mean`, `var`, `x_norm` в `float32` с возвратом к `x.dtype` и удерживать подграф в FP32 при FP16-конвертации ONNX.
-- **Блокирует фазу:** `v7.0` (FP16-инференс), `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-09 — Несовпадение `ndim` весов и стирание `1 px` штрихов на `1/8` в Deep Supervision (**`H4`**, `M5`)
-- **Где найдено:** `src/dieza_unet_v7/training/losses.py:536-537, 549-550, 565-588, 624-628`
-- **Что уже сделано (`82ab433`):** `_downsample_targets_for_ds` (one-hot + `max_pool` для 3D softmax; FG `max_pool` + `bg = 1 - max(fg)` для 4D sigmoid) и раздельный консервативный пулинг `confidence_weight`/`overlap_weight`.
-- **Осталось (аудит `82ab433`):**
-  - **`H4` (`HIGH`):** смешанные `[B, H, W]` и `[B, 1, H, W]` `overlap_weight`/`confidence_weight` бродкастятся в `[B, B, H, W]` → `ValueError` при `B >= 2` (и тихий `[1,1,H,W]` при `B=1`). Нормализовать оба веса к одному `ndim` перед перемножением в обоих местах.
-  - **`M5` (`MEDIUM`):** порог `adaptive_avg_pool2d >= 0.25` на `1/8` стирает `1 px` `Staff`/`Dot`/`Slur` и граничные `2 px` линии стана (`dot_kept=0`, `slur_px=0`). Ограничить `>= 0.25` классом `Staff (1)` или задокументировать.
-- **Блокирует фазу:** `v7.0`, `v7.5`, `v8.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-15 — Head 3: `LayerNorm2d` FP16 (**`H3`**), right-pad halo (`M4`), вырожденные боксы (`M8`), `pos_embed` (`L3`)
-- **Где найдено:** `src/dieza_unet_v7/models/heads.py:235-248, 424-447`, `src/dieza_unet_v7/export/onnx_export.py:302-307`, `scripts/train.py:544-630`, `tests/test_models.py:322`
+#### U-15 — Head 3: legacy `f4_boxes` fallback и сторонний `TracerWarning` (остаток `L3`)
+- **Где найдено:** `src/dieza_unet_v7/models/heads.py`, `src/dieza_unet_v7/models/blocks.py`, `src/dieza_unet_v7/export/quantize.py`, `scripts/train.py:544-630`
 - **Что уже сделано (`82ab433`):** Width-bucketed `RoIAlign` (`48/96/192/384`), `bool key_padding_mask` (`-1e4`, `And`/`Not`), внешний `RoIAlign` (`half_pixel`, `sampling_ratio=0`), ONNX `mode="roi"` с динамическими `N, W_roi, T`.
-- **Осталось (аудит `82ab433`):**
-  - **`H3` (`HIGH`):** `LayerNorm2d` в `conv_encoder` зануляется в `FP16` при `|x - mean| >= 256` (см. `U-08`).
-  - **`M4` (`MEDIUM`):** горизонтальное поле рецепции `conv_encoder` `[4t-11, 4t+11]` при `w_valid=64` читает `[64:72]` из right-pad — произвольный паддинг меняет `t=14..15` (`1.16/1.30`) и через attention все токены (`0.0598/0.9521`). Тест `test_models.py:322` маскирует это проверкой `x >= 76`. Зафиксировать `replicate-pad` в контракте/метаданных ONNX или маскировать halo перед `LayerNorm2d`.
-  - **`M8` (`MEDIUM`):** `_roi_align_single_numpy` расходится с `torchvision` на вырожденных (`x1=x2=10`: `3.236`) и инвертированных (`x1=40, x2=10`: `2.456`) боксах. Клампить `max(roi_end - roi_start, 0.0)`.
-  - **`L3` (`LOW`):** `pos_embed` ограничен `max_pos_len=256` (`W_roi <= 1024`; при `1088` ORT падает `BroadcastIterator 256 by 272`); fallback экспорта `train.py:544-630` держит старую сигнатуру `(f4, boxes)`; `tests/test_export.py::test_export_text_onnx_and_parity` печатает `TracerWarning` (`if not condition:`).
+- **Исправлено и проверено (`b4da6dc`):**
+  - **`H3` (`HIGH`):** `LayerNorm2d` FP16 исправлен в `src/dieza_unet_v7/models/blocks.py`, а в Vision/Text ONNX FP16 оригинальные `Cast` и внутренние `value_info` `conv_encoder.{1,4,7,10}` сохраняются в `FLOAT`/FP32 (см. `U-08`).
+  - **`M4` (`MEDIUM`):** исправлена строгая инвариантность к right-pad при `x >= w_valid` (включая `inf`/`NaN` и эквивалентность unpadded vs padded) в `src/dieza_unet_v7/models/heads.py` (подтверждено в PyTorch и ORT).
+  - **`M8` (`MEDIUM`):** исправлена функция `_roi_align_single_numpy` (фактически расположена в `src/dieza_unet_v7/models/heads.py`) на вырожденных и инвертированных боксах, добавлен безопасный нулевой вывод при большом `invert_y`, где `torchvision 0.29.2+cpu` бросает `RuntimeError: vector too long`.
+  - **`L3` (`pos_embed`):** добавлен bounds guard для `pos_embed` в `src/dieza_unet_v7/models/heads.py`.
+  - **Проверка:** `ruff check src/dieza_unet_v7/export/baseline_eval.py src/dieza_unet_v7/models/heads.py src/dieza_unet_v7/export/onnx_export.py tests/test_export.py tests/test_models.py` (`All checks passed!`, exit 0); `pytest tests/test_export.py tests/test_models.py -q` (`32 passed, 1 skipped, 28 warnings in 17.17s`, exit 0); `pytest tests/test_quantize.py -q` (`9 passed, 25 warnings in 47.29s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Осталось:**
+  - **`L3` (`LOW`):** legacy fallback экспорта `f4_boxes` в `scripts/train.py:544-630` (отложен до merge) и `TracerWarning` внутри сторонней `torchvision.ops._utils.check_roi_boxes_shape` на legacy-пути `f4_boxes`.
 - **Блокирует фазу:** `v7.8`
 - **Статус:** `ЧАСТИЧНО`
 
@@ -197,40 +176,26 @@
 - **Блокирует фазу:** `v7.0` (Vertex AI Spot VM)
 - **Статус:** `ЧАСТИЧНО`
 
-#### U-20 — Фаза 4: потеря multi-label в `import_cvat.py`, RAM в `pseudo_label.py`, не-варп `valid_mask` (**`H1`**, **`H11`**, `M12`)
-- **Где найдено:** `scripts/import_cvat.py:72-84`, `scripts/pseudo_label.py:219-282`, `src/dieza_unet_v7/data/dataset.py:529-563`
+#### U-20 — Фаза 4: не-варп `valid_mask` в `dataset.py` (остаток **`H1`**)
+- **Где найдено:** `src/dieza_unet_v7/data/dataset.py:529-563`, `scripts/import_cvat.py`, `scripts/pseudo_label.py`
 - **Что уже сделано (`82ab433`):** Бит 22 в `extract_candidate_text_boxes`, рескейл к `TARGET_INTERLINE`, `tile_size=1024`, `valid_mask.png`, `has_geom_gt=False`, фильтрация `cvat_top_k` до записи шардов, `--real-train-dir`.
-- **Осталось (аудит `82ab433`):**
-  - **`H1` (`HIGH`, регрессия):** `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` (см. `U-04`).
-  - **`H11` (`HIGH`):** `import_cvat.py` при `prefer_indexed_edits=False` (дефолт) всегда читает неправленный `masks_u32/*.u32.zlib`, а при `--prefer-indexed-edits` single-label PNG затирает перекрытые биты (`22|31` → `bit22=False, bit31=True`). Нужен diff-merge поверх `masks_u32` (или per-layer бинарные маски).
-  - **`M12` (`MEDIUM`):** `run_pseudo_labeling()` держит все несжатые массивы в RAM (`~87.5 МБ/стр.` → `~17.5 ГБ` на 200 сканов). Нужен 2-проходный стрим через диск.
+- **Исправлено и проверено (`b4da6dc`):**
+  - **`H11` (`HIGH`):** в `scripts/import_cvat.py` реализован diff-merge индексированных PNG-правок поверх lossless `masks_u32` (сравнение со снапшотами `masks_orig` при наличии, иначе проекция `V7_PRIORITY_ORDER`), сохраняются нетронутые multi-label перекрытия (например, `22|31`), применяются реальные правки пикселей, на проверенных человеком страницах обеспечиваются взаимоисключительность `BG` (бит 0) и заполнение неразмеченных дыр; diff-merge работает независимо от `prefer_indexed_edits` (флаг сохранён для CLI/API-совместимости).
+  - **`M12` (`MEDIUM`):** `run_pseudo_labeling()` в `scripts/pseudo_label.py` переведён на 2-проходный дисковый стрим через `TemporaryDirectory` в `out_dir`: проход 1 пишет сжатые per-page PNG/zlib промежуточные файлы на диск и держит в RAM только лёгкие метаданные/скоры; проход 2 ранжирует сложнейшие страницы по скорам, экспортирует страницы CVAT по одной со снапшотами `masks_orig` и ссылками `mask_orig`, лениво стримит оставшиеся записи через генератор в `write_webdataset_shard` и гарантированно удаляет staging-каталог через контекстный менеджер. Регрессионные тесты (включая очистку при ошибках) добавлены в `tests/test_self_train.py`.
+  - **Проверка:** `ruff check scripts/import_cvat.py scripts/pseudo_label.py tests/test_self_train.py` (`All checks passed!`); `pytest tests/test_self_train.py -q` (`8 passed, 1 skipped in 7.63s`; `test_pseudo_label_cli_smoke_v6_on_viskov_pdf` пропущен из-за отсутствия локального `v6` ONNX / fixture PDF); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Осталось:**
+  - **`H1` (`HIGH`, регрессия):** `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` в `src/dieza_unet_v7/data/dataset.py` (отложено до merge `check-plan`; см. `U-04`).
 - **Блокирует фазу:** `v8.0`
 - **Статус:** `ЧАСТИЧНО`
 
-#### U-21 — Гейт `INT8 static QDQ` выродился в `isfinite()` и не защищает финальный `Conv` выхода `f4` (**`H10`**, `M11`)
-- **Где найдено:** `scripts/export_model.py:272-291, 362-368`, `src/dieza_unet_v7/export/quantize.py:308, 331-367, 540-563`
-- **Что уже сделано (`82ab433`):** Реализованы `collect_sensitive_nodes`, `ShardCalibrationDataReader`, `quantize_onnx_int8_static` (`QuantFormat.QDQ`, `per_channel=True`, `op_types_to_quantize=("Conv",)`), `--calib-dir`, боевой `--benchmark-size`, `h4`/`w4` в `dynamic_axes`.
-- **Осталось (аудит `82ab433`):**
-  - **`H10` (`HIGH`):** `max_abs_diff_tol` не передаётся (остаётся `np.isfinite`), проверки `mIoU_rare > 0.5%` нет, при `benchmark=False` `speed_ok=True`, при `passed=False` `.onnx` сохраняется с exit `0`, без `--calib-dir` тихий fallback на dynamic (`text_int8` всегда dynamic), `convert_onnx_to_fp16` хардкодит `"passed": True`.
-  - **`M11` (`MEDIUM`):** `collect_sensitive_nodes()` обходит только `Cast/Identity/Reshape/Transpose` и останавливается на `coord_att/Mul_1`, оставляя финальный `Conv` выхода `f4` (`up_f4/fuse_conv2/fused_conv/Conv`) квантизованным.
-- **Блокирует фазу:** `v7.0` (релиз INT8)
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-22 — `TiledOnnxSegmenter` blank-tile fast-path ломает `geom` и `acc_f4_weight` (остаток **`H9`**)
-- **Где найдено:** `src/dieza_unet_v7/export/baseline_eval.py:322-355, 389-396, 417-436`
-- **Что уже сделано (`82ab433`):** Lossless `mask_u32` без `argmax` и сшивка `geom` (`1×`) и `f4` (`FP16`, `stride=4`) окном Ханна.
-- **Осталось (аудит `82ab433`):**
-  - **`H9` (`HIGH`):** на пустом тайле `acc_weight`/`acc_f4_weight` растут, а в `acc_geom`/`acc_f4` добавляется `0.0` → `geom[0,32,10]=0.0` (`sigmoid=0.50`) и `geom[6,32,10]=0.0` (`sigmoid=0.50`). На полностью пустой странице ключи `geom`/`f4` пропадают, а в ветке `deferred_blank_jobs` забыто обновление `acc_f4_weight`.
-  - **Фикс:** прибавлять `-10.0 * win` в логит-каналы `geom[0,1,6,7]` (и `0.0` в `dx/dy [2..5]`) либо выключать `skip_blank_tiles` при `geom`/`f4`; обновить `acc_f4_weight` в `deferred_blank_jobs`.
-- **Блокирует фазу:** `v7.5`, `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-24 — `best_path` отсутствует в `blocklist_path_cols` (**`26/26` OpenScore Lieder проходят!**) (`M2`, `L4`)
-- **Где найдено:** `src/dieza_unet_v7/data/pdmx_filter.py:637-679`, `configs/holdout_closed.json`
+#### U-24 — Внешняя сверка ID `holdout_closed.json` с `dieza-omr` (остаток `L4`)
+- **Где найдено:** `src/dieza_unet_v7/data/pdmx_filter.py`, `configs/holdout_closed.json`
 - **Что уже сделано (`82ab433`):** Создан `configs/holdout_closed.json` со всеми 26 ID, добавлены `OPENSCORE_LIEDER_HOLDOUT_IDS` и `load_holdout_spec`.
-- **Осталось (аудит `82ab433`):**
-  - **`M2` (`MEDIUM`, блокер PDMX):** (1) `best_path` есть в `primary_song_cols`, но отсутствует в `blocklist_path_cols` → **`26/26` ID проходят незаблокированными**; (2) нет `pd.isna(song_val)` → `pd.NA` (`Int64`) становится строкой `"<NA>"` и сливает все строки без ID в одну test-компоненту; (3) `typed_key = (scol, song_key)` не объединяет `song_id` с `best_arrangement` и `12345` с `12345.0`.
-  - **`L4` (`LOW`):** `C:\go\dieza-omr\testsets\closed.json` отсутствует локально — внешнюю идентичность 26 ID сверить не удалось.
+- **Исправлено и проверено (`b4da6dc`):**
+  - **`M2` (`MEDIUM`, блокер PDMX):** в `src/dieza_unet_v7/data/pdmx_filter.py` (плюс 3 регрессионных теста в `tests/test_data.py`): (1) `best_path` (а также реальные PDMX/алиас-колонки путей и ID: `mxl_path`, `musicxml`, `pdf`, `mid`, `metadata`, `metadata:url`, `musescore_url`, `arrangement_id`) добавлены в сопоставление blocklist в `split_train_val_test`, так что все 26 ID OpenScore Lieder из `configs/holdout_closed.json` блокируются даже при наличии только в `best_path`; (2) добавлены `_is_missing_value` и `_MISSING_ID_SENTINELS` (`''`, `'<na>'`, `'<nat>'`, `'nan'`, `'none'`, `'null'`), используемые в `normalize_song_id`, `normalize_text_key`, `is_blocklisted_row` и `split_train_val_test` (пропуск `pd.NA`/`Int64`, `pd.NaT`, `None`, `NaN` и sentinel-строк вместо слияния в одну компоненту `'<NA>'`, с безопасной обработкой не-скалярных `pd.Series`); (3) `typed_key=(scol, song_key)` заменён на общий канонический ID-namespace для `song_id`, `best_arrangement` и `best_path` (отдельно от `composer_first`) через `normalize_song_id` (`12345.0`, `'12345.00'`, `' 0012345.0 '` → `'12345'`, булевы игнорируются, нецелые float вроде `'12345.5'` сохраняются).
+  - **Проверка:** `ruff check src/dieza_unet_v7/data/pdmx_filter.py tests/test_data.py` (`All checks passed!`, exit 0); `pytest tests/test_data.py -q` (`25 passed in 3.30s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Осталось:**
+  - **`L4` (`LOW`):** внешняя сверка идентичности 26 ID OpenScore Lieder с `C:\go\dieza-omr\testsets\closed.json` не выполнялась (файл отсутствует / пропущено по guardrail).
 - **Блокирует фазу:** `PDMX-сборка`, `v7.0`
 - **Статус:** `ЧАСТИЧНО`
 
@@ -241,32 +206,6 @@
   - **`M7` (`MEDIUM`):** `GeometryAccumulator.update` (`metrics.py:574-625`) фильтрует `gt_pairs` по `geom_mask < 0.5`, но оставляет все `pred_peaks` (идеальная модель на `spanning`-лиге получает `geom_pair_f1=0.6667`). Исключать `pred_peaks`, совпавшие с замаскированным GT.
   - **`L3` (`LOW`):** `evaluate_predicted_box_ocr` нигде в `src/`/`scripts/` не вызывается; `trainer.py:521-525` усредняет F1 по батчам невзвешенно и не логирует `geom_stem_up_iou`/`geom_stem_down_iou`.
 - **Блокирует фазу:** `v7.5`, `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-27 — Смешанные `<words>+<dynamics>` сжимают bbox `mf` до `3×5 px` и красят прозу в `Dynamic (27)` (остаток **`H6`**)
-- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py:985-1035, 1388-1532`
-- **Что уже сделано (`82ab433`):** Разделение SMuFL `tspan` (`U+E520..U+E53D`) и текстовых `tspan`, сужен CSS, удалены `"mf"/"pp"/"ff"` из `CHORAL_REMARKS`.
-- **Осталось (аудит `82ab433`):**
-  - **`H6` (`HIGH`, блокер PDMX):** `_estimate_text_width_vb` сдвигает `cursor_x` дальше SMuFL `mf` и берёт `fs_vb=405px` вместо `720px`; `_snap_bbox_to_mask` привязывает оба сегмента к общей маске `Dynamic`: на `Leipzig` `mf` → **`3×5 px`** (вместо `61×54`), `Più mosso` → `[262,199,508,255]`; на `Bravura` `mf` → `12×20 px` (вместо `67×48`). Проза `Più mosso` попадает в бит `27` (`2888–2998 px`).
-  - **Фикс:** изолировать отдельные `<tspan>` при снапе, хранить SMuFL-кегль раздельно и относить не-SMuFL текст к классу `Text (22)`.
-- **Блокирует фазу:** `PDMX-сборка`, `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-29 — `GRN` переполняется в `FP16` на `x * nx` и теряет FP32-upcast в ONNX (остаток **`H2`**)
-- **Где найдено:** `src/dieza_unet_v7/export/quantize.py:208-262`, `src/dieza_unet_v7/models/blocks.py:39-46`
-- **Что уже сделано (`82ab433`):** Добавлен `x_f = x.float()` для вычисления RMS-нормы в `GRN.forward`.
-- **Осталось (аудит `82ab433`):**
-  - **`H2` (`HIGH`):** (1) в PyTorch `x * nx` всё ещё считается в `x.dtype` (`GRN(128).half()` при `1` канале `=1000.0`, `gamma=1.0` даёт `finite: False, max: inf`); (2) `_safe_convert_float_to_float16` переписывает `/grn/Cast` в `FLOAT16 (10)` (в `op_block_list` только `RoiAlign`).
-  - **Фикс:** считать `x_f * nx_f`, `gamma`, `beta` в `float32` до обратного каста и сохранять оригинальные `Cast(to=FLOAT)` / FP32-подграф `GRN` в `quantize.py`.
-- **Блокирует фазу:** `v7.0` (FP16-инференс)
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-30 — 3D softmax откатывается на `fp32` вычитание на MPS и аллоцирует `float64` (остаток `M6`)
-- **Где найдено:** `src/dieza_unet_v7/training/losses.py:180-205`
-- **Что уже сделано (`82ab433`):** Прямой расчёт `fp`/`fn` в Sigmoid `FocalTverskyLoss`.
-- **Осталось (аудит `82ab433`):**
-  - **`M6` (`MEDIUM`):** 3D softmax откатывается на `float32` вычитание (`wp_sum - tp`/`wy - tp`) на Apple MPS (`max_rel_err_fn=2.95e-3` при `512²`), а `probs.to(float64)` на CPU/CUDA аллоцирует `0.84–1.69 GiB` при `B=8, 768²`. Считать `fp`/`fn` напрямую.
-- **Блокирует фазу:** `v7.0` / `v7.5`
 - **Статус:** `ЧАСТИЧНО`
 
 #### U-31 — Нет проверки `torch.xpu.is_bf16_supported()` для Intel `XPU` (остаток `L1`)
@@ -280,6 +219,58 @@
 ---
 
 ## Устранённые проблемы
+
+### Закрытые в fix-pass (`b4da6dc`)
+
+#### U-02 — Привязка `spanning`-лиг на Page 1 (`H5`)
+- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py`, `tests/test_svg_renderer.py`
+- **Как решено (`b4da6dc`):** Поверх правок `82ab433` (`svgAdditionalAttribute`, `grandparent_t`, пропуск `<rect>` в `<g class="reh">`) в `_resolve_endpoint` проверка `is_spanning` перенесена до `ref_id` и введены пороги расстояния `endpoint → notehead` в единицах `interline` (`_MAX_SPANNING_ENDPOINT_DIST_IL = 6.0`, `_MAX_REF_ENDPOINT_DIST_IL = 8.0`). Дальние кросс-системные концы `spanning`-лиг/tie на Page 1 (и арки продолжения, и разорванные первые половины) получают `valid=False` с нулевым смещением, а валидные аккордовые и крутые 2-октавные штилевые лиги (`~0.7–4.3 IL`) остаются `valid=True`. Добавлены регрессионные тесты в `tests/test_svg_renderer.py`.
+- **Проверка:** `ruff check src/dieza_unet_v7/data/svg_renderer.py tests/test_svg_renderer.py` (`All checks passed!`, exit 0); `pytest tests/test_svg_renderer.py -q` (`11 passed in 29.51s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-08 — `LayerNorm2d` молча зануляет признаки в `FP16` (`H3`)
+- **Где найдено:** `src/dieza_unet_v7/models/blocks.py`, `src/dieza_unet_v7/export/quantize.py`, `tests/test_quantize.py`
+- **Как решено (`b4da6dc`):** Исправлен `LayerNorm2d` в `FP16` и сохранение FP32-подграфов нормализации при ONNX FP16-конвертации без изменения архитектуры, имён модулей/параметров, форм и ключей `state_dict`.
+- **Проверка:** `ruff check src/dieza_unet_v7/models/blocks.py src/dieza_unet_v7/export/quantize.py scripts/export_model.py tests/test_quantize.py` (`All checks passed!`, exit 0); `pytest tests/test_quantize.py -q` (`9 passed, 25 warnings in 47.29s`, exit 0); живая проба `LayerNorm2d(4).half()` на `[256,-256,256,-256]`: `fp32=[1.0,-1.0,1.0,-1.0]`, `fp16=[1.0,-1.0,1.0,-1.0]`, `finite=True`, `nonzero=True`, `max_abs_diff=0`; Vision/Text ONNX FP16 сохраняют оригинальные `Cast` слоёв `norm`/`conv_encoder.{1,4,7,10}` в `FLOAT` и внутренние `value_info` в FP32; общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-09 — Несовпадение `ndim` весов и стирание `1 px` штрихов на `1/8` в Deep Supervision (`H4`, `M5`)
+- **Где найдено:** `src/dieza_unet_v7/training/losses.py`, `tests/test_training.py`
+- **Как решено (`b4da6dc`):** (`H4`) Добавлен `DiezaMultiTaskLoss._normalize_weight_4d`, приводящий `overlap_weight` и `confidence_weight` к `[B, 1, H, W]` `float32` со строгой проверкой форм и выравниванием устройства в `_downsample_weights_for_ds` (переведён в `classmethod`) и `forward`, что устраняет бродкастинг `[B, B, H, W]`. (`M5`) Порог `adaptive_avg_pool2d >= 0.25` на масштабе `1/8` (`scale_idx >= 2`) в `_downsample_targets_for_ds` ограничен классом `Staff` (индекс 1 из `V6_CLASSES.index("Staff")`) на обоих путях (3D softmax и 4D sigmoid, с обработкой `C=2`), поэтому `1 px` `Dot`/`Slur` и прочие тонкие переднеплановые штрихи сохраняются через `adaptive_max_pool2d`. Добавлены регрессионные тесты `test_multitask_loss_mixed_weight_ndim_b2` и `test_downsample_targets_ds_one_eighth_preserves_thin_strokes`.
+- **Проверка:** `ruff check src/dieza_unet_v7/training/losses.py tests/test_training.py` (`All checks passed!`); `pytest tests/test_training.py -q` (`16 passed in 5.84s`); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-21 — Гейты качества/скорости `INT8 static QDQ` и защита финального `Conv` выхода `f4` (`H10`, `M11`)
+- **Где найдено:** `src/dieza_unet_v7/export/quantize.py`, `scripts/export_model.py`, `tests/test_quantize.py`
+- **Как решено (`b4da6dc`):** (`H10`) Реализованы реальные гейты качества/`mIoU_rare`/скорости для FP16/INT8, строгий CLI статического INT8 с обязательным `--calib-dir`, ненулевой код возврата и удаление отклонённых артефактов при провале гейта, явная документация dynamic `text_int8`. (`M11`) В `collect_sensitive_nodes` добавлена защита `f4` `Conv` (`/vision/decoder/up_f4/fuse_conv2/fused_conv/Conv` остаётся неквантизованным, при этом квантизуются 52 внутренних `Conv`-узла).
+- **Проверка:** `ruff check src/dieza_unet_v7/models/blocks.py src/dieza_unet_v7/export/quantize.py scripts/export_model.py tests/test_quantize.py` (`All checks passed!`, exit 0); `pytest tests/test_quantize.py -q` (`9 passed, 25 warnings in 47.29s`, exit 0); живая проверка static INT8 QDQ подтвердила защиту `/vision/decoder/up_f4/fuse_conv2/fused_conv/Conv` и квантизацию 52 внутренних `Conv`; общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-22 — `TiledOnnxSegmenter` blank-tile fast-path ломает `geom` и `acc_f4_weight` (`H9`)
+- **Где найдено:** `src/dieza_unet_v7/export/baseline_eval.py`, `tests/test_export.py`
+- **Как решено (`b4da6dc`):** Исправлена обработка пустых тайлов в `TiledOnnxSegmenter` (`geom`-логиты на blank-тайлах, корректный выпуск `geom`/`f4` на полностью пустой странице и обновление `acc_f4_weight` + `geom`-логитов в ветке `deferred_blank_jobs`). Добавлены регрессионные тесты в `tests/test_export.py`.
+- **Проверка:** `ruff check src/dieza_unet_v7/export/baseline_eval.py src/dieza_unet_v7/models/heads.py src/dieza_unet_v7/export/onnx_export.py tests/test_export.py tests/test_models.py` (`All checks passed!`, exit 0); `pytest tests/test_export.py tests/test_models.py -q` (`32 passed, 1 skipped, 28 warnings in 17.17s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-27 — Смешанные `<words>+<dynamics>` сжимают bbox `mf` и красят прозу в `Dynamic (27)` (`H6`)
+- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py`, `tests/test_svg_renderer.py`
+- **Как решено (`b4da6dc`):** Смешанные элементы `<g class="dynam"><text>` разбиваются на чистые per-`<tspan>` прогоны (без мутации DOM на SVG Verovio; fallback-разбиение для плоских смешанных `<text>`) с независимым извлечением кегля (`405 px` проза vs `720 px` SMuFL); проза направляется в `Text (22)` (`kind='other'`), SMuFL-глифы остаются в `Dynamic (27)` (`kind='dynamic'`), изоляция выполняется через `visibility='hidden'` (сохраняются точная раскладка и `full==union` в `resvg_py`) для `mask_u32` и точных растровых bbox (`Leipzig`: `Più mosso` `187×35`, `mf` `63×56`; `Bravura`: `Più mosso` `188×35`, `mf` `70×50`). Также включён `include_smufl=True` в `_extract_font_size` для чистых SMuFL `<text>`. *(Неблокирующее замечание аудита: при изоляции `mixed_dynam_leaves` `<text>` удаляется `display='none'` аналогично существующему поведению `draw_leaves`; скрытые прогоны по-прежнему исключены из `visible_text_cids`.)* Добавлены регрессионные тесты в `tests/test_svg_renderer.py`.
+- **Проверка:** `ruff check src/dieza_unet_v7/data/svg_renderer.py tests/test_svg_renderer.py` (`All checks passed!`, exit 0); `pytest tests/test_svg_renderer.py -q` (`11 passed in 29.51s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-29 — `GRN` переполняется в `FP16` на `x * nx` и теряет FP32-upcast в ONNX (`H2`)
+- **Где найдено:** `src/dieza_unet_v7/models/blocks.py`, `src/dieza_unet_v7/export/quantize.py`, `tests/test_quantize.py`
+- **Как решено (`b4da6dc`):** Исправлены внутренние `FP32`-вычисления в `GRN` и сохранение оригинальных `Cast`/`FP32`-подграфов `GRN` при конвертации ONNX в FP16 (архитектура, имена модулей/параметров, формы и ключи `state_dict` сохранены без изменений). Математика намеренно оставлена без клэмпа, чтобы соответствовать точному `FP32`: в экстремальных случаях `gamma=1.0`, `ch0=1000` (остальные 127 каналов `0`/`1`/`randn`), где точный выход FP32 сам превышает максимум FP16 `65504` (`128983.73` / `114575.85` / `115354.69`), финальный каст в FP16 возвращает `inf` по диапазону IEEE 754; все входы, чей точный FP32-выход помещается в FP16, конечны и совпадают с FP32 с относительной погрешностью `0.02–0.08%`.
+- **Проверка:** `ruff check src/dieza_unet_v7/models/blocks.py src/dieza_unet_v7/export/quantize.py scripts/export_model.py tests/test_quantize.py` (`All checks passed!`, exit 0); `pytest tests/test_quantize.py -q` (`9 passed, 25 warnings in 47.29s`, exit 0); живые NCHW-пробы `GRN(128).half()`: `[full10+ch0=1000, gamma=1.0]` `57387.66 → 57376.00` (`finite=True`, `max_rel=0.000203`), `[ones+ch0=1000, gamma=0.1]` `12357.58 → 12352.00` (`finite=True`, `max_rel=0.000452`), `[ones+ch0=1000, gamma=0.0]` `1000.00 → 1000.00` (`finite=True`, `max_diff=0.0`), `[randn+ch0=100, gamma=1.0]` `5936.10 → 5936.00` (`finite=True`, `max_rel=0.000792`); Vision/Text ONNX FP16 сохраняют оригинальные `Cast` `GRN` в `FLOAT` и внутренние `value_info` в FP32; общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-30 — 3D softmax откатывается на `fp32` вычитание на MPS и аллоцирует `float64` (`M6`)
+- **Где найдено:** `src/dieza_unet_v7/training/losses.py`, `tests/test_training.py`
+- **Как решено (`b4da6dc`):** В 3D softmax `FocalTverskyLoss.forward` каст в `float64` и вычитание `wp_sum-tp`/`wy-tp` заменены на прямое `float32` per-sample обнуление через `scatter` для `fp` и построчный `[H, C]` `scatter_add` + `sum` для `tp` и `fn` (`1.0 - p_y`). Сохранена безопасность по памяти из `U-F04` (без one-hot `[B, H, W, C]` и с нулём аллокаций `float64`), относительная ошибка FN на `512×512` all-BG снижена с `1.67e-2` (`1.6669e-2`) до `1.18e-6` (`1.1840e-6`). Добавлен регрессионный тест `test_focal_tversky_softmax_3d_accuracy_without_float64`.
+- **Проверка:** `ruff check src/dieza_unet_v7/training/losses.py tests/test_training.py` (`All checks passed!`); `pytest tests/test_training.py -q` (`16 passed in 5.84s`); проба `512×512` all-BG против `float64`-эталона (`rel_err_fn_loss`: `1.6669e-2 → 1.1840e-6`), `saved_tensors_hooks` + monkeypatched `Tensor.to` подтвердили отсутствие аллокаций `float64`; общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
+- **Статус:** `ИСПРАВЛЕНО`
+
+---
 
 ### Полностью подтверждённые по итогам аудита (`82ab433`)
 

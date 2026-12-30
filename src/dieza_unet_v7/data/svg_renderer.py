@@ -145,6 +145,11 @@ _STAFF_LINE_RE = re.compile(
 )
 
 _MAX_RASTER_PIXELS = 16_000_000
+# Endpoint-to-notehead distance ceilings (in interline units) grounded against Verovio output (U-02):
+# normal/chord anchors are ~0.7–2.4 IL, steep 2-octave stem-side slurs reach ~4.3 IL,
+# while cross-system broken arcs sit >= 12 IL away (242–996 px at IL=20).
+_MAX_SPANNING_ENDPOINT_DIST_IL = 6.0
+_MAX_REF_ENDPOINT_DIST_IL = 8.0
 
 
 def _local_name(tag: object) -> str:
@@ -898,15 +903,19 @@ def _estimate_text_width_vb(text: str, fs_vb: float) -> float:
     return max(fs_vb * total, fs_vb * 0.65 * len(text), fs_vb * 0.70)
 
 
-def _extract_font_size(text_elem: etree._Element, default_vb: float = 405.0) -> float:
-    """Extract effective non-zero font-size in viewBox units, excluding SMuFL glyph tspans (U-27)."""
+def _extract_font_size(
+    text_elem: etree._Element,
+    default_vb: float = 405.0,
+    include_smufl: bool = False,
+) -> float:
+    """Extract effective non-zero font-size in viewBox units, optionally including SMuFL glyph tspans (U-27)."""
     sizes: list[float] = []
 
     def _walk_fs(el: etree._Element, in_smufl: bool) -> None:
         is_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
         if not is_smufl and el.text and any(_is_smufl_pua_char(ch) for ch in el.text):
             is_smufl = True
-        if not is_smufl:
+        if include_smufl or not is_smufl:
             fs = el.get("font-size")
             if fs:
                 val = _parse_length(fs)
@@ -917,6 +926,214 @@ def _extract_font_size(text_elem: etree._Element, default_vb: float = 405.0) -> 
 
     _walk_fs(text_elem, False)
     return max(sizes) if sizes else default_vb
+
+
+def _has_mixed_smufl_and_text(text_elem: etree._Element) -> bool:
+    """Return True if <text> mixes non-whitespace SMuFL PUA glyphs with non-SMuFL prose."""
+    segs = _split_text_and_smufl_segments(text_elem)
+    has_smufl = any(is_sm and s.strip() for is_sm, s in segs)
+    has_prose = any((not is_sm) and s.strip() for is_sm, s in segs)
+    return has_smufl and has_prose
+
+
+def _split_string_by_smufl(text: str, force_smufl: bool) -> list[tuple[bool, str]]:
+    parts: list[tuple[bool, str]] = []
+    for ch in text:
+        is_sm = force_smufl or _is_smufl_pua_char(ch)
+        if parts and parts[-1][0] == is_sm:
+            parts[-1] = (is_sm, parts[-1][1] + ch)
+        else:
+            parts.append((is_sm, ch))
+    return parts
+
+
+def _make_tspan(parent: etree._Element, text: str) -> etree._Element:
+    tag = f"{{{_SVG_NS}}}tspan" if isinstance(parent.tag, str) and "}" in parent.tag else "tspan"
+    sp = etree.Element(tag)
+    sp.text = text
+    return sp
+
+
+def _needs_tspan_split(el: etree._Element, in_smufl: bool) -> bool:
+    el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+    if len(el) == 0:
+        raw = el.text or ""
+        if not raw.strip() or el_smufl:
+            return False
+        parts = _split_string_by_smufl(raw, False)
+        return any(is_sm and s.strip() for is_sm, s in parts) and any(
+            (not is_sm) and s.strip() for is_sm, s in parts
+        )
+    if (el.text or "").strip():
+        return True
+    for child in el:
+        if (child.tail or "").strip():
+            return True
+        if _needs_tspan_split(child, el_smufl):
+            return True
+    return False
+
+
+def _split_node_to_pure_tspans(el: etree._Element, in_smufl: bool) -> None:
+    el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+    if len(el) == 0:
+        raw = el.text or ""
+        if raw.strip() and not el_smufl:
+            parts = _split_string_by_smufl(raw, False)
+            if any(is_sm and s.strip() for is_sm, s in parts) and any(
+                (not is_sm) and s.strip() for is_sm, s in parts
+            ):
+                el.text = None
+                for _, seg_txt in parts:
+                    el.append(_make_tspan(el, seg_txt))
+        return
+
+    old_children = list(el)
+    lead_text = el.text
+    el.text = None
+    new_children: list[etree._Element] = []
+    if lead_text:
+        if lead_text.strip():
+            for _, seg_txt in _split_string_by_smufl(lead_text, el_smufl):
+                new_children.append(_make_tspan(el, seg_txt))
+        else:
+            el.text = lead_text
+    for child in old_children:
+        tail = child.tail
+        child.tail = None
+        _split_node_to_pure_tspans(child, el_smufl)
+        new_children.append(child)
+        if tail:
+            if tail.strip():
+                for _, seg_txt in _split_string_by_smufl(tail, el_smufl):
+                    new_children.append(_make_tspan(el, seg_txt))
+            else:
+                child.tail = tail
+    el[:] = new_children
+
+
+def _split_and_collect_mixed_dynamic_runs(
+    text_elem: etree._Element,
+    default_vb: float = 405.0,
+    ancestor_hidden: bool = False,
+) -> list[dict[str, Any]] | None:
+    """For mixed <g class='dynam'><text>, return pure per-<tspan> runs with separate font-size & class (U-27).
+
+    Verovio already wraps prose and SMuFL glyphs in separate leaf <tspan> elements, so no DOM mutation
+    happens for standard Verovio SVGs; synthetic flat mixed <text> nodes are wrapped into pure <tspan>s
+    so ``visibility="hidden"`` isolation works identically for both.
+    """
+    if not _has_mixed_smufl_and_text(text_elem):
+        return None
+
+    if _needs_tspan_split(text_elem, False):
+        _split_node_to_pure_tspans(text_elem, False)
+
+    runs: list[dict[str, Any]] = []
+
+    def _collect(el: etree._Element, in_smufl: bool, cur_fs_vb: float, in_hidden: bool) -> None:
+        fs_attr = el.get("font-size")
+        fs_val = _parse_length(fs_attr) if fs_attr else 0.0
+        next_fs = fs_val if fs_val > 1.0 else cur_fs_vb
+        el_smufl = in_smufl or _is_smufl_font_family(el.get("font-family"))
+        next_hidden = in_hidden or (el.get("display") == "none")
+
+        if len(el) == 0:
+            raw = el.text or ""
+            if not raw.strip():
+                return
+            is_sm = el_smufl or any(_is_smufl_pua_char(ch) for ch in raw)
+            if is_sm:
+                decoded = "".join(
+                    _SMUFL_DYNAMIC_TEXT.get(f"{ord(ch):04X}", "")
+                    for ch in raw
+                    if _is_smufl_pua_char(ch)
+                )
+                norm_text = _normalize_text_for_choral(decoded)
+                kind = "dynamic"
+                source_cid = CLASS_TO_ID["Dynamic"]
+            else:
+                norm_text = _normalize_text_for_choral(raw)
+                kind = "other"
+                source_cid = CLASS_TO_ID["Text"]
+            runs.append(
+                {
+                    "elem": el,
+                    "is_smufl": is_sm,
+                    "fs_vb": next_fs,
+                    "text_raw": raw,
+                    "text": norm_text,
+                    "kind": kind,
+                    "source_cid": source_cid,
+                    "hidden": next_hidden,
+                }
+            )
+            return
+
+        for child in el:
+            _collect(child, el_smufl, next_fs, next_hidden)
+
+    _collect(text_elem, False, default_vb, ancestor_hidden or (text_elem.get("display") == "none"))
+    return runs if runs else None
+
+
+def _build_mixed_dynamic_est_items(
+    te: etree._Element,
+    runs: list[dict[str, Any]],
+    te_t: tuple[float, float, float, float],
+    vb_x: float,
+    vb_y: float,
+    vb_to_px_x: float,
+    vb_to_px_y: float,
+) -> list[dict[str, Any]]:
+    """Build fallback estimated bbox items using each run's own font-size and target class ID."""
+    def _vb_to_px(x: float, y: float) -> tuple[float, float]:
+        return (x - vb_x) * vb_to_px_x, (y - vb_y) * vb_to_px_y
+
+    tx = _parse_length(te.get("x"))
+    ty = _parse_length(te.get("y"))
+    ax, ay = _apply_transform(te_t, tx, ty)
+    anchor = (te.get("text-anchor") or "start").strip().lower()
+
+    entries: list[tuple[int, dict[str, Any], float]] = []
+    for run_idx, run in enumerate(runs):
+        seg_str = run["text"]
+        if not seg_str:
+            continue
+        fs_vb = float(run["fs_vb"])
+        if run["is_smufl"]:
+            seg_w = max(fs_vb * 0.9 * len(seg_str), fs_vb)
+        else:
+            seg_w = _estimate_text_width_vb(seg_str, fs_vb)
+        entries.append((run_idx, run, seg_w))
+
+    total_w = sum(w for _, _, w in entries)
+    if anchor == "middle":
+        cursor_x = ax - 0.5 * total_w
+    elif anchor == "end":
+        cursor_x = ax - total_w
+    else:
+        cursor_x = ax
+
+    items: list[dict[str, Any]] = []
+    for run_idx, run, seg_w in entries:
+        fs_vb = float(run["fs_vb"])
+        vy1 = ay - 0.95 * fs_vb
+        vy2 = ay + 0.30 * fs_vb
+        px1, py1 = _vb_to_px(cursor_x, vy1)
+        px2, py2 = _vb_to_px(cursor_x + seg_w, vy2)
+        items.append(
+            {
+                "text": run["text"],
+                "kind": run["kind"],
+                "est_bbox": [min(px1, px2), min(py1, py2), max(px1, px2), max(py1, py2)],
+                "font_size_px": fs_vb * vb_to_px_y,
+                "source_cid": run["source_cid"],
+                "mixed_key": (id(te), run_idx),
+            }
+        )
+        cursor_x += seg_w
+    return items
 
 
 def _split_text_and_smufl_segments(text_elem: etree._Element) -> list[tuple[bool, str]]:
@@ -981,13 +1198,16 @@ def _extract_text_group_info(
     # 1. Check <text> children (lyrics, directions, tempo, mNum, label, text/mixed dynamics)
     text_els = [ch for ch in group_elem if _local_name(ch.tag) == "text"]
     for te in text_els:
+        if kind == "dynamic" and _has_mixed_smufl_and_text(te):
+            # Mixed <words>+<dynamics> <text> elements are split into pure per-<tspan> runs in _walk (U-27)
+            continue
         segments = _split_text_and_smufl_segments(te)
         has_smufl_seg = any(is_sm for is_sm, _ in segments)
         te_t = _compose_transform(group_t, _parse_transform(te.get("transform")))
         tx = _parse_length(te.get("x"))
         ty = _parse_length(te.get("y"))
         ax, ay = _apply_transform(te_t, tx, ty)
-        fs_vb = _extract_font_size(te)
+        fs_vb = _extract_font_size(te, include_smufl=has_smufl_seg)
         anchor = (te.get("text-anchor") or "start").strip().lower()
 
         if has_smufl_seg:
@@ -1293,6 +1513,7 @@ def rasterize_svg_to_multilabel(
     defs_bboxes = _parse_defs_glyph_bboxes(root)
 
     draw_leaves: list[tuple[etree._Element, int]] = []
+    mixed_dynam_leaves: list[tuple[etree._Element, list[dict[str, Any]]]] = []
     stem_up_leaves: list[etree._Element] = []
     stem_down_leaves: list[etree._Element] = []
     notehead_centers: list[tuple[float, float]] = []
@@ -1302,7 +1523,6 @@ def rasterize_svg_to_multilabel(
     staff_y_ranges: dict[str, list[float]] = {}
     raw_slurs: list[dict[str, Any]] = []
     raw_text_items: list[dict[str, Any]] = []
-    has_visible_text_element = False
     visible_text_cids: set[int] = set()
 
     text_group_classes = frozenset({"syl", "dir", "tempo", "dynam", "mNum", "reh", "label", "labelAbbr"})
@@ -1319,14 +1539,15 @@ def rasterize_svg_to_multilabel(
         current_staff_n: str | None,
         note_id_stack: list[str],
         slur_meta: dict[str, Any] | None,
+        ancestor_hidden: bool = False,
     ) -> None:
-        nonlocal has_visible_text_element
         tag = _local_name(elem.tag)
         if not tag or tag in _SKIP_TAGS:
             return
 
         cur_t = _compose_transform(parent_t, _parse_transform(elem.get("transform")))
         cur_classes = frozenset((elem.get("class") or "").split())
+        is_hidden = ancestor_hidden or (elem.get("display") == "none")
 
         next_staff_n = current_staff_n
         if tag == "g" and "staff" in cur_classes:
@@ -1352,12 +1573,34 @@ def rasterize_svg_to_multilabel(
 
         if tag in _DRAW_TAGS:
             cid = _classify_svg_leaf(tag, _get_href(elem), class_stack)
+
+            if tag == "text" and cid == CLASS_TO_ID["Dynamic"]:
+                mixed_runs = _split_and_collect_mixed_dynamic_runs(elem, ancestor_hidden=ancestor_hidden)
+                if mixed_runs is not None:
+                    mixed_dynam_leaves.append((elem, mixed_runs))
+                    for run in mixed_runs:
+                        if not run["hidden"] and run["text_raw"].strip():
+                            visible_text_cids.add(run["source_cid"])
+                    raw_text_items.extend(
+                        _build_mixed_dynamic_est_items(
+                            elem,
+                            mixed_runs,
+                            cur_t,
+                            vb_x=vb_x,
+                            vb_y=vb_y,
+                            vb_to_px_x=vb_to_px_x,
+                            vb_to_px_y=vb_to_px_y,
+                        )
+                    )
+                    if pushed_id:
+                        note_id_stack.pop()
+                    return
+
             draw_leaves.append((elem, cid))
 
             if tag == "text":
                 txt_content = "".join(elem.itertext()).strip()
-                if txt_content and elem.get("display") != "none":
-                    has_visible_text_element = True
+                if txt_content and not is_hidden:
                     visible_text_cids.add(cid)
 
             # Track stem up/down direction from sibling notehead Y-center (using grandparent_t!)
@@ -1437,7 +1680,17 @@ def rasterize_svg_to_multilabel(
 
         class_stack.append(cur_classes)
         for child in elem:
-            _walk(child, elem, cur_t, parent_t, class_stack, next_staff_n, note_id_stack, next_slur_meta)
+            _walk(
+                child,
+                elem,
+                cur_t,
+                parent_t,
+                class_stack,
+                next_staff_n,
+                note_id_stack,
+                next_slur_meta,
+                is_hidden,
+            )
         class_stack.pop()
         if pushed_id:
             note_id_stack.pop()
@@ -1445,16 +1698,27 @@ def rasterize_svg_to_multilabel(
     _walk(root, None, (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), [], None, [], None)
 
     # 2. Isolate & rasterize each active class via leaf display="none"
+    # (and visibility="hidden" on mixed <g class="dynam"><text> tspans to preserve exact layout, U-27)
     mask_u32 = np.zeros((out_h, out_w), dtype=np.uint32)
-    present_classes = sorted({cid for _, cid in draw_leaves})
+    mixed_cids = {run["source_cid"] for _, runs in mixed_dynam_leaves for run in runs}
+    present_classes = sorted({cid for _, cid in draw_leaves} | mixed_cids)
     saved_display = [(el, el.get("display")) for el, _ in draw_leaves]
+    saved_mixed_display = [(te, te.get("display")) for te, _ in mixed_dynam_leaves]
+    saved_visibility = [
+        (run["elem"], run["elem"].get("visibility"))
+        for _, runs in mixed_dynam_leaves
+        for run in runs
+    ]
 
     layer_masks_for_text: dict[int, np.ndarray] = {}
+    mixed_exact_bboxes: dict[tuple[int, int], list[float]] = {}
     text_like_cids = {
         CLASS_TO_ID["Text"],
         CLASS_TO_ID["Dynamic"],
         CLASS_TO_ID["BarNumber"],
     }
+    tracked_text_cids = text_like_cids | visible_text_cids
+    empty_text_cids: list[int] = []
 
     try:
         for cid in present_classes:
@@ -1465,6 +1729,18 @@ def rasterize_svg_to_multilabel(
                 else:
                     el.set("display", "none")
 
+            for te, runs in mixed_dynam_leaves:
+                if any(run["source_cid"] == cid for run in runs):
+                    if "display" in te.attrib:
+                        del te.attrib["display"]
+                    for run in runs:
+                        if run["source_cid"] == cid:
+                            run["elem"].attrib.pop("visibility", None)
+                        else:
+                            run["elem"].set("visibility", "hidden")
+                else:
+                    te.set("display", "none")
+
             iso_svg = etree.tostring(root, encoding="unicode")
             iso_rgba = _render_svg_rgba(
                 iso_svg, zoom=zoom, font_dirs=font_dirs, skip_system_fonts=skip_system_fonts
@@ -1472,7 +1748,7 @@ def rasterize_svg_to_multilabel(
             active = iso_rgba[..., 3] > 0
             if np.any(active):
                 mask_u32[active] |= np.uint32(1) << np.uint32(cid)
-            if cid in text_like_cids:
+            if cid in tracked_text_cids:
                 layer_masks_for_text[cid] = active
 
         # 3. Isolate & rasterize stem_up and stem_down masks
@@ -1485,6 +1761,8 @@ def rasterize_svg_to_multilabel(
                         del el.attrib["display"]
                 else:
                     el.set("display", "none")
+            for te, _ in mixed_dynam_leaves:
+                te.set("display", "none")
             up_rgba = _render_svg_rgba(
                 etree.tostring(root, encoding="unicode"),
                 zoom=zoom,
@@ -1502,6 +1780,8 @@ def rasterize_svg_to_multilabel(
                         del el.attrib["display"]
                 else:
                     el.set("display", "none")
+            for te, _ in mixed_dynam_leaves:
+                te.set("display", "none")
             down_rgba = _render_svg_rgba(
                 etree.tostring(root, encoding="unicode"),
                 zoom=zoom,
@@ -1509,6 +1789,76 @@ def rasterize_svg_to_multilabel(
                 skip_system_fonts=skip_system_fonts,
             )
             stem_down_mask = down_rgba[..., 3] > 0
+
+        # 3b. Isolate each segment of mixed <g class="dynam"><text> for exact per-segment bbox (U-27)
+        if mixed_dynam_leaves:
+            for el, _ in draw_leaves:
+                el.set("display", "none")
+            for te, _ in mixed_dynam_leaves:
+                te.set("display", "none")
+            for te, runs in mixed_dynam_leaves:
+                if "display" in te.attrib:
+                    del te.attrib["display"]
+                for run_idx, run in enumerate(runs):
+                    if not run["text"]:
+                        continue
+                    for j, other in enumerate(runs):
+                        if j == run_idx:
+                            other["elem"].attrib.pop("visibility", None)
+                        else:
+                            other["elem"].set("visibility", "hidden")
+                    seg_rgba = _render_svg_rgba(
+                        etree.tostring(root, encoding="unicode"),
+                        zoom=zoom,
+                        font_dirs=font_dirs,
+                        skip_system_fonts=skip_system_fonts,
+                    )
+                    seg_active = seg_rgba[..., 3] > 0
+                    if np.any(seg_active):
+                        ys, xs = np.nonzero(seg_active)
+                        mixed_exact_bboxes[(id(te), run_idx)] = [
+                            float(max(0, int(xs.min()) - 1)),
+                            float(max(0, int(ys.min()) - 1)),
+                            float(min(out_w, int(xs.max()) + 2)),
+                            float(min(out_h, int(ys.max()) + 2)),
+                        ]
+                te.set("display", "none")
+
+        # 3c. Fail-fast check (U-01): verify <text> ink separately from <use> glyphs for every class
+        # that actually contains visible <text> elements (so <g class="dynam"><use> cannot mask 0-ink text).
+        if fail_on_empty_text and visible_text_cids:
+            non_text_cids = {cid for el, cid in draw_leaves if _local_name(el.tag) != "text"}
+            for cid_v in sorted(visible_text_cids):
+                cid_mask = layer_masks_for_text.get(cid_v)
+                if cid_mask is None or not np.any(cid_mask):
+                    empty_text_cids.append(cid_v)
+                    continue
+                if cid_v in non_text_cids:
+                    for el, el_cid in draw_leaves:
+                        if el_cid == cid_v and _local_name(el.tag) == "text":
+                            if "display" in el.attrib:
+                                del el.attrib["display"]
+                        else:
+                            el.set("display", "none")
+                    for te, runs in mixed_dynam_leaves:
+                        if any(run["source_cid"] == cid_v for run in runs):
+                            if "display" in te.attrib:
+                                del te.attrib["display"]
+                            for run in runs:
+                                if run["source_cid"] == cid_v:
+                                    run["elem"].attrib.pop("visibility", None)
+                                else:
+                                    run["elem"].set("visibility", "hidden")
+                        else:
+                            te.set("display", "none")
+                    txt_only_rgba = _render_svg_rgba(
+                        etree.tostring(root, encoding="unicode"),
+                        zoom=zoom,
+                        font_dirs=font_dirs,
+                        skip_system_fonts=skip_system_fonts,
+                    )
+                    if not np.any(txt_only_rgba[..., 3] > 0):
+                        empty_text_cids.append(cid_v)
     finally:
         for el, orig in saved_display:
             if orig is None:
@@ -1516,36 +1866,48 @@ def rasterize_svg_to_multilabel(
                     del el.attrib["display"]
             else:
                 el.set("display", orig)
+        for te, orig in saved_mixed_display:
+            if orig is None:
+                if "display" in te.attrib:
+                    del te.attrib["display"]
+            else:
+                te.set("display", orig)
+        for sp, orig in saved_visibility:
+            if orig is None:
+                if "visibility" in sp.attrib:
+                    del sp.attrib["visibility"]
+            else:
+                sp.set("visibility", orig)
 
-    # Combined ink mask across Text | Dynamic | BarNumber (fixes U-01 check and U-07 diacritics)
+    # Combined ink mask across Text | Dynamic | BarNumber (U-07 diacritics)
     combined_text_ink = np.zeros((out_h, out_w), dtype=bool)
     for cid_t in text_like_cids:
         m = layer_masks_for_text.get(cid_t)
         if m is not None:
             combined_text_ink |= m
 
-    # Fail-fast check (U-01): if visible <text> exists, verify real text ink was actually rendered
-    # (check Text class specifically when present so SMuFL <use> paths in Dynamic cannot mask 0-ink fonts)
-    text_cid = CLASS_TO_ID["Text"]
-    text_layer_empty = text_cid in visible_text_cids and not np.any(
-        layer_masks_for_text.get(text_cid, False)
-    )
-    if fail_on_empty_text and has_visible_text_element and (text_layer_empty or not np.any(combined_text_ink)):
+    if empty_text_cids:
+        missing_names = [V7_CLASSES[c] for c in empty_text_cids]
         raise RuntimeError(
-            "Font rendering failed (0 text ink pixels for non-empty SVG <text> elements). "
+            "Font rendering failed (0 text ink pixels for non-empty SVG <text> elements "
+            f"in classes: {missing_names}). "
             f"Check vendored .ttf/.otf fonts in {resolve_font_dirs(font_dirs) or [str(DEFAULT_FONT_DIR)]}."
         )
 
     # 4. Snap text bounding boxes tightly to rasterized Text/Dynamic/BarNumber masks
     text_boxes: list[dict[str, Any]] = []
     for item in raw_text_items:
-        snapped = _snap_bbox_to_mask(
-            est_bbox=item["est_bbox"],
-            mask_bool=layer_masks_for_text.get(item["source_cid"]),
-            font_size_px=float(item["font_size_px"]),
-            width=out_w,
-            height=out_h,
-        )
+        mk = item.get("mixed_key")
+        if mk is not None and mk in mixed_exact_bboxes:
+            snapped = mixed_exact_bboxes[mk]
+        else:
+            snapped = _snap_bbox_to_mask(
+                est_bbox=item["est_bbox"],
+                mask_bool=layer_masks_for_text.get(item["source_cid"]),
+                font_size_px=float(item["font_size_px"]),
+                width=out_w,
+                height=out_h,
+            )
         if snapped[2] - snapped[0] >= 2.0 and snapped[3] - snapped[1] >= 2.0:
             text_boxes.append(
                 {
@@ -1578,6 +1940,9 @@ def rasterize_svg_to_multilabel(
         idx = int(np.argmin(dists))
         return [float(pool[idx, 0]), float(pool[idx, 1])]
 
+    max_spanning_dist = _MAX_SPANNING_ENDPOINT_DIST_IL * interline_px
+    max_ref_dist = _MAX_REF_ENDPOINT_DIST_IL * interline_px
+
     def _resolve_endpoint(
         px: float,
         py: float,
@@ -1585,12 +1950,22 @@ def rasterize_svg_to_multilabel(
         staff_n: str | None,
         is_spanning: bool,
     ) -> tuple[list[float], bool]:
+        if is_spanning:
+            if ref_id:
+                id_pts = noteheads_by_id.get(ref_id)
+                if id_pts:
+                    pool = np.asarray(id_pts, dtype=np.float64)
+                    hit = _nearest_in_pool(px, py, pool)
+                    if hit is not None and math.hypot(hit[0] - px, hit[1] - py) <= max_spanning_dist:
+                        return hit, True
+            return [float(px), float(py)], False
+
         if ref_id:
             id_pts = noteheads_by_id.get(ref_id)
             if id_pts:
                 pool = np.asarray(id_pts, dtype=np.float64)
                 hit = _nearest_in_pool(px, py, pool)
-                if hit is not None:
+                if hit is not None and math.hypot(hit[0] - px, hit[1] - py) <= max_ref_dist:
                     return hit, True
             # Referenced notehead is on another page/system -> mark offset invalid (geom_mask = 0)
             return [float(px), float(py)], False
