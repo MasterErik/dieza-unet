@@ -20,6 +20,8 @@ import pathlib
 import re
 import sys
 import tarfile
+from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
 import numpy as np
@@ -610,6 +612,18 @@ def _compute_split_quotas(avail: dict[str, int], max_scores: int | None) -> dict
     return {s: quotas.get(s, 0) for s in splits}
 
 
+def _render_isolated(
+    task: tuple[Any, ...],
+    worker: Callable[[tuple[Any, ...]], tuple[str, str, list[dict[str, Any]], str | None]],
+) -> tuple[str, str, list[dict[str, Any]], str | None]:
+    """Render one score in its own process, so a native crash is reported as that score's error."""
+    with concurrent.futures.ProcessPoolExecutor(max_workers=1) as solo:
+        try:
+            return solo.submit(worker, task).result()
+        except BrokenProcessPool:
+            return task[1], task[2], [], "Renderer process crashed (native abort)"
+
+
 def _load_manifest_dataframe(manifest_path: str | pathlib.Path) -> pd.DataFrame:
     src = pathlib.Path(manifest_path)
     if src.suffix.lower() == ".json":
@@ -836,20 +850,30 @@ def build_pdmx_shards(
     fonts_tuple = tuple(verovio_fonts) if verovio_fonts else None
 
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=int(workers)) if use_pool else None
-    in_flight: list[concurrent.futures.Future] = []
+    in_flight: dict[concurrent.futures.Future, tuple[Any, ...]] = {}
 
-    def _drain_some() -> None:
-        nonlocal in_flight
-        if not in_flight:
-            return
-        done, pending = concurrent.futures.wait(
-            in_flight,
-            return_when=concurrent.futures.FIRST_COMPLETED,
-        )
-        in_flight = list(pending)
+    def _collect(return_when: str) -> None:
+        """Record finished futures; if a malformed score killed a worker, retry each lost score in isolation."""
+        nonlocal executor, in_flight
+        done, _ = concurrent.futures.wait(in_flight, return_when=return_when)
+        lost: list[tuple[Any, ...]] = []
         for fut in done:
-            sid, sp, samples, err = fut.result()
-            _record_result(sid, sp, samples, err)
+            task = in_flight.pop(fut)
+            try:
+                result = fut.result()
+            except BrokenProcessPool:
+                lost.append(task)
+                continue
+            _record_result(*result)
+        if not lost:
+            return
+        # A broken pool fails every pending future, so the remaining ones are lost as well.
+        lost.extend(in_flight.values())
+        in_flight = {}
+        executor.shutdown(wait=True)
+        for task in lost:
+            _record_result(*_render_isolated(task, _render_score_worker))
+        executor = concurrent.futures.ProcessPoolExecutor(max_workers=int(workers))
 
     try:
         with tarfile.open(mxl_tar_path, mode="r|*") as tf:
@@ -879,7 +903,7 @@ def build_pdmx_shards(
                     and succeeded_by_split[sp_name] + in_flight_by_split[sp_name] >= split_limits[sp_name]
                     and in_flight
                 ):
-                    _drain_some()
+                    _collect(concurrent.futures.FIRST_COMPLETED)
 
                 if succeeded_by_split[sp_name] >= split_limits[sp_name]:
                     skipped_quota_full += 1
@@ -908,14 +932,17 @@ def build_pdmx_shards(
                     sid, sp, samples, err = _render_score_worker(task)
                     _record_result(sid, sp, samples, err)
                 else:
-                    in_flight.append(executor.submit(_render_score_worker, task))
+                    try:
+                        in_flight[executor.submit(_render_score_worker, task)] = task
+                    except BrokenProcessPool:
+                        _collect(concurrent.futures.ALL_COMPLETED)
+                        in_flight[executor.submit(_render_score_worker, task)] = task
                     if len(in_flight) >= max_in_flight:
-                        _drain_some()
+                        _collect(concurrent.futures.FIRST_COMPLETED)
 
         # Drain remaining futures
-        for fut in concurrent.futures.as_completed(in_flight):
-            sid, sp, samples, err = fut.result()
-            _record_result(sid, sp, samples, err)
+        while in_flight:
+            _collect(concurrent.futures.FIRST_COMPLETED)
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
