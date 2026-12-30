@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +41,8 @@ DEFAULT_TRAJECTORIES_PATH: Path = (
     Path(__file__).resolve().parents[3] / "configs" / "monitoring" / "expected_trajectories.yaml"
 )
 
+DEFAULT_REGISTRY_DIR: Path = Path("registry")
+
 REGISTRY_SCHEMA_VERSION = 1
 
 DEFAULT_THRESHOLDS: dict[str, Any] = {
@@ -48,17 +52,26 @@ DEFAULT_THRESHOLDS: dict[str, Any] = {
     "underperform_consecutive_epochs": 3,
     "gate_stop_prob": 0.10,
     "gate_stop_min_progress": 0.40,
+    "gate_stop_mode": "advisory",
     "plateau_min_progress": 0.50,
     "plateau_window_epochs": 5,
     "plateau_consecutive_windows": 2,
     "val_loss_spike_ratio": 0.25,
     "ctc_blank_collapse_threshold": 0.95,
     "ctc_blank_min_epoch": 5,
+    "ctc_empty_pred_collapse_threshold": 0.50,
+    "ctc_collapse_min_cer": 0.85,
     "domain_drift_entropy_delta": 0.01,
     "domain_drift_consecutive": 2,
     "e_floor_default": 0.05,
     "prior_band_min_std": 0.025,
 }
+
+_WIN_RESERVED_STEMS: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 _PHASE_ALIASES: dict[str, str] = {
     "v7_0": "v7.0",
@@ -130,12 +143,86 @@ def resolve_phase_config(
     return None, None
 
 
+def _sanitize_run_id_filename(run_id: str) -> str:
+    """Convert an arbitrary ``run_id`` into a safe, portable filename stem (no path separators or hidden dots)."""
+    raw = str(run_id or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    if not cleaned:
+        return "unnamed"
+    if cleaned.lower() in _WIN_RESERVED_STEMS:
+        cleaned = f"run_{cleaned}"
+    return cleaned[:120]
+
+
+def _extract_entries_from_json_payload(payload: Any) -> list[dict[str, Any]]:
+    """Flatten a per-run registry JSON document (dict, list of dicts, or dict with ``entries``)."""
+    if isinstance(payload, list):
+        return [dict(item) for item in payload if isinstance(item, Mapping)]
+    if isinstance(payload, Mapping):
+        raw_entries = payload.get("entries")
+        if isinstance(raw_entries, list):
+            outer_run_id = payload.get("run_id")
+            out: list[dict[str, Any]] = []
+            for item in raw_entries:
+                if isinstance(item, Mapping):
+                    rec = dict(item)
+                    if outer_run_id is not None and not rec.get("run_id"):
+                        rec["run_id"] = outer_run_id
+                    out.append(rec)
+            return out
+        return [dict(payload)]
+    return []
+
+
 def load_registry(registry_path: str | Path) -> list[dict[str, Any]]:
-    """Load milestone/baseline records from ``runs/registry.jsonl`` (returns empty list if absent)."""
+    """Load milestone/baseline records from a ``registry/`` directory or legacy ``registry.jsonl``.
+
+    - If ``registry_path`` is a directory: reads all non-hidden ``*.json`` files sorted by filename,
+      flattening single dicts, lists of dicts, or per-run documents with ``entries: [...]``, and
+      returns all entries in chronological ``recorded_at`` order.
+    - If ``registry_path`` is a ``.json`` file: loads and flattens that single JSON document.
+    - If ``registry_path`` is a ``.jsonl`` file: preserves line-by-line JSONL loading.
+    """
     p = Path(registry_path)
+    if p.is_dir():
+        indexed_entries: list[tuple[int, dict[str, Any]]] = []
+        order_idx = 0
+        json_files = sorted(
+            (f for f in p.glob("*.json") if f.is_file() and not f.name.startswith(".")),
+            key=lambda f: f.name,
+        )
+        for jf in json_files:
+            try:
+                payload = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for item in _extract_entries_from_json_payload(payload):
+                indexed_entries.append((order_idx, item))
+                order_idx += 1
+        indexed_entries.sort(
+            key=lambda pair: (
+                str(pair[1].get("recorded_at_utc") or pair[1].get("recorded_at") or ""),
+                pair[0],
+            )
+        )
+        return [item for _, item in indexed_entries]
+
     if not p.is_file():
         return []
-    entries: list[dict[str, Any]] = []
+
+    if p.suffix.lower() == ".json":
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        entries = _extract_entries_from_json_payload(payload)
+        entries.sort(
+            key=lambda item: str(item.get("recorded_at_utc") or item.get("recorded_at") or "")
+        )
+        return entries
+
+    entries_jsonl: list[dict[str, Any]] = []
     for line in p.read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if not s:
@@ -145,20 +232,69 @@ def load_registry(registry_path: str | Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
-            entries.append(obj)
-    return entries
+            entries_jsonl.append(obj)
+    return entries_jsonl
 
 
 def append_registry_entry(registry_path: str | Path, entry: Mapping[str, Any]) -> Path:
-    """Append a milestone or baseline evaluation record to ``runs/registry.jsonl``."""
+    """Persist a milestone or baseline evaluation record to ``registry/<run_id>.json`` or ``registry.jsonl``.
+
+    - When ``registry_path`` ends with ``.jsonl``, appends a single JSON line (legacy behavior).
+    - Otherwise treats ``registry_path`` as a per-run registry directory (e.g. ``Path("registry")``),
+      merges into ``<registry_path>/<safe_run_id>.json`` preserving full chronological history in
+      ``entries`` alongside latest merged fields, and writes atomically via ``.json.tmp`` + ``os.replace``.
+    """
     p = Path(registry_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    record = dict(entry)
+    record = {k: v for k, v in entry.items() if k != "entries"}
     record.setdefault("schema_version", REGISTRY_SCHEMA_VERSION)
     record.setdefault("recorded_at_utc", datetime.now(UTC).isoformat())
-    with p.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return p
+
+    if p.suffix.lower() == ".jsonl":
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return p
+
+    p.mkdir(parents=True, exist_ok=True)
+    run_id_raw = str(record.get("run_id") or "").strip()
+    safe_stem = _sanitize_run_id_filename(run_id_raw)
+    target_path = p / f"{safe_stem}.json"
+
+    existing_entries: list[dict[str, Any]] = []
+    if target_path.is_file():
+        try:
+            existing_payload = json.loads(target_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing_payload = None
+        if existing_payload is not None:
+            existing_entries = _extract_entries_from_json_payload(existing_payload)
+
+    existing_entries.append(record)
+
+    merged_doc: dict[str, Any] = {}
+    for item in existing_entries:
+        for k, v in item.items():
+            if k == "entries":
+                continue
+            if v is not None or k not in merged_doc:
+                if isinstance(v, Mapping) and isinstance(merged_doc.get(k), Mapping):
+                    merged_sub = dict(merged_doc[k])
+                    for sk, sv in v.items():
+                        if sv is not None or sk not in merged_sub:
+                            merged_sub[sk] = sv
+                    merged_doc[k] = merged_sub
+                else:
+                    merged_doc[k] = v
+
+    merged_doc["schema_version"] = REGISTRY_SCHEMA_VERSION
+    merged_doc["run_id"] = run_id_raw or safe_stem
+    merged_doc["recorded_at_utc"] = record["recorded_at_utc"]
+    merged_doc["entries"] = existing_entries
+
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+    tmp_path.write_text(json.dumps(merged_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, target_path)
+    return target_path
 
 
 # ---------------------------------------------------------------------------
@@ -667,7 +803,7 @@ def recompute_epoch_metrics(
             fp_v = int(geom_raw.get(fp_k, 0))
             fn_v = int(geom_raw.get(fn_k, 0))
             d = 2 * tp_v + fp_v + fn_v
-            return float((2 * tp_v) / d) if d > 0 else 0.0
+            return float((2 * tp_v) / d) if d > 0 else 1.0
 
         def _iou(tp_k: str, fp_k: str, fn_k: str) -> float | None:
             tp_v = int(geom_raw.get(tp_k, 0))
@@ -706,6 +842,14 @@ def recompute_epoch_metrics(
         tot_steps = ocr_raw.get("total_steps")
         if blk_steps is not None and tot_steps is not None and int(tot_steps) > 0:
             out["ctc_blank_ratio"] = float(int(blk_steps) / int(tot_steps))
+        empty_preds = ocr_raw.get("empty_preds")
+        nonempty_gt = ocr_raw.get("nonempty_gt_count")
+        if empty_preds is not None and nonempty_gt is not None and int(nonempty_gt) > 0:
+            out["ctc_empty_pred_ratio"] = float(int(empty_preds) / int(nonempty_gt))
+        pred_char_sum = ocr_raw.get("pred_char_sum")
+        gt_char_sum = ocr_raw.get("gt_char_sum")
+        if pred_char_sum is not None and gt_char_sum is not None and int(gt_char_sum) > 0:
+            out["ctc_pred_gt_len_ratio"] = float(int(pred_char_sum) / int(gt_char_sum))
 
     if "miou_rare" in out:
         out["score"] = composite_checkpoint_score(
@@ -804,7 +948,7 @@ def evaluate_run_forecast(
     val_losses: list[float | None] = []
     gpu_hours: list[float | None] = []
     canary_entropies: list[tuple[int, float]] = []
-    ctc_blanks: list[tuple[int, float]] = []
+    ctc_records: list[tuple[int, float, float | None, float | None]] = []
 
     for idx, rec in enumerate(epoch_records):
         ep1 = int(rec.get("epoch", idx)) + 1
@@ -830,8 +974,35 @@ def evaluate_run_forecast(
             canary_entropies.append((ep1, ent))
 
         ctc_b = extract_metric_value(rec, "phase_metrics.ctc_blank_ratio")
+        if ctc_b is None:
+            ctc_b = extract_metric_value(rec, "ctc_blank_ratio")
         if ctc_b is not None and math.isfinite(ctc_b):
-            ctc_blanks.append((ep1, ctc_b))
+            ctc_empty = extract_metric_value(rec, "phase_metrics.ctc_empty_pred_ratio")
+            if ctc_empty is None:
+                ctc_empty = extract_metric_value(rec, "ctc_empty_pred_ratio")
+            if ctc_empty is None:
+                raw_ocr = (rec.get("raw_stats") or {}).get("ocr") if isinstance(rec.get("raw_stats"), Mapping) else None
+                if isinstance(raw_ocr, Mapping):
+                    ep_cnt = raw_ocr.get("empty_preds")
+                    ng_cnt = raw_ocr.get("nonempty_gt_count")
+                    if ep_cnt is not None and ng_cnt is not None and int(ng_cnt) > 0:
+                        ctc_empty = float(int(ep_cnt) / int(ng_cnt))
+            if ctc_empty is not None and not math.isfinite(ctc_empty):
+                ctc_empty = None
+
+            ctc_cer = extract_metric_value(rec, "phase_metrics.oracle_cer")
+            if ctc_cer is None:
+                ctc_cer = extract_metric_value(rec, "cer")
+            if ctc_cer is None:
+                raw_ocr = (rec.get("raw_stats") or {}).get("ocr") if isinstance(rec.get("raw_stats"), Mapping) else None
+                if isinstance(raw_ocr, Mapping) and ("total_chars" in raw_ocr or "char_edits" in raw_ocr):
+                    tot_c = int(raw_ocr.get("total_chars", 0))
+                    if tot_c > 0:
+                        ctc_cer = float(int(raw_ocr.get("char_edits", 0)) / tot_c)
+            if ctc_cer is not None and not math.isfinite(ctc_cer):
+                ctc_cer = None
+
+            ctc_records.append((ep1, ctc_b, ctc_empty, ctc_cer))
 
     if not metric_vals:
         return None
@@ -930,8 +1101,9 @@ def evaluate_run_forecast(
                 break
     domain_drift = drift_events >= 1
 
-    # Divergence checks
+    # Hard crash / non-finite divergence checks vs non-fatal diagnostic warnings (Point #7)
     reasons: list[str] = []
+    diagnostic_warnings: list[str] = []
     diverged = False
     if any(
         v is not None and (math.isnan(v) or math.isinf(v))
@@ -940,21 +1112,43 @@ def evaluate_run_forecast(
         diverged = True
         reasons.append("NaN/Inf detected in latest train or validation loss")
 
+    last_rec = epoch_records[-1]
+    nonfinite_aborted = bool(last_rec.get("nonfinite_aborted"))
+    for sec_key in ("train", "val"):
+        sec_val = last_rec.get(sec_key)
+        if isinstance(sec_val, Mapping) and sec_val.get("nonfinite_aborted"):
+            nonfinite_aborted = True
+    if nonfinite_aborted:
+        diverged = True
+        reasons.append("Run aborted due to non-finite loss/gradients (nonfinite_aborted)")
+
     finite_vl = [v for v in val_losses if v is not None and math.isfinite(v)]
     if len(finite_vl) >= 3 and finite_vl[-3] > 1e-8:
         jump = (finite_vl[-1] - finite_vl[-3]) / finite_vl[-3]
         if jump > float(thr["val_loss_spike_ratio"]):
-            diverged = True
-            reasons.append(f"val_loss spiked +{jump * 100:.1f}% over last 2 epochs")
+            warn_msg = f"val_loss spiked +{jump * 100:.1f}% over last 2 epochs"
+            diagnostic_warnings.append(warn_msg)
+            reasons.append(warn_msg)
 
-    if ctc_blanks:
-        last_ctc_ep, last_ctc_val = ctc_blanks[-1]
+    if ctc_records:
+        last_ctc_ep, last_ctc_val, last_ctc_empty, last_ctc_cer = ctc_records[-1]
+        empty_thr = float(thr["ctc_empty_pred_collapse_threshold"])
+        cer_thr = float(thr["ctc_collapse_min_cer"])
+        empty_corroborated = last_ctc_empty is not None and last_ctc_empty >= empty_thr
+        cer_corroborated = last_ctc_cer is not None and last_ctc_cer >= cer_thr
         if (
             last_ctc_ep >= int(thr["ctc_blank_min_epoch"])
             and last_ctc_val > float(thr["ctc_blank_collapse_threshold"])
+            and (empty_corroborated or cer_corroborated)
         ):
-            diverged = True
-            reasons.append(f"CTC blank collapse: blank_ratio={last_ctc_val:.3f} at epoch {last_ctc_ep}")
+            details: list[str] = [f"blank_ratio={last_ctc_val:.3f}"]
+            if last_ctc_empty is not None:
+                details.append(f"empty_pred_ratio={last_ctc_empty:.3f}")
+            if last_ctc_cer is not None:
+                details.append(f"oracle_cer={last_ctc_cer:.3f}")
+            warn_msg = f"CTC collapse warning at epoch {last_ctc_ep} ({', '.join(details)})"
+            diagnostic_warnings.append(warn_msg)
+            reasons.append(warn_msg)
 
     # Consecutive z-score tails
     z_warn = float(thr["z_warn"])
@@ -976,21 +1170,41 @@ def evaluate_run_forecast(
         else:
             break
 
+    is_warmup = ens["stage"] == "warmup"
     progress = float(t_now) / max(float(t_total), 1.0)
+    gate_stop_mode = str(thr.get("gate_stop_mode", "advisory")).strip().lower()
     low_gate_prob = (
         ens["stage"] == "adaptive"
         and progress >= float(thr["gate_stop_min_progress"])
         and p_gate < float(thr["gate_stop_prob"])
     )
+    advisory_check = bool(low_gate_prob and gate_stop_mode != "strict")
+    gate_reason = (
+        f"gate_reach_prob={p_gate:.2f} < {float(thr['gate_stop_prob']):.2f} at {progress * 100:.0f}% progress"
+    )
+
     status = "GREEN"
     if diverged:
         status = "RED_DIVERGENCE"
-    elif consec_under >= under_req or low_gate_prob:
+    elif is_warmup:
+        status = "WARMUP"
+        reasons.append(
+            f"Warmup stage: insufficient epochs for adaptive forecast "
+            f"(epoch {t_now} <= t_warm {ens['t_warm']})"
+        )
+    elif consec_under >= under_req or (low_gate_prob and gate_stop_mode == "strict"):
         status = "RED_UNDERPERFORM"
         if consec_under >= under_req:
             reasons.append(f"z_score={z_now:+.2f} < -{z_warn:.1f} for {consec_under} consecutive epochs")
         if low_gate_prob:
-            reasons.append(f"gate_reach_prob={p_gate:.2f} < {float(thr['gate_stop_prob']):.2f} at {progress * 100:.0f}% progress")
+            reasons.append(gate_reason)
+    elif diagnostic_warnings:
+        status = "YELLOW_DIAGNOSTIC"
+        if low_gate_prob:
+            reasons.append(f"Advisory gate check: {gate_reason}")
+    elif low_gate_prob:
+        status = "YELLOW_CHECK_GATE"
+        reasons.append(f"Advisory gate check: {gate_reason}")
     elif drift_events >= drift_consecutive_req:
         status = "YELLOW_DOMAIN_DRIFT"
         reasons.append(f"Domain drift: val_loss improved while canary entropy rose {drift_events}x consecutively")
@@ -1017,6 +1231,7 @@ def evaluate_run_forecast(
         "epoch": t_now,
         "total_epochs": t_total,
         "stage": ens["stage"],
+        "is_warmup": bool(is_warmup),
         "fact_now": round(fact_now, 6),
         "expected_now": round(exp_now, 6),
         "expected_band_low": round(max(0.0, exp_now - z_warn * exp_std), 6),
@@ -1030,6 +1245,8 @@ def evaluate_run_forecast(
         "roi_per_gpu_hour": round(roi_per_gpu_hour, 6) if roi_per_gpu_hour is not None else None,
         "overfitting_gap": overfitting_gap,
         "domain_drift": bool(domain_drift),
+        "advisory_check": bool(advisory_check),
+        "diagnostic_warnings": diagnostic_warnings,
         "status": status,
         "reasons": reasons,
     }
@@ -1063,6 +1280,210 @@ def evaluate_run_forecast(
         }
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Rolling-Origin Backtesting on Completed Runs (Point #8)
+# ---------------------------------------------------------------------------
+
+
+_STOP_FLAG_STATUSES: frozenset[str] = frozenset(
+    {"RED_UNDERPERFORM", "YELLOW_CHECK_GATE", "RED_DIVERGENCE"}
+)
+
+
+def _extract_target_metric_for_backtest(rec: Mapping[str, Any], target_metric: str) -> float | None:
+    val = extract_metric_value(rec, target_metric)
+    if val is None and target_metric != "score":
+        val = extract_metric_value(rec, "score")
+    if val is not None and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def backtest_run_forecast(
+    epoch_records: Sequence[Mapping[str, Any]],
+    phase_cfg: Mapping[str, Any],
+    *,
+    horizons: Sequence[float] = (0.25, 0.40, 0.60),
+    thresholds: Mapping[str, Any] | None = None,
+    total_epochs: int | None = None,
+    is_transfer: bool | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate rolling-origin forecast accuracy on hidden continuations of a completed run.
+
+    For each fractional horizon ``h`` in ``horizons`` (``cut_n = max(1, round(h * T))``), runs
+    :func:`evaluate_run_forecast` on ``epoch_records[:cut_n]`` and compares its final-epoch
+    prediction against both the actual final metric and a naive last-point baseline.
+    """
+    if not epoch_records:
+        return None
+
+    target_metric = str(phase_cfg.get("target_metric", "miou_rare"))
+    gate_min = float(phase_cfg.get("gate_min", 0.75))
+
+    all_metrics = [_extract_target_metric_for_backtest(rec, target_metric) for rec in epoch_records]
+    valid_metrics = [m for m in all_metrics if m is not None]
+    if not valid_metrics:
+        return None
+
+    actual_final = float(valid_metrics[-1])
+    actual_passed_gate = bool(actual_final >= gate_min)
+
+    num_recs = len(epoch_records)
+    last_ep1 = int(epoch_records[-1].get("epoch", num_recs - 1)) + 1
+    t_total = int(total_epochs) if total_epochs is not None else max(num_recs, last_ep1)
+
+    total_gh_raw = epoch_records[-1].get("gpu_hours_cum")
+    total_gpu_hours: float | None = (
+        float(total_gh_raw)
+        if isinstance(total_gh_raw, (int, float)) and not isinstance(total_gh_raw, bool) and math.isfinite(float(total_gh_raw))
+        else None
+    )
+
+    horizon_results: list[dict[str, Any]] = []
+    for h_raw in horizons:
+        h = float(h_raw)
+        if not math.isfinite(h) or h <= 0.0:
+            continue
+        cut_n = max(1, min(num_recs, round(h * num_recs)))
+        prefix = epoch_records[:cut_n]
+        fc = evaluate_run_forecast(
+            prefix,
+            phase_cfg,
+            thresholds=thresholds,
+            total_epochs=t_total,
+            is_transfer=is_transfer,
+            include_curves=False,
+        )
+        if fc is None:
+            continue
+
+        cut_metrics = [m for m in all_metrics[:cut_n] if m is not None]
+        naive_pred = float(cut_metrics[-1]) if cut_metrics else float(fc["fact_now"])
+        pred_final = float(fc["pred_final"])
+        pred_final_std = float(fc["pred_final_std"])
+
+        ens_abs_err = abs(pred_final - actual_final)
+        naive_abs_err = abs(naive_pred - actual_final)
+        within_95_pi = bool(ens_abs_err <= 1.96 * pred_final_std)
+
+        status = str(fc["status"])
+        would_flag_stop = status in _STOP_FLAG_STATUSES
+        false_stop = bool(would_flag_stop and actual_passed_gate)
+
+        cut_gh_raw = prefix[-1].get("gpu_hours_cum")
+        cut_gpu_hours: float | None = (
+            float(cut_gh_raw)
+            if isinstance(cut_gh_raw, (int, float)) and not isinstance(cut_gh_raw, bool) and math.isfinite(float(cut_gh_raw))
+            else None
+        )
+        if would_flag_stop and not actual_passed_gate and total_gpu_hours is not None and cut_gpu_hours is not None:
+            gpu_hours_saved = max(0.0, total_gpu_hours - cut_gpu_hours)
+        else:
+            gpu_hours_saved = 0.0
+
+        horizon_results.append(
+            {
+                "horizon": round(h, 4),
+                "cut_epoch": int(fc["epoch"]),
+                "total_epochs": int(t_total),
+                "stage": str(fc["stage"]),
+                "status": status,
+                "actual_final": round(actual_final, 6),
+                "ensemble_pred": round(pred_final, 6),
+                "ensemble_std": round(pred_final_std, 6),
+                "ensemble_abs_err": round(ens_abs_err, 6),
+                "naive_pred": round(naive_pred, 6),
+                "naive_abs_err": round(naive_abs_err, 6),
+                "within_95_pi": within_95_pi,
+                "would_flag_stop": would_flag_stop,
+                "actual_passed_gate": actual_passed_gate,
+                "false_stop": false_stop,
+                "gpu_hours_saved": round(gpu_hours_saved, 6),
+            }
+        )
+
+    return {
+        "target_metric": target_metric,
+        "total_epochs": int(t_total),
+        "actual_final": round(actual_final, 6),
+        "gate_min": round(gate_min, 6),
+        "actual_passed_gate": actual_passed_gate,
+        "total_gpu_hours": round(total_gpu_hours, 6) if total_gpu_hours is not None else None,
+        "horizons": horizon_results,
+    }
+
+
+def aggregate_backtest_reports(
+    run_backtests: Sequence[Mapping[str, Any] | Sequence[Mapping[str, Any]] | None],
+) -> dict[str, Any]:
+    """Aggregate rolling-origin backtest metrics per horizon across multiple completed runs."""
+    grouped: dict[float, list[Mapping[str, Any]]] = {}
+    valid_run_count = 0
+
+    for item in run_backtests:
+        if item is None:
+            continue
+        rows: Sequence[Mapping[str, Any]]
+        if isinstance(item, Mapping):
+            raw_h = item.get("horizons")
+            if isinstance(raw_h, Sequence) and not isinstance(raw_h, (str, bytes)):
+                rows = [r for r in raw_h if isinstance(r, Mapping)]
+            elif "horizon" in item:
+                rows = [item]
+            else:
+                continue
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            rows = [r for r in item if isinstance(r, Mapping)]
+        else:
+            continue
+
+        if not rows:
+            continue
+        valid_run_count += 1
+        for row in rows:
+            h_val = row.get("horizon")
+            if h_val is None:
+                continue
+            h_key = round(float(h_val), 4)
+            grouped.setdefault(h_key, []).append(row)
+
+    summary_list: list[dict[str, Any]] = []
+    by_horizon: dict[str, dict[str, Any]] = {}
+
+    for h_key in sorted(grouped.keys()):
+        rows = grouped[h_key]
+        n = len(rows)
+        ens_errs = [float(r["ensemble_abs_err"]) for r in rows if r.get("ensemble_abs_err") is not None]
+        naive_errs = [float(r["naive_abs_err"]) for r in rows if r.get("naive_abs_err") is not None]
+        pi95_hits = sum(1 for r in rows if bool(r.get("within_95_pi")))
+        false_stops = sum(1 for r in rows if bool(r.get("false_stop")))
+        passed_gate_count = sum(1 for r in rows if bool(r.get("actual_passed_gate")))
+        total_saved = sum(float(r.get("gpu_hours_saved", 0.0) or 0.0) for r in rows)
+
+        entry: dict[str, Any] = {
+            "horizon": h_key,
+            "num_runs": n,
+            "ensemble_mae": round(float(sum(ens_errs) / len(ens_errs)), 6) if ens_errs else None,
+            "naive_mae": round(float(sum(naive_errs) / len(naive_errs)), 6) if naive_errs else None,
+            "pi95_coverage": round(float(pi95_hits / n), 4) if n > 0 else 0.0,
+            "false_stop_count": int(false_stops),
+            "false_stop_rate": round(float(false_stops / n), 4) if n > 0 else 0.0,
+            "passed_gate_count": int(passed_gate_count),
+            "false_stop_rate_on_passed": (
+                round(float(false_stops / passed_gate_count), 4) if passed_gate_count > 0 else None
+            ),
+            "total_gpu_hours_saved": round(float(total_saved), 6),
+        }
+        summary_list.append(entry)
+        by_horizon[f"{h_key:.2f}"] = entry
+
+    return {
+        "num_runs": int(valid_run_count),
+        "horizons": summary_list,
+        "by_horizon": by_horizon,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1132,33 +1553,203 @@ def logit_to_metric(logit_val: float) -> float:
     return float(1.0 / (1.0 + math.exp(-x)))
 
 
-def fit_scaling_law_nd(
-    observations: Sequence[Mapping[str, float]],
-) -> dict[str, Any] | None:
-    """Fit ``E(N, D) = E_inf + A * N^(-alpha_N) + B * D^(-alpha_D)`` across >=4 diverse runs.
-
-    Each observation mapping should provide ``n_params`` (>0), ``n_samples`` (>0), and either
-    ``error`` (in (0, 1)) or ``metric`` (converted via ``1 - metric``).
-    """
-    ns: list[float] = []
-    ds: list[float] = []
-    es: list[float] = []
+def _parse_scaling_observations(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    strict_open_unit_error: bool = False,
+) -> list[dict[str, float]]:
+    """Extract clean ``(num_params, num_samples, metric, error)`` tuples from observation mappings."""
+    parsed: list[dict[str, float]] = []
     for obs in observations:
-        n_v = obs.get("n_params")
-        d_v = obs.get("n_samples")
+        n_v = obs.get("num_params") if obs.get("num_params") is not None else obs.get("n_params")
+        d_v = obs.get("num_samples") if obs.get("num_samples") is not None else obs.get("n_samples")
+        m_v = obs.get("metric")
         e_v = obs.get("error")
-        if e_v is None and obs.get("metric") is not None:
-            e_v = 1.0 - float(obs["metric"])
-        if n_v is None or d_v is None or e_v is None:
+        if m_v is None and e_v is not None:
+            m_v = 1.0 - float(e_v)
+        if e_v is None and m_v is not None:
+            e_v = 1.0 - float(m_v)
+        if n_v is None or d_v is None or m_v is None or e_v is None:
             continue
-        nf, df, ef = float(n_v), float(d_v), float(e_v)
-        if nf > 0.0 and df > 0.0 and 0.0 < ef < 1.0 and math.isfinite(nf) and math.isfinite(df) and math.isfinite(ef):
-            ns.append(nf)
-            ds.append(df)
-            es.append(ef)
+        if any(isinstance(x, bool) for x in (n_v, d_v, m_v, e_v)):
+            continue
+        try:
+            nf, df, mf, ef = float(n_v), float(d_v), float(m_v), float(e_v)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(nf) and math.isfinite(df) and math.isfinite(mf) and math.isfinite(ef)):
+            continue
+        if nf <= 0.0 or df <= 0.0:
+            continue
+        if strict_open_unit_error and not (0.0 < ef < 1.0):
+            continue
+        parsed.append({"num_params": nf, "num_samples": df, "metric": mf, "error": ef})
+    return parsed
 
-    if len(es) < 4 or len(set(ns)) < 2 or len(set(ds)) < 2:
-        return None
+
+def compute_scaling_2x2_deltas(
+    observations: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute observed 2x2 factorial scaling cells and marginal deltas along N and D (Point #9).
+
+    Groups repeated seeds by ``(num_params, num_samples)``, calculates cell mean/std,
+    measures observed marginal quality gains when scaling ``N`` at fixed ``D``
+    (``delta_N_effects``) and scaling ``D`` at fixed ``N`` (``delta_D_effects``), and checks
+    whether at least one complete 2x2 block (``>=2`` param sizes x ``>=2`` data sizes) exists.
+
+    Note: equal relative error reduction along N or D does not prove equal engineering or
+    compute effort.
+    """
+    valid = _parse_scaling_observations(observations, strict_open_unit_error=False)
+    grouped: dict[tuple[float, float], list[dict[str, float]]] = {}
+    for row in valid:
+        key = (row["num_params"], row["num_samples"])
+        grouped.setdefault(key, []).append(row)
+
+    cells: list[dict[str, Any]] = []
+    cell_map: dict[tuple[float, float], dict[str, Any]] = {}
+    for n_val, d_val in sorted(grouped.keys()):
+        bucket = grouped[(n_val, d_val)]
+        m_arr = np.asarray([r["metric"] for r in bucket], dtype=np.float64)
+        e_arr = np.asarray([r["error"] for r in bucket], dtype=np.float64)
+        cell = {
+            "num_params": n_val,
+            "num_samples": d_val,
+            "n_params": n_val,
+            "n_samples": d_val,
+            "count": len(bucket),
+            "metric_mean": round(float(np.mean(m_arr)), 6),
+            "metric_std": round(float(np.std(m_arr, ddof=0)), 6),
+            "error_mean": round(float(np.mean(e_arr)), 6),
+            "error_std": round(float(np.std(e_arr, ddof=0)), 6),
+        }
+        cells.append(cell)
+        cell_map[(n_val, d_val)] = cell
+
+    param_sizes = sorted({n for n, _ in cell_map})
+    sample_sizes = sorted({d for _, d in cell_map})
+
+    # Complete 2x2 check: at least one pair (n1 < n2) x (d1 < d2) with all 4 corners observed
+    is_complete_2x2 = False
+    if len(param_sizes) >= 2 and len(sample_sizes) >= 2:
+        for i in range(len(param_sizes)):
+            for j in range(i + 1, len(param_sizes)):
+                n1, n2 = param_sizes[i], param_sizes[j]
+                shared_d = [d for d in sample_sizes if (n1, d) in cell_map and (n2, d) in cell_map]
+                if len(shared_d) >= 2:
+                    is_complete_2x2 = True
+                    break
+            if is_complete_2x2:
+                break
+
+    delta_n_effects: list[dict[str, Any]] = []
+    for d_val in sample_sizes:
+        ns_at_d = sorted(n for (n, dd) in cell_map if dd == d_val)
+        for idx in range(len(ns_at_d) - 1):
+            n_small, n_large = ns_at_d[idx], ns_at_d[idx + 1]
+            c_small = cell_map[(n_small, d_val)]
+            c_large = cell_map[(n_large, d_val)]
+            delta_n_effects.append(
+                {
+                    "fixed_num_samples": d_val,
+                    "n_small": n_small,
+                    "n_large": n_large,
+                    "n_ratio": round(float(n_large / n_small), 4),
+                    "metric_small": c_small["metric_mean"],
+                    "metric_large": c_large["metric_mean"],
+                    "delta_metric": round(float(c_large["metric_mean"] - c_small["metric_mean"]), 6),
+                    "delta_error": round(float(c_large["error_mean"] - c_small["error_mean"]), 6),
+                }
+            )
+
+    delta_d_effects: list[dict[str, Any]] = []
+    for n_val in param_sizes:
+        ds_at_n = sorted(d for (nn, d) in cell_map if nn == n_val)
+        for idx in range(len(ds_at_n) - 1):
+            d_small, d_large = ds_at_n[idx], ds_at_n[idx + 1]
+            c_small = cell_map[(n_val, d_small)]
+            c_large = cell_map[(n_val, d_large)]
+            delta_d_effects.append(
+                {
+                    "fixed_num_params": n_val,
+                    "d_small": d_small,
+                    "d_large": d_large,
+                    "d_ratio": round(float(d_large / d_small), 4),
+                    "metric_small": c_small["metric_mean"],
+                    "metric_large": c_large["metric_mean"],
+                    "delta_metric": round(float(c_large["metric_mean"] - c_small["metric_mean"]), 6),
+                    "delta_error": round(float(c_large["error_mean"] - c_small["error_mean"]), 6),
+                }
+            )
+
+    mean_delta_n: float | None = (
+        float(np.mean([e["delta_metric"] for e in delta_n_effects])) if delta_n_effects else None
+    )
+    mean_delta_d: float | None = (
+        float(np.mean([e["delta_metric"] for e in delta_d_effects])) if delta_d_effects else None
+    )
+
+    return {
+        "num_observations": len(valid),
+        "num_cells": len(cells),
+        "param_sizes": param_sizes,
+        "sample_sizes": sample_sizes,
+        "cells": cells,
+        "delta_N_effects": delta_n_effects,
+        "delta_D_effects": delta_d_effects,
+        "mean_delta_N": round(mean_delta_n, 6) if mean_delta_n is not None else None,
+        "mean_delta_D": round(mean_delta_d, 6) if mean_delta_d is not None else None,
+        "mean_delta_error_N": round(-mean_delta_n, 6) if mean_delta_n is not None else None,
+        "mean_delta_error_D": round(-mean_delta_d, 6) if mean_delta_d is not None else None,
+        "is_complete_2x2": bool(is_complete_2x2),
+        "effort_caveat": "Equal relative error reduction does not imply equal engineering or compute effort.",
+    }
+
+
+def fit_scaling_law_nd(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    min_points: int = 6,
+) -> dict[str, Any]:
+    """Fit ``E(N, D) = E_inf + A * N^(-alpha_N) + B * D^(-alpha_D)`` with 2x2 factorial fallback.
+
+    Each observation mapping should provide ``num_params`` (or ``n_params``) > 0,
+    ``num_samples`` (or ``n_samples``) > 0, and either ``error`` (in (0, 1)) or ``metric``
+    (converted via ``1 - metric``).
+
+    Always returns observed ``factorial_2x2`` deltas via :func:`compute_scaling_2x2_deltas`.
+    Requires at least ``min_points`` (default 6) valid observations and variation across
+    ``>= 2`` distinct parameter counts and ``>= 2`` distinct sample sizes before fitting the
+    5-parameter scaling law; otherwise returns ``{"status": "insufficient_data", ...}``.
+    """
+    valid_obs = _parse_scaling_observations(observations, strict_open_unit_error=True)
+    factorial_2x2 = compute_scaling_2x2_deltas(valid_obs)
+
+    ns = [row["num_params"] for row in valid_obs]
+    ds = [row["num_samples"] for row in valid_obs]
+    es = [row["error"] for row in valid_obs]
+    num_cells = int(factorial_2x2["num_cells"])
+    req_points = max(6, int(min_points))
+
+    if len(es) < req_points or num_cells < req_points or len(set(ns)) < 2 or len(set(ds)) < 2:
+        reason_parts: list[str] = []
+        if num_cells < req_points:
+            reason_parts.append(
+                f"need at least {req_points} distinct (num_params, num_samples) design cells "
+                f"to fit 5-parameter E(N, D) (got {num_cells} cells from {len(es)} observations)"
+            )
+        if len(set(ns)) < 2:
+            reason_parts.append(f"need >= 2 distinct num_params values (got {len(set(ns))})")
+        if len(set(ds)) < 2:
+            reason_parts.append(f"need >= 2 distinct num_samples values (got {len(set(ds))})")
+        return {
+            "status": "insufficient_data",
+            "reason": "; ".join(reason_parts),
+            "num_points": len(es),
+            "num_cells": num_cells,
+            "min_points_required": req_points,
+            "factorial_2x2": factorial_2x2,
+        }
 
     n_arr = np.asarray(ns, dtype=np.float64)
     d_arr = np.asarray(ds, dtype=np.float64)
@@ -1184,8 +1775,14 @@ def fit_scaling_law_nd(
 
     try:
         sol = least_squares(_res, x0=x0, bounds=(lb, ub), method="trf", max_nfev=400)
-    except (ValueError, RuntimeError):
-        return None
+    except (ValueError, RuntimeError) as exc:
+        return {
+            "status": "fit_failed",
+            "reason": f"Nonlinear least-squares fit failed: {exc}",
+            "num_points": len(es),
+            "min_points_required": req_points,
+            "factorial_2x2": factorial_2x2,
+        }
 
     e_inf, a_norm, alpha_n, b_norm, alpha_d = [float(v) for v in sol.x]
     pred = e_inf + a_norm * np.power(n_norm, -alpha_n) + b_norm * np.power(d_norm, -alpha_d)
@@ -1211,6 +1808,7 @@ def fit_scaling_law_nd(
         bottleneck = "balanced"
 
     return {
+        "status": "ok",
         "e_inf": round(e_inf, 6),
         "a": a_raw,
         "alpha_n": round(alpha_n, 4),
@@ -1218,11 +1816,14 @@ def fit_scaling_law_nd(
         "alpha_d": round(alpha_d, 4),
         "rmse": round(rmse, 6),
         "n_points": len(es),
+        "num_points": len(es),
+        "min_points_required": req_points,
         "frontier_n": n_max,
         "frontier_d": d_max,
         "d_error_d_ln_n": round(float(d_e_d_ln_n), 6),
         "d_error_d_ln_d": round(float(d_e_d_ln_d), 6),
         "bottleneck": bottleneck,
+        "factorial_2x2": factorial_2x2,
     }
 
 

@@ -10,6 +10,7 @@ import os
 import shutil
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from dieza_unet_v7.training.metrics import (
     composite_checkpoint_score,
     compute_cer_wer,
     compute_ctc_blank_ratio,
+    compute_ctc_empty_pred_ratio,
     compute_diacritic_accuracy,
     compute_rare_miou,
     compute_v6_all23_miou,
@@ -44,11 +46,13 @@ from dieza_unet_v7.training.metrics import (
 from dieza_unet_v7.training.monitoring import (
     LOG_SCHEMA_VERSION,
     METRIC_SCHEMA_VERSION,
+    HeartbeatTracker,
     MetricsLogger,
     build_run_manifest,
     compute_ema_param_delta,
     compute_grad_norms_by_group,
     get_peak_vram_gb,
+    resolve_next_attempt_id,
 )
 
 # Priority glyphs for quota-based RoI subsampling when a batch exceeds max_text_rois_per_batch (U-17)
@@ -237,6 +241,9 @@ class DiezaTrainer:
         raw_val_every: int | None = None,
         trajectories_path: str | Path | None = None,
         manifest_meta: dict[str, Any] | None = None,
+        attempt_id: int | None = None,
+        max_consecutive_nan_steps: int | None = None,
+        max_consecutive_nonfinite_epochs: int | None = None,
     ) -> None:
         self.cfg = cfg
         self.train_loader = train_loader
@@ -265,6 +272,22 @@ class DiezaTrainer:
         self.grad_accum = max(1, int(train_cfg.get("grad_accum", 1)))
         self.max_grad_norm = float(train_cfg.get("max_grad_norm", 1.0))
         self.max_text_rois_per_batch = int(train_cfg.get("max_text_rois_per_batch", 256))
+        self.max_consecutive_nan_steps = max(
+            0,
+            int(
+                max_consecutive_nan_steps
+                if max_consecutive_nan_steps is not None
+                else train_cfg.get("max_consecutive_nan_steps", 20)
+            ),
+        )
+        self.max_consecutive_nonfinite_epochs = max(
+            0,
+            int(
+                max_consecutive_nonfinite_epochs
+                if max_consecutive_nonfinite_epochs is not None
+                else train_cfg.get("max_consecutive_nonfinite_epochs", 2)
+            ),
+        )
         self._roi_rng = np.random.default_rng(int(train_cfg.get("seed", 42)))
 
         self.amp_dtype, self.use_amp, self.use_scaler = _resolve_precision(
@@ -297,6 +320,15 @@ class DiezaTrainer:
         ema_decay = float(train_cfg.get("ema_decay", 0.999))
         self.ema = ModelEMA(self.model, decay=ema_decay, device=self.device)
 
+        self.manifest_meta: dict[str, Any] = dict(manifest_meta) if manifest_meta is not None else {}
+        self.run_id: str = str(self.manifest_meta.get("run_id") or self.out_dir.name)
+        if attempt_id is not None:
+            self.attempt_id: int = max(1, int(attempt_id))
+        elif self.manifest_meta.get("attempt_id") is not None:
+            self.attempt_id = max(1, int(self.manifest_meta["attempt_id"]))
+        else:
+            self.attempt_id = resolve_next_attempt_id(self.out_dir)
+
         tb_enabled = (
             bool(enable_tensorboard)
             if enable_tensorboard is not None
@@ -326,6 +358,8 @@ class DiezaTrainer:
                 enable_dvclive=dvclive_enabled,
                 enable_alerts=alerts_enabled,
                 alert_webhook_url=str(resolved_webhook_url) if resolved_webhook_url is not None else None,
+                run_id=self.run_id,
+                attempt_id=self.attempt_id,
             )
         )
         self.step_log_every = max(
@@ -342,10 +376,23 @@ class DiezaTrainer:
                 self._trajectories = load_expected_trajectories(traj_candidate)
             except (OSError, ValueError, TypeError) as exc:
                 logger.warning("Failed to load trajectories config %s: %s", traj_candidate, exc)
-        self.manifest_meta: dict[str, Any] = dict(manifest_meta) if manifest_meta is not None else {}
+
+        heartbeat_interval = float(mon_cfg.get("heartbeat_interval_sec", 5.0))
+        self.heartbeat = HeartbeatTracker(
+            self.out_dir,
+            run_id=self.run_id,
+            attempt_id=self.attempt_id,
+            min_write_interval_sec=heartbeat_interval,
+            initial_state="init",
+            write_on_init=True,
+        )
 
         self.start_epoch = 0
         self.global_step = 0
+        self.microbatch_step = 0
+        self.skipped_steps = 0
+        self._nonfinite_abort = False
+        self._manifest: dict[str, Any] | None = None
         self.best_score = float("-inf")
         self._cum_train_sec = 0.0
         self._init_mode = "scratch"
@@ -358,8 +405,57 @@ class DiezaTrainer:
         """Signal the trainer to stop cleanly at the next safe checkpoint boundary (SIGTERM, U-19)."""
         self._stop_requested = True
 
+    def record_remote_sync(
+        self,
+        ok: bool,
+        epoch: int | None = None,
+        global_step: int | None = None,
+        error: str | BaseException | None = None,
+    ) -> dict[str, Any]:
+        """Record async checkpoint sync outcome in heartbeat and emit AlertSink event on failure (Point #3)."""
+        hb = self.heartbeat.record_sync_result(
+            ok=bool(ok),
+            epoch=epoch,
+            global_step=global_step,
+            error=error,
+        )
+        if not ok:
+            safe_error = hb.get("last_sync_error") or "sync_failed"
+            ep_label = f"epoch {int(epoch) + 1}" if epoch is not None else "unknown epoch"
+            step_label = int(global_step) if global_step is not None else int(self.global_step)
+            self.metrics_logger.notify_event(
+                "sync_failed",
+                f"Remote checkpoint sync failed at {ep_label} (step {step_label}): {safe_error}",
+                {
+                    "epoch": int(epoch) if epoch is not None else None,
+                    "global_step": step_label,
+                    "attempt_id": int(self.attempt_id),
+                    "sync_consecutive_failures": int(hb.get("sync_consecutive_failures", 0)),
+                    "sync_ok_count": int(hb.get("sync_ok_count", 0)),
+                    "last_synced_ckpt_step": hb.get("last_synced_ckpt_step"),
+                    "sync_error": safe_error,
+                },
+            )
+        return hb
+
+    def _update_manifest_counters(self) -> None:
+        """Refresh mutable step/sync counters in ``run_manifest.json`` without bumping ``resumed_count``."""
+        if self._manifest is None:
+            return
+        hb_snap = self.heartbeat.snapshot()
+        self._manifest["attempt_id"] = int(self.attempt_id)
+        self._manifest["global_step"] = int(self.global_step)
+        self._manifest["microbatch_step"] = int(self.microbatch_step)
+        self._manifest["skipped_steps"] = int(self.skipped_steps)
+        self._manifest["last_synced_ckpt_step"] = hb_snap.get("last_synced_ckpt_step")
+        self._manifest["updated_at_utc"] = datetime.now(UTC).isoformat()
+        jsonl_sink = self.metrics_logger.jsonl_sink
+        if jsonl_sink is not None:
+            jsonl_sink.log_manifest(self._manifest)
+
     def close(self) -> None:
         """Flush and close all attached monitoring sinks."""
+        self._update_manifest_counters()
         self.metrics_logger.close()
 
     def _prepare_train_text_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
@@ -404,40 +500,51 @@ class DiezaTrainer:
             return out
         return {"logits": out}
 
-    def _optimizer_step(self) -> dict[str, Any]:
-        if self.use_scaler:
+    def _optimizer_step(
+        self,
+        *,
+        force_skip: bool = False,
+        has_scaled_backward: bool = True,
+    ) -> dict[str, Any]:
+        if self.use_scaler and has_scaled_backward:
             self.scaler.unscale_(self.optimizer)
 
         grad_norms, has_nonfinite = compute_grad_norms_by_group(self.model)
+        is_nonfinite = bool(has_nonfinite or force_skip)
         clipped = bool(
-            not has_nonfinite
+            not is_nonfinite
             and self.max_grad_norm > 0
             and grad_norms.get("total", 0.0) > self.max_grad_norm
         )
 
-        if not has_nonfinite and self.max_grad_norm > 0:
+        if not is_nonfinite and self.max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
 
         step_skipped = False
-        if self.use_scaler:
+        if is_nonfinite:
+            step_skipped = True
+            if self.use_scaler and has_scaled_backward:
+                self.scaler.update()
+        elif self.use_scaler:
             scale_before = float(self.scaler.get_scale())
             self.scaler.step(self.optimizer)
             self.scaler.update()
             scale_after = float(self.scaler.get_scale())
-            step_skipped = has_nonfinite or (scale_after < scale_before)
-        elif has_nonfinite:
-            step_skipped = True
+            step_skipped = scale_after < scale_before
         else:
             self.optimizer.step()
 
         self.optimizer.zero_grad(set_to_none=True)
         if not step_skipped:
             self.ema.update(self.model)
-        self.global_step += 1
+            self.global_step += 1
+        else:
+            self.skipped_steps += 1
         return {
             "grad_norms": grad_norms,
             "clipped": clipped,
             "nan_skipped": int(step_skipped),
+            "step_skipped": bool(step_skipped),
         }
 
     def _emit_step_telemetry(
@@ -445,7 +552,7 @@ class DiezaTrainer:
         *,
         epoch: int,
         win_steps: int,
-        win_micro: int,
+        win_samples: int,
         win_loss_total: float,
         win_weighted: dict[str, float],
         win_grad_sum: dict[str, float],
@@ -457,7 +564,7 @@ class DiezaTrainer:
         if win_steps <= 0:
             return
         w_denom = sum(win_weighted.values())
-        if w_denom > 0.0:
+        if math.isfinite(w_denom) and w_denom > 0.0:
             loss_share = {k: round(v / w_denom, 4) for k, v in win_weighted.items()}
         else:
             loss_share = {k: 0.0 for k in win_weighted}
@@ -465,12 +572,19 @@ class DiezaTrainer:
         total_sec = win_data_wait_sec + win_compute_sec
         data_wait_ratio = round(win_data_wait_sec / total_sec, 4) if total_sec > 0.0 else 0.0
         step_time_ms = round((total_sec / win_steps) * 1000.0, 2)
+        avg_loss = win_loss_total / max(1, win_samples)
+        hb_snap = self.heartbeat.snapshot()
         step_record = {
             "schema_version": LOG_SCHEMA_VERSION,
+            "run_id": self.run_id,
+            "attempt_id": int(self.attempt_id),
             "epoch": int(epoch),
             "global_step": int(self.global_step),
+            "microbatch_step": int(self.microbatch_step),
+            "skipped_steps": int(self.skipped_steps),
+            "last_synced_ckpt_step": hb_snap.get("last_synced_ckpt_step"),
             "lr": float(self.optimizer.param_groups[0]["lr"]),
-            "loss": round(win_loss_total / max(1, win_micro), 6),
+            "loss": round(avg_loss, 6) if math.isfinite(avg_loss) else avg_loss,
             "loss_share": loss_share,
             "grad_norm": grad_avg,
             "grad_clip_rate": round(win_clipped / win_steps, 4),
@@ -485,14 +599,28 @@ class DiezaTrainer:
     def train_epoch(self, epoch: int, max_steps: int | None = None) -> dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
+        self._nonfinite_abort = False
+
+        self.heartbeat.update(
+            state="train",
+            epoch=epoch,
+            global_step=self.global_step,
+            microbatch_step=self.microbatch_step,
+        )
 
         running = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
         num_batches = 0
+        total_samples = 0
+        finite_samples = 0
         pending_accum = 0
+        accum_has_nonfinite = False
+        accum_had_scaled_backward = False
+        consec_nan_steps = 0
 
-        # Intra-epoch telemetry window (flushed every self.step_log_every optimizer steps)
+        # Intra-epoch telemetry window (flushed every self.step_log_every optimizer attempts)
         win_steps = 0
-        win_micro = 0
+        win_samples = 0
+        win_finite_samples = 0
         win_loss_total = 0.0
         win_weighted = {"omr": 0.0, "ds": 0.0, "geom": 0.0, "text": 0.0}
         win_grad_sum: dict[str, float] = {}
@@ -505,10 +633,11 @@ class DiezaTrainer:
         text_w = float(getattr(self.criterion, "text_loss_weight", 0.0))
 
         def _reset_window() -> None:
-            nonlocal win_steps, win_micro, win_loss_total, win_clipped, win_nan_skipped
+            nonlocal win_steps, win_samples, win_finite_samples, win_loss_total, win_clipped, win_nan_skipped
             nonlocal win_data_wait_sec, win_compute_sec
             win_steps = 0
-            win_micro = 0
+            win_samples = 0
+            win_finite_samples = 0
             win_loss_total = 0.0
             for key in win_weighted:
                 win_weighted[key] = 0.0
@@ -526,6 +655,46 @@ class DiezaTrainer:
             win_nan_skipped += int(opt_info["nan_skipped"])
             for g_key, g_val in opt_info["grad_norms"].items():
                 win_grad_sum[g_key] = win_grad_sum.get(g_key, 0.0) + float(g_val)
+
+        def _trigger_nan_abort() -> None:
+            self._nonfinite_abort = True
+            if win_steps > 0:
+                self._emit_step_telemetry(
+                    epoch=epoch,
+                    win_steps=win_steps,
+                    win_samples=win_finite_samples if win_finite_samples > 0 else win_samples,
+                    win_loss_total=win_loss_total,
+                    win_weighted=win_weighted,
+                    win_grad_sum=win_grad_sum,
+                    win_clipped=win_clipped,
+                    win_nan_skipped=win_nan_skipped,
+                    win_data_wait_sec=win_data_wait_sec,
+                    win_compute_sec=win_compute_sec,
+                )
+                _reset_window()
+            self.metrics_logger.notify_event(
+                "nonfinite_abort",
+                (
+                    f"Aborting training at epoch {epoch + 1} after "
+                    f"{consec_nan_steps} consecutive skipped NaN/Inf optimizer steps"
+                ),
+                {
+                    "epoch": int(epoch),
+                    "global_step": int(self.global_step),
+                    "microbatch_step": int(self.microbatch_step),
+                    "skipped_steps": int(self.skipped_steps),
+                    "consec_nan_steps": int(consec_nan_steps),
+                    "max_consecutive_nan_steps": int(self.max_consecutive_nan_steps),
+                    "attempt_id": int(self.attempt_id),
+                },
+            )
+            self.heartbeat.update(
+                state="aborted",
+                epoch=epoch,
+                global_step=self.global_step,
+                microbatch_step=self.microbatch_step,
+                force_write=True,
+            )
 
         try:
             total_steps = len(self.train_loader)
@@ -554,6 +723,7 @@ class DiezaTrainer:
 
             batch = _move_batch_to_device(raw_batch, self.device)
             batch = self._prepare_train_text_batch(batch)
+            batch_size = max(1, int(_extract_images(batch).shape[0]))
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=self.amp_dtype,
@@ -563,44 +733,67 @@ class DiezaTrainer:
                 loss_dict = self.criterion(outputs, batch)
                 scaled_loss = loss_dict["loss"] / self.grad_accum
 
-            if self.use_scaler:
-                self.scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            pending_accum += 1
-            num_batches += 1
-            step_idx += 1
-
             l_total = float(loss_dict["loss"].detach().item())
             l_omr = float(loss_dict["loss_omr"].detach().item())
             l_ds = float(loss_dict["loss_ds"].detach().item())
             l_geom = float(loss_dict["loss_geom"].detach().item())
             l_text = float(loss_dict["loss_text"].detach().item())
 
-            running["loss"] += l_total
-            running["loss_omr"] += l_omr
-            running["loss_ds"] += l_ds
-            running["loss_geom"] += l_geom
-            running["loss_text"] += l_text
+            if math.isfinite(l_total):
+                if self.use_scaler:
+                    self.scaler.scale(scaled_loss).backward()
+                    accum_had_scaled_backward = True
+                else:
+                    scaled_loss.backward()
+            else:
+                accum_has_nonfinite = True
 
-            win_micro += 1
-            win_loss_total += l_total
-            win_weighted["omr"] += l_omr
-            win_weighted["ds"] += l_ds
-            win_weighted["geom"] += geom_w * l_geom
-            win_weighted["text"] += text_w * l_text
+            pending_accum += 1
+            num_batches += 1
+            total_samples += batch_size
+            self.microbatch_step += 1
+            step_idx += 1
+
+            win_samples += batch_size
+            if math.isfinite(l_total):
+                finite_samples += batch_size
+                running["loss"] += l_total * batch_size
+                running["loss_omr"] += (l_omr if math.isfinite(l_omr) else 0.0) * batch_size
+                running["loss_ds"] += (l_ds if math.isfinite(l_ds) else 0.0) * batch_size
+                running["loss_geom"] += (l_geom if math.isfinite(l_geom) else 0.0) * batch_size
+                running["loss_text"] += (l_text if math.isfinite(l_text) else 0.0) * batch_size
+
+                win_finite_samples += batch_size
+                win_loss_total += l_total * batch_size
+                win_weighted["omr"] += (l_omr if math.isfinite(l_omr) else 0.0) * batch_size
+                win_weighted["ds"] += (l_ds if math.isfinite(l_ds) else 0.0) * batch_size
+                win_weighted["geom"] += geom_w * (l_geom if math.isfinite(l_geom) else 0.0) * batch_size
+                win_weighted["text"] += text_w * (l_text if math.isfinite(l_text) else 0.0) * batch_size
 
             if pending_accum >= self.grad_accum:
-                opt_info = self._optimizer_step()
+                opt_info = self._optimizer_step(
+                    force_skip=accum_has_nonfinite,
+                    has_scaled_backward=accum_had_scaled_backward,
+                )
                 pending_accum = 0
+                accum_has_nonfinite = False
+                accum_had_scaled_backward = False
                 win_compute_sec += time.perf_counter() - t_comp0
                 _record_opt_step(opt_info)
-                if self.global_step % self.step_log_every == 0:
+
+                if opt_info["step_skipped"]:
+                    consec_nan_steps += 1
+                else:
+                    consec_nan_steps = 0
+
+                if (
+                    (self.global_step + self.skipped_steps) % self.step_log_every == 0
+                    and win_steps > 0
+                ):
                     self._emit_step_telemetry(
                         epoch=epoch,
                         win_steps=win_steps,
-                        win_micro=win_micro,
+                        win_samples=win_finite_samples if win_finite_samples > 0 else win_samples,
                         win_loss_total=win_loss_total,
                         win_weighted=win_weighted,
                         win_grad_sum=win_grad_sum,
@@ -610,8 +803,25 @@ class DiezaTrainer:
                         win_compute_sec=win_compute_sec,
                     )
                     _reset_window()
+
                 if (
-                    self.mid_epoch_ckpt_every > 0
+                    self.max_consecutive_nan_steps > 0
+                    and consec_nan_steps >= self.max_consecutive_nan_steps
+                ):
+                    _trigger_nan_abort()
+                    break
+
+                self.heartbeat.update(
+                    state="train",
+                    epoch=epoch,
+                    global_step=self.global_step,
+                    microbatch_step=self.microbatch_step,
+                )
+
+                if (
+                    not opt_info["step_skipped"]
+                    and self.mid_epoch_ckpt_every > 0
+                    and self.global_step > 0
                     and self.global_step % self.mid_epoch_ckpt_every == 0
                 ):
                     self.metrics_logger.flush()
@@ -621,12 +831,30 @@ class DiezaTrainer:
                         metrics={"mid_epoch": epoch, "global_step": self.global_step},
                     )
                     if self.checkpoint_callback is not None:
+                        self.heartbeat.update(
+                            state="sync_checkpoint",
+                            epoch=epoch,
+                            global_step=self.global_step,
+                            microbatch_step=self.microbatch_step,
+                        )
                         self.checkpoint_callback(ckpt_path, False, epoch - 1, {"mid_epoch": epoch})
+                        self.heartbeat.update(
+                            state="train",
+                            epoch=epoch,
+                            global_step=self.global_step,
+                            microbatch_step=self.microbatch_step,
+                        )
             else:
                 win_compute_sec += time.perf_counter() - t_comp0
+                self.heartbeat.update(
+                    state="train",
+                    epoch=epoch,
+                    global_step=self.global_step,
+                    microbatch_step=self.microbatch_step,
+                )
 
             if num_batches % log_every == 0 or (total_steps > 0 and num_batches == total_steps):
-                avg_loss = running["loss"] / num_batches
+                avg_loss = running["loss"] / finite_samples if finite_samples > 0 else float("nan")
                 step_label = f"{num_batches}/{total_steps}" if total_steps > 0 else str(num_batches)
                 print(
                     f"  [epoch {epoch + 1:03d} | step {step_label}] "
@@ -634,17 +862,29 @@ class DiezaTrainer:
                     flush=True,
                 )
 
-        if pending_accum > 0:
+        if pending_accum > 0 and not self._nonfinite_abort:
             t_tail = time.perf_counter()
-            opt_info = self._optimizer_step()
+            opt_info = self._optimizer_step(
+                force_skip=accum_has_nonfinite,
+                has_scaled_backward=accum_had_scaled_backward,
+            )
             win_compute_sec += time.perf_counter() - t_tail
             _record_opt_step(opt_info)
+            if opt_info["step_skipped"]:
+                consec_nan_steps += 1
+            else:
+                consec_nan_steps = 0
+            if (
+                self.max_consecutive_nan_steps > 0
+                and consec_nan_steps >= self.max_consecutive_nan_steps
+            ):
+                _trigger_nan_abort()
 
         if win_steps > 0:
             self._emit_step_telemetry(
                 epoch=epoch,
                 win_steps=win_steps,
-                win_micro=win_micro,
+                win_samples=win_finite_samples if win_finite_samples > 0 else win_samples,
                 win_loss_total=win_loss_total,
                 win_weighted=win_weighted,
                 win_grad_sum=win_grad_sum,
@@ -654,8 +894,11 @@ class DiezaTrainer:
                 win_compute_sec=win_compute_sec,
             )
 
-        denom = max(1, num_batches)
-        return {f"train_{k}": v / denom for k, v in running.items()}
+        if finite_samples > 0:
+            return {f"train_{k}": v / finite_samples for k, v in running.items()}
+        if num_batches > 0:
+            return {f"train_{k}": float("nan") for k in running}
+        return {f"train_{k}": 0.0 for k in running}
 
     @torch.no_grad()
     def validate(
@@ -663,10 +906,18 @@ class DiezaTrainer:
         max_steps: int | None = None,
         *,
         eval_module: nn.Module | None = None,
+        epoch: int | None = None,
     ) -> dict[str, Any]:
         eval_model = eval_module if eval_module is not None else self.ema.module
         was_training = bool(eval_model.training)
         eval_model.eval()
+
+        self.heartbeat.update(
+            state="validate",
+            epoch=epoch,
+            global_step=self.global_step,
+            microbatch_step=self.microbatch_step,
+        )
 
         iou_acc = IoUAccumulator(
             num_classes=self.num_classes,
@@ -678,7 +929,7 @@ class DiezaTrainer:
         stratum_counts: dict[str, int] = {}
         geom_acc = GeometryAccumulator()
         val_losses = {"loss": 0.0, "loss_omr": 0.0, "loss_ds": 0.0, "loss_geom": 0.0, "loss_text": 0.0}
-        num_batches = 0
+        total_samples = 0
 
         pred_texts: list[str] = []
         gt_texts: list[str] = []
@@ -691,6 +942,7 @@ class DiezaTrainer:
                     break
 
                 batch = _move_batch_to_device(raw_batch, self.device)
+                batch_size = max(1, int(_extract_images(batch).shape[0]))
                 boxes = _extract_boxes(batch)
                 with torch.amp.autocast(
                     device_type=self.device.type,
@@ -744,8 +996,8 @@ class DiezaTrainer:
                     loss_dict = self.criterion(outputs, batch)
 
                 for k in val_losses:
-                    val_losses[k] += float(loss_dict[k].detach().item())
-                num_batches += 1
+                    val_losses[k] += float(loss_dict[k].detach().item()) * batch_size
+                total_samples += batch_size
 
                 logits = outputs["logits"]
                 masks = _extract_mask(batch)
@@ -804,6 +1056,13 @@ class DiezaTrainer:
                         n_cmp = min(len(decoded), len(batch_texts))
                         pred_texts.extend(decoded[:n_cmp])
                         gt_texts.extend(batch_texts[:n_cmp])
+
+                self.heartbeat.update(
+                    state="validate",
+                    epoch=epoch,
+                    global_step=self.global_step,
+                    microbatch_step=self.microbatch_step,
+                )
         finally:
             if was_training:
                 eval_model.train()
@@ -833,6 +1092,8 @@ class DiezaTrainer:
         ctc_blank_ratio: float | None = (
             float(ctc_blank_steps / ctc_total_steps) if ctc_total_steps > 0 else None
         )
+        ctc_empty_pred_ratio: float | None = None
+        ctc_pred_gt_len_ratio: float | None = None
         diacritic_acc: float | None = None
         ocr_errors_top20: list[dict[str, Any]] | None = None
         ocr_raw: dict[str, int] | None = None
@@ -851,6 +1112,22 @@ class DiezaTrainer:
                 if diacritic_stats["diacritic_acc"] is not None
                 else None
             )
+            empty_stats = compute_ctc_empty_pred_ratio(
+                pred_texts,
+                gt_texts,
+                return_counts=True,
+            )
+            assert isinstance(empty_stats, dict)
+            ctc_empty_pred_ratio = (
+                float(empty_stats["empty_pred_ratio"])
+                if empty_stats["empty_pred_ratio"] is not None
+                else None
+            )
+            ctc_pred_gt_len_ratio = (
+                float(empty_stats["pred_gt_len_ratio"])
+                if empty_stats["pred_gt_len_ratio"] is not None
+                else None
+            )
             ocr_errors_top20 = collect_worst_ocr_examples(pred_texts, gt_texts, top_k=20)
             ocr_raw = {
                 "char_edits": int(ocr_metrics["char_edits"]),
@@ -860,6 +1137,10 @@ class DiezaTrainer:
                 "num_boxes": len(gt_texts),
                 "diacritic_hits": int(diacritic_stats["diacritic_hits"]),
                 "diacritic_total": int(diacritic_stats["diacritic_total"]),
+                "empty_preds": int(empty_stats["empty_preds"]),
+                "nonempty_gt_count": int(empty_stats["nonempty_gt_count"]),
+                "pred_char_sum": int(empty_stats["pred_char_sum"]),
+                "gt_char_sum": int(empty_stats["gt_char_sum"]),
             }
 
         if ctc_total_steps > 0:
@@ -869,7 +1150,7 @@ class DiezaTrainer:
             ocr_raw["total_steps"] = int(ctc_total_steps)
 
         score = composite_checkpoint_score(miou_rare, cer)
-        denom = max(1, num_batches)
+        denom = max(1, total_samples)
         geom_summary = geom_acc.compute() if geom_acc.has_samples else {}
         raw_stats = {
             "per_class": iou_acc.compute_raw_counts(),
@@ -898,6 +1179,8 @@ class DiezaTrainer:
             "cer": cer,
             "wer": wer,
             "ctc_blank_ratio": ctc_blank_ratio,
+            "ctc_empty_pred_ratio": ctc_empty_pred_ratio,
+            "ctc_pred_gt_len_ratio": ctc_pred_gt_len_ratio,
             "diacritic_acc": diacritic_acc,
             "ocr_errors_top20": ocr_errors_top20,
             "score": score,
@@ -910,6 +1193,9 @@ class DiezaTrainer:
         payload = {
             "epoch": int(epoch),
             "global_step": int(self.global_step),
+            "microbatch_step": int(self.microbatch_step),
+            "skipped_steps": int(self.skipped_steps),
+            "attempt_id": int(self.attempt_id),
             "best_score": float(self.best_score),
             "cum_train_sec": float(self._cum_train_sec),
             "model": self.model.state_dict(),
@@ -946,10 +1232,37 @@ class DiezaTrainer:
 
         self.start_epoch = int(ckpt.get("epoch", -1)) + 1
         self.global_step = int(ckpt.get("global_step", 0))
+        self.microbatch_step = int(ckpt.get("microbatch_step", 0))
+        self.skipped_steps = int(ckpt.get("skipped_steps", 0))
         self.best_score = float(ckpt.get("best_score", float("-inf")))
         self._cum_train_sec = float(ckpt.get("cum_train_sec", 0.0))
         self._init_mode = "resume"
         self._init_source_path = str(p)
+
+        ckpt_attempt = ckpt.get("attempt_id")
+        if ckpt_attempt is not None:
+            try:
+                ckpt_attempt_int = int(ckpt_attempt)
+            except (TypeError, ValueError):
+                ckpt_attempt_int = 0
+            if ckpt_attempt_int >= self.attempt_id:
+                self.attempt_id = ckpt_attempt_int + 1
+                self.metrics_logger.attempt_id = self.attempt_id
+                self.heartbeat = HeartbeatTracker(
+                    self.out_dir,
+                    run_id=self.run_id,
+                    attempt_id=self.attempt_id,
+                    min_write_interval_sec=self.heartbeat.min_write_interval_sec,
+                    initial_state="resume",
+                    write_on_init=False,
+                )
+        self.heartbeat.update(
+            state="resume",
+            epoch=self.start_epoch,
+            global_step=self.global_step,
+            microbatch_step=self.microbatch_step,
+            force_write=True,
+        )
         return ckpt
 
     def load_pretrained_weights(
@@ -1039,6 +1352,8 @@ class DiezaTrainer:
         self.ema = ModelEMA(self.model, decay=self.ema.decay, device=self.device)
         self.start_epoch = 0
         self.global_step = 0
+        self.microbatch_step = 0
+        self.skipped_steps = 0
         self.best_score = float("-inf")
         self._cum_train_sec = 0.0
 
@@ -1066,6 +1381,8 @@ class DiezaTrainer:
         precision_label = str(self.amp_dtype).replace("torch.", "") if self.use_amp else "float32"
         existing = self.metrics_logger.load_existing_manifest()
         extra_meta = dict(self.manifest_meta)
+        extra_meta["run_id"] = self.run_id
+        extra_meta["attempt_id"] = int(self.attempt_id)
         extra_meta.setdefault(
             "num_params",
             int(sum(p.numel() for p in self.model.parameters())),
@@ -1087,6 +1404,13 @@ class DiezaTrainer:
             extra_meta=extra_meta,
             existing_manifest=existing,
         )
+        hb_snap = self.heartbeat.snapshot()
+        manifest["attempt_id"] = int(self.attempt_id)
+        manifest["global_step"] = int(self.global_step)
+        manifest["microbatch_step"] = int(self.microbatch_step)
+        manifest["skipped_steps"] = int(self.skipped_steps)
+        manifest["last_synced_ckpt_step"] = hb_snap.get("last_synced_ckpt_step")
+        self._manifest = manifest
         self.metrics_logger.log_manifest(manifest)
         self.metrics_logger.flush()
         return manifest
@@ -1118,7 +1442,12 @@ class DiezaTrainer:
                 pass
 
         stop_notified = False
+        self._nonfinite_abort = False
+        aborted_nonfinite = False
+        consec_nonfinite_epochs = 0
+        epochs_completed_this_attempt = 0
         last_epoch = self.start_epoch
+
         for epoch in range(self.start_epoch, total_epochs):
             last_epoch = epoch
             if self._stop_requested:
@@ -1126,7 +1455,11 @@ class DiezaTrainer:
                     self.metrics_logger.notify_event(
                         "sigterm",
                         "Training interrupted by stop signal (SIGTERM/SIGINT)",
-                        {"epoch": epoch, "global_step": self.global_step},
+                        {
+                            "epoch": epoch,
+                            "global_step": self.global_step,
+                            "attempt_id": int(self.attempt_id),
+                        },
                     )
                     stop_notified = True
                 break
@@ -1139,34 +1472,134 @@ class DiezaTrainer:
             lr_now = float(self.optimizer.param_groups[0]["lr"])
 
             train_metrics = self.train_epoch(epoch, max_steps=max_train_steps)
+            if self._nonfinite_abort:
+                # Repeated consecutive NaN/Inf steps inside train_epoch: abort cleanly without touching checkpoints
+                aborted_nonfinite = True
+                elapsed = time.perf_counter() - t0
+                self._cum_train_sec += elapsed
+                gpu_hours_cum = round(self._cum_train_sec / 3600.0, 6)
+                hb_snap = self.heartbeat.snapshot()
+                abort_record: dict[str, Any] = {
+                    "epoch": epoch,
+                    "attempt_id": int(self.attempt_id),
+                    "global_step": self.global_step,
+                    "microbatch_step": self.microbatch_step,
+                    "skipped_steps": self.skipped_steps,
+                    "last_synced_ckpt_step": hb_snap.get("last_synced_ckpt_step"),
+                    "lr": lr_now,
+                    "elapsed_sec": round(elapsed, 3),
+                    "gpu_hours_cum": gpu_hours_cum,
+                    **train_metrics,
+                    "val_loss": None,
+                    "score": None,
+                    "nonfinite_aborted": True,
+                }
+                self.history.append(abort_record)
+                abort_epoch_record: dict[str, Any] = {
+                    "schema_version": LOG_SCHEMA_VERSION,
+                    "metric_schema_version": METRIC_SCHEMA_VERSION,
+                    "run_id": self.run_id,
+                    "attempt_id": int(self.attempt_id),
+                    "epoch": int(epoch),
+                    "global_step": int(self.global_step),
+                    "microbatch_step": int(self.microbatch_step),
+                    "skipped_steps": int(self.skipped_steps),
+                    "last_synced_ckpt_step": hb_snap.get("last_synced_ckpt_step"),
+                    "lr": lr_now,
+                    "elapsed_sec": round(elapsed, 3),
+                    "gpu_hours_cum": gpu_hours_cum,
+                    "nonfinite_aborted": True,
+                    "train": {
+                        "loss": train_metrics["train_loss"],
+                        "loss_omr": train_metrics["train_loss_omr"],
+                        "loss_ds": train_metrics["train_loss_ds"],
+                        "loss_geom": train_metrics["train_loss_geom"],
+                        "loss_text": train_metrics["train_loss_text"],
+                    },
+                    "val": {"loss": None, "score": None},
+                    "anchor": {},
+                    "phase_metrics": {},
+                    "class_ious": {},
+                    "raw_stats": {},
+                    "ocr_errors_top20": None,
+                    "canary": None,
+                    "forecast": None,
+                }
+                self.epoch_records.append(abort_epoch_record)
+                if phase_cfg is not None:
+                    fc_abort = evaluate_run_forecast(
+                        self.epoch_records,
+                        phase_cfg,
+                        thresholds=thr_cfg,
+                        total_epochs=total_epochs,
+                        is_transfer=(self._init_mode == "init_from"),
+                        include_curves=False,
+                    )
+                    abort_epoch_record["forecast"] = fc_abort
+                    if fc_abort is not None:
+                        abort_record["forecast_status"] = fc_abort["status"]
+                self.metrics_logger.log_epoch(abort_epoch_record)
+                self.metrics_logger.flush()
+                with history_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(abort_record, ensure_ascii=False) + "\n")
+                print(
+                    f"[epoch {epoch + 1:03d}/{total_epochs:03d}] ABORTED due to repeated NaN/Inf steps; "
+                    f"preserving last known good checkpoints.",
+                    flush=True,
+                )
+                break
+
             if self._stop_requested:
                 if not stop_notified:
                     self.metrics_logger.notify_event(
                         "sigterm",
                         "Training interrupted by stop signal (SIGTERM/SIGINT)",
-                        {"epoch": epoch, "global_step": self.global_step},
+                        {
+                            "epoch": epoch,
+                            "global_step": self.global_step,
+                            "attempt_id": int(self.attempt_id),
+                        },
                     )
                     stop_notified = True
                 # Emergency checkpoint on SIGTERM mid-epoch: save epoch-1 so next resume doesn't skip this epoch
                 self.metrics_logger.flush()
-                last_path = self.save_checkpoint(
-                    self.out_dir / "last.pt",
-                    epoch=epoch - 1,
-                    metrics={"interrupted_epoch": epoch, "global_step": self.global_step},
-                )
-                if self.checkpoint_callback is not None:
-                    self.checkpoint_callback(last_path, False, epoch - 1, {"interrupted": True})
+                if math.isfinite(float(train_metrics["train_loss"])):
+                    last_path = self.save_checkpoint(
+                        self.out_dir / "last.pt",
+                        epoch=epoch - 1,
+                        metrics={"interrupted_epoch": epoch, "global_step": self.global_step},
+                    )
+                    if self.checkpoint_callback is not None:
+                        self.heartbeat.update(
+                            state="sync_checkpoint",
+                            epoch=epoch,
+                            global_step=self.global_step,
+                            microbatch_step=self.microbatch_step,
+                        )
+                        self.checkpoint_callback(last_path, False, epoch - 1, {"interrupted": True})
                 break
 
-            val_metrics = self.validate(max_steps=max_val_steps)
+            val_metrics = self.validate(max_steps=max_val_steps, epoch=epoch)
             raw_score: float | None = None
             ema_vs_raw_gap: float | None = None
             if self.raw_val_every > 0 and ((epoch + 1) % self.raw_val_every == 0):
-                raw_val = self.validate(max_steps=max_val_steps, eval_module=self.model)
+                raw_val = self.validate(max_steps=max_val_steps, eval_module=self.model, epoch=epoch)
                 raw_score = float(raw_val["score"])
                 ema_vs_raw_gap = round(float(val_metrics["score"]) - raw_score, 6)
 
-            self.scheduler.step()
+            train_loss_val = float(train_metrics["train_loss"])
+            val_loss_val = float(val_metrics["val_loss"])
+            has_nonfinite_loss = not (math.isfinite(train_loss_val) and math.isfinite(val_loss_val))
+            should_abort_epoch = False
+            if has_nonfinite_loss:
+                consec_nonfinite_epochs += 1
+                should_abort_epoch = bool(
+                    self.max_consecutive_nonfinite_epochs > 0
+                    and consec_nonfinite_epochs >= self.max_consecutive_nonfinite_epochs
+                )
+            else:
+                consec_nonfinite_epochs = 0
+                self.scheduler.step()
 
             elapsed = time.perf_counter() - t0
             self._cum_train_sec += elapsed
@@ -1176,13 +1609,30 @@ class DiezaTrainer:
             geom_present = {k: val_metrics[k] for k in geom_keys if k in val_metrics}
 
             canary_info: dict[str, Any] | None = None
-            if self.canary_callback is not None and ((epoch + 1) % self.visual_every == 0):
+            if (
+                not has_nonfinite_loss
+                and self.canary_callback is not None
+                and ((epoch + 1) % self.visual_every == 0)
+            ):
+                self.heartbeat.update(
+                    state="canary",
+                    epoch=epoch,
+                    global_step=self.global_step,
+                    microbatch_step=self.microbatch_step,
+                )
                 canary_info = self.canary_callback(self.ema.module, epoch, self.out_dir, val_metrics)
+
+            hb_snap = self.heartbeat.snapshot()
+            last_synced_ckpt_step = hb_snap.get("last_synced_ckpt_step")
 
             # Backward-compatible flat record for history.jsonl
             record: dict[str, Any] = {
                 "epoch": epoch,
+                "attempt_id": int(self.attempt_id),
                 "global_step": self.global_step,
+                "microbatch_step": self.microbatch_step,
+                "skipped_steps": self.skipped_steps,
+                "last_synced_ckpt_step": last_synced_ckpt_step,
                 "lr": lr_now,
                 "elapsed_sec": round(elapsed, 3),
                 "gpu_hours_cum": gpu_hours_cum,
@@ -1201,6 +1651,8 @@ class DiezaTrainer:
                 "cer": val_metrics["cer"],
                 "wer": val_metrics["wer"],
                 "ctc_blank_ratio": val_metrics["ctc_blank_ratio"],
+                "ctc_empty_pred_ratio": val_metrics["ctc_empty_pred_ratio"],
+                "ctc_pred_gt_len_ratio": val_metrics["ctc_pred_gt_len_ratio"],
                 "diacritic_acc": val_metrics["diacritic_acc"],
                 "score": val_metrics["score"],
                 "raw_score": raw_score,
@@ -1209,14 +1661,21 @@ class DiezaTrainer:
             }
             if canary_info:
                 record["canary"] = canary_info
+            if should_abort_epoch:
+                record["nonfinite_aborted"] = True
             self.history.append(record)
 
             # Canonical structured epoch record for epochs.jsonl & TensorBoardSink (docs/MONITORING.md §3.4)
             epoch_record: dict[str, Any] = {
                 "schema_version": LOG_SCHEMA_VERSION,
                 "metric_schema_version": METRIC_SCHEMA_VERSION,
+                "run_id": self.run_id,
+                "attempt_id": int(self.attempt_id),
                 "epoch": int(epoch),
                 "global_step": int(self.global_step),
+                "microbatch_step": int(self.microbatch_step),
+                "skipped_steps": int(self.skipped_steps),
+                "last_synced_ckpt_step": last_synced_ckpt_step,
                 "lr": lr_now,
                 "elapsed_sec": round(elapsed, 3),
                 "gpu_hours_cum": gpu_hours_cum,
@@ -1251,6 +1710,8 @@ class DiezaTrainer:
                     "oracle_wer": val_metrics["wer"],
                     "diacritic_acc": val_metrics["diacritic_acc"],
                     "ctc_blank_ratio": val_metrics["ctc_blank_ratio"],
+                    "ctc_empty_pred_ratio": val_metrics["ctc_empty_pred_ratio"],
+                    "ctc_pred_gt_len_ratio": val_metrics["ctc_pred_gt_len_ratio"],
                     **geom_present,
                 },
                 "class_ious": val_metrics["class_ious"],
@@ -1258,6 +1719,8 @@ class DiezaTrainer:
                 "ocr_errors_top20": val_metrics["ocr_errors_top20"],
                 "canary": canary_info,
             }
+            if should_abort_epoch:
+                epoch_record["nonfinite_aborted"] = True
             self.epoch_records.append(epoch_record)
             forecast_info: dict[str, Any] | None = None
             if phase_cfg is not None:
@@ -1275,7 +1738,57 @@ class DiezaTrainer:
             self.metrics_logger.log_epoch(epoch_record)
             self.metrics_logger.flush()
 
-            is_best = val_metrics["score"] >= self.best_score
+            with history_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+            if has_nonfinite_loss:
+                # Never overwrite last.pt or best.pt when train/val loss is non-finite (Point #7)
+                if should_abort_epoch:
+                    aborted_nonfinite = True
+                    self.metrics_logger.notify_event(
+                        "nonfinite_abort",
+                        (
+                            f"Aborting training at epoch {epoch + 1} after "
+                            f"{consec_nonfinite_epochs} consecutive non-finite epoch(s) "
+                            f"(train_loss={train_loss_val}, val_loss={val_loss_val})"
+                        ),
+                        {
+                            "epoch": int(epoch),
+                            "global_step": int(self.global_step),
+                            "microbatch_step": int(self.microbatch_step),
+                            "skipped_steps": int(self.skipped_steps),
+                            "consec_nonfinite_epochs": int(consec_nonfinite_epochs),
+                            "max_consecutive_nonfinite_epochs": int(
+                                self.max_consecutive_nonfinite_epochs
+                            ),
+                            "train_loss": train_loss_val,
+                            "val_loss": val_loss_val,
+                            "attempt_id": int(self.attempt_id),
+                        },
+                    )
+                    self.heartbeat.update(
+                        state="aborted",
+                        epoch=epoch,
+                        global_step=self.global_step,
+                        microbatch_step=self.microbatch_step,
+                        force_write=True,
+                    )
+                    print(
+                        f"[epoch {epoch + 1:03d}/{total_epochs:03d}] ABORTED due to non-finite loss "
+                        f"(train_loss={train_loss_val}, val_loss={val_loss_val}); "
+                        f"preserving last known good checkpoints.",
+                        flush=True,
+                    )
+                    break
+                print(
+                    f"[epoch {epoch + 1:03d}/{total_epochs:03d}] WARNING: non-finite loss "
+                    f"(train_loss={train_loss_val}, val_loss={val_loss_val}); "
+                    f"skipping checkpoint save to protect last known good weights.",
+                    flush=True,
+                )
+                continue
+
+            is_best = math.isfinite(float(val_metrics["score"])) and (val_metrics["score"] >= self.best_score)
             if is_best:
                 self.best_score = float(val_metrics["score"])
 
@@ -1286,11 +1799,16 @@ class DiezaTrainer:
                 shutil.copy2(last_path, best_tmp)
                 os.replace(best_tmp, best_path)
 
-            with history_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-
             if self.checkpoint_callback is not None:
+                self.heartbeat.update(
+                    state="sync_checkpoint",
+                    epoch=epoch,
+                    global_step=self.global_step,
+                    microbatch_step=self.microbatch_step,
+                )
                 self.checkpoint_callback(last_path, is_best, epoch, record)
+
+            epochs_completed_this_attempt += 1
 
             cer_part = f" cer={record['cer']:.4f}" if record["cer"] is not None else ""
             raw_part = f" ema_gap={ema_vs_raw_gap:+.4f}" if ema_vs_raw_gap is not None else ""
@@ -1312,23 +1830,49 @@ class DiezaTrainer:
             if self.visual_callback is not None and ((epoch + 1) % self.visual_every == 0):
                 self.visual_callback(self.ema.module, epoch, self.out_dir, val_metrics)
 
-        if self._stop_requested and not stop_notified:
+        if self._stop_requested and not stop_notified and not aborted_nonfinite:
             self.metrics_logger.notify_event(
                 "sigterm",
                 "Training interrupted by stop signal (SIGTERM/SIGINT)",
-                {"epoch": last_epoch, "global_step": self.global_step},
+                {
+                    "epoch": last_epoch,
+                    "global_step": self.global_step,
+                    "attempt_id": int(self.attempt_id),
+                },
             )
 
+        terminal_state = (
+            "aborted"
+            if aborted_nonfinite
+            else ("interrupted" if self._stop_requested else "finished")
+        )
+        self.heartbeat.update(
+            state=terminal_state,
+            epoch=last_epoch,
+            global_step=self.global_step,
+            microbatch_step=self.microbatch_step,
+            force_write=True,
+        )
+        self._update_manifest_counters()
         self.metrics_logger.flush()
+
+        total_completed_epochs = self.start_epoch + epochs_completed_this_attempt
         return {
             "best_score": self.best_score,
-            "epochs_completed": total_epochs,
+            "epochs_planned": total_epochs,
+            "epochs_completed": total_completed_epochs,
+            "epochs_completed_this_attempt": epochs_completed_this_attempt,
+            "attempt_id": int(self.attempt_id),
             "global_step": self.global_step,
+            "microbatch_step": self.microbatch_step,
+            "skipped_steps": self.skipped_steps,
             "interrupted": self._stop_requested,
+            "aborted_nonfinite": aborted_nonfinite,
             "history": self.history,
             "last_checkpoint": str(self.out_dir / "last.pt"),
             "best_checkpoint": str(self.out_dir / "best.pt"),
             "manifest_path": str(self.out_dir / "run_manifest.json"),
+            "heartbeat_path": str(self.heartbeat.heartbeat_path),
             "steps_log": str(self.out_dir / "steps.jsonl"),
             "epochs_log": str(self.out_dir / "epochs.jsonl"),
         }

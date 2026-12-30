@@ -16,11 +16,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import sys
 import tarfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
@@ -36,7 +37,7 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from dieza_unet_v7.constants import TARGET_INTERLINE, V7_CLASSES
-from dieza_unet_v7.data.dataset import write_webdataset_shard
+from dieza_unet_v7.data.dataset import write_webdataset_shard as _write_webdataset_shard_raw
 from dieza_unet_v7.data.masks import encode_multilabel_u32
 from dieza_unet_v7.data.pdmx_filter import curate_pdmx
 from dieza_unet_v7.data.svg_renderer import render_mxl_bytes_to_samples
@@ -47,6 +48,57 @@ from dieza_unet_v7.data.xml_cyrillic import (
 )
 
 CLASS_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
+_SPLITS: tuple[str, ...] = ("train", "val", "test")
+_KEY_PAGE_SUFFIX_RE = re.compile(r"^(.+)_p\d+$")
+
+
+def _ensure_sample_meta(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``sample`` ensuring ``score_id``/``page_idx``/``split`` live in ``meta``."""
+    out = dict(sample)
+    raw_meta = out.get("meta")
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    if "score_id" not in meta and out.get("score_id") is not None:
+        meta["score_id"] = str(out["score_id"])
+    if "page_idx" not in meta:
+        raw_top_page_idx = out.get("page_idx")
+        raw_meta_page = meta.get("page")
+        if isinstance(raw_top_page_idx, int) and not isinstance(raw_top_page_idx, bool):
+            meta["page_idx"] = int(raw_top_page_idx)
+        elif isinstance(raw_meta_page, int) and not isinstance(raw_meta_page, bool):
+            meta["page_idx"] = int(raw_meta_page)
+    if "split" not in meta and out.get("split") is not None:
+        meta["split"] = str(out["split"])
+    out["meta"] = meta
+    return out
+
+
+def write_webdataset_shard(
+    tar_path: str | pathlib.Path,
+    samples: Iterable[Mapping[str, Any]],
+) -> pathlib.Path:
+    """Atomically write a WebDataset ``.tar`` shard via ``<tar_path>.tmp`` + ``os.replace``.
+
+    Cleans up the temporary file on any exception so a mid-write crash never leaves a
+    corrupt ``.tar`` archive behind, and guarantees self-describing metadata fields
+    (``score_id``, ``page_idx``, ``split`` when available) are stored in ``.meta.json``.
+    """
+    dst = pathlib.Path(tar_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.with_name(f"{dst.name}.tmp")
+    prepared = [_ensure_sample_meta(sample) for sample in samples]
+    try:
+        _write_webdataset_shard_raw(tmp_path, prepared)
+        with tmp_path.open("r+b") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return dst
 
 _SYNTHETIC_LYRIC_SAMPLES: tuple[str, ...] = (
     "слё-зы",
@@ -633,33 +685,136 @@ def _load_manifest_dataframe(manifest_path: str | pathlib.Path) -> pd.DataFrame:
     return _normalize_pdmx_columns(df)
 
 
-def _scan_existing_shards(out_root: pathlib.Path) -> tuple[dict[str, int], dict[str, list[str]]]:
-    """Scan existing split/*.tar shards so resumed builds continue shard numbering cleanly."""
-    next_idx: dict[str, int] = {"train": 0, "val": 0, "test": 0}
-    existing: dict[str, list[str]] = {"train": [], "val": [], "test": []}
-    for sp in ("train", "val", "test"):
+def _extract_meta_member_key(member_name: str) -> str | None:
+    """Extract WebDataset sample key from a ``.meta.json`` or ``.json`` tar member."""
+    base = member_name.rsplit("/", 1)[-1]
+    if base.endswith(".meta.json"):
+        return base[: -len(".meta.json")]
+    if base.endswith(".json"):
+        return base[: -len(".json")]
+    return None
+
+
+def _infer_score_id(meta: Mapping[str, Any], sample_key: str) -> str | None:
+    raw = meta.get("score_id")
+    if raw is not None:
+        text = str(raw).strip()
+        if text:
+            return text
+    m = _KEY_PAGE_SUFFIX_RE.match(sample_key)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _append_jsonl_records(state_path: pathlib.Path, records: list[dict[str, Any]]) -> None:
+    """Durably append JSONL state records (newline-safe after partial writes + fsync)."""
+    if not records:
+        return
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    needs_leading_newline = False
+    if state_path.exists() and state_path.stat().st_size > 0:
+        with state_path.open("rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            needs_leading_newline = rf.read(1) != b"\n"
+    with state_path.open("a", encoding="utf-8") as sf:
+        if needs_leading_newline:
+            sf.write("\n")
+        for rec in records:
+            sf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        sf.flush()
+        os.fsync(sf.fileno())
+
+
+def _inspect_existing_shards(out_root: pathlib.Path) -> dict[str, Any]:
+    """Scan closed ``split-*.tar`` archives (ignoring ``*.tmp``) and inspect ``.json`` metadata."""
+    next_idx: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    shards_by_split: dict[str, list[str]] = {sp: [] for sp in _SPLITS}
+    score_keys_by_split: dict[str, dict[str, set[str]]] = {sp: {} for sp in _SPLITS}
+    score_last_shard_by_split: dict[str, dict[str, str]] = {sp: {} for sp in _SPLITS}
+    pages_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    corrupt_shards: list[str] = []
+
+    for sp in _SPLITS:
         sp_dir = out_root / sp
         if not sp_dir.is_dir():
             continue
-        tars = sorted(sp_dir.glob(f"{sp}-*.tar"))
-        max_num = -1
-        for tp in tars:
-            existing[sp].append(str(tp.relative_to(out_root)).replace("\\", "/"))
-            m = re.search(rf"{re.escape(sp)}-(\d+)\.tar$", tp.name)
+        shard_re = re.compile(rf"^{re.escape(sp)}-(\d+)\.tar$")
+        candidates: list[tuple[int, pathlib.Path]] = []
+        for entry in sp_dir.iterdir():
+            if not entry.is_file() or entry.name.endswith(".tmp"):
+                continue
+            m = shard_re.match(entry.name)
             if m:
-                max_num = max(max_num, int(m.group(1)))
+                candidates.append((int(m.group(1)), entry))
+        candidates.sort(key=lambda pair: pair[0])
+
+        max_num = -1
+        for num, tp in candidates:
+            max_num = max(max_num, num)
+            rel_path = str(tp.relative_to(out_root)).replace("\\", "/")
+            shard_entries: list[tuple[str, str | None]] = []
+            seen_in_shard: set[str] = set()
+            try:
+                with tarfile.open(tp, "r") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        key = _extract_meta_member_key(member.name)
+                        if key is None or key in seen_in_shard:
+                            continue
+                        fh = tf.extractfile(member)
+                        if fh is None:
+                            continue
+                        raw_bytes = fh.read()
+                        if len(raw_bytes) != member.size:
+                            raise tarfile.ReadError(
+                                f"Truncated member {member.name}: {len(raw_bytes)} != {member.size}"
+                            )
+                        try:
+                            meta = json.loads(raw_bytes.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            raise tarfile.ReadError(f"Corrupt JSON member {member.name}: {exc}") from exc
+                        if not isinstance(meta, dict):
+                            continue
+                        seen_in_shard.add(key)
+                        sid = _infer_score_id(meta, key)
+                        shard_entries.append((key, sid))
+            except (tarfile.TarError, OSError, EOFError):
+                corrupt_shards.append(rel_path)
+                continue
+
+            shards_by_split[sp].append(rel_path)
+            pages_by_split[sp] += len(shard_entries)
+            for key, sid in shard_entries:
+                if sid is not None:
+                    score_keys_by_split[sp].setdefault(sid, set()).add(key)
+                    score_last_shard_by_split[sp][sid] = rel_path
+
         next_idx[sp] = max_num + 1
-    return next_idx, existing
+
+    return {
+        "next_idx": next_idx,
+        "shards_by_split": shards_by_split,
+        "score_keys_by_split": score_keys_by_split,
+        "score_last_shard_by_split": score_last_shard_by_split,
+        "pages_by_split": pages_by_split,
+        "corrupt_shards": corrupt_shards,
+    }
 
 
-def _load_resume_state(state_path: pathlib.Path) -> tuple[set[str], dict[str, int], dict[str, int]]:
-    """Read completed score records from JSONL state log for resumable --build-shards (U-06)."""
-    done_ids: set[str] = set()
-    succeeded_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
-    pages_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+def _scan_existing_shards(out_root: pathlib.Path) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Scan existing closed split/*.tar shards so resumed builds continue shard numbering cleanly."""
+    inspected = _inspect_existing_shards(out_root)
+    return inspected["next_idx"], inspected["shards_by_split"]
+
+
+def _read_state_records(state_path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """Read JSONL state log, returning the latest valid record per ``score_id``."""
+    latest: dict[str, dict[str, Any]] = {}
     if not state_path.exists():
-        return done_ids, succeeded_by_split, pages_by_split
-    for line in state_path.read_text(encoding="utf-8").splitlines():
+        return latest
+    for line in state_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -667,16 +822,101 @@ def _load_resume_state(state_path: pathlib.Path) -> tuple[set[str], dict[str, in
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        sid = str(rec.get("score_id", ""))
+        if not isinstance(rec, dict):
+            continue
+        sid = str(rec.get("score_id", "")).strip()
+        if sid:
+            latest[sid] = rec
+    return latest
+
+
+def _load_resume_state(state_path: pathlib.Path) -> tuple[set[str], dict[str, int], dict[str, int]]:
+    """Read completed score records from JSONL state log for resumable --build-shards (U-06)."""
+    latest = _read_state_records(state_path)
+    done_ids: set[str] = set()
+    succeeded_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    pages_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    for sid, rec in latest.items():
         sp = str(rec.get("split", "train"))
         ok = bool(rec.get("ok", False))
         pages = int(rec.get("pages", 0))
-        if sid:
-            done_ids.add(sid)
+        done_ids.add(sid)
         if ok and sp in succeeded_by_split:
             succeeded_by_split[sp] += 1
             pages_by_split[sp] += pages
     return done_ids, succeeded_by_split, pages_by_split
+
+
+def _reconcile_resume_state(out_root: pathlib.Path, state_path: pathlib.Path) -> dict[str, Any]:
+    """Reconcile ``completed_scores.jsonl`` against closed ``split-*.tar`` shards on disk.
+
+    - Case A (crash between closing a shard ``.tar`` and appending to the state log):
+      scores already present in closed shards are treated as persisted and missing
+      ``ok=True`` state records are backfilled so resume never duplicates their pages.
+    - Case B (stale ``ok=True`` state record whose pages are missing or incomplete in
+      closed shards): NOT treated as persisted, allowing resume to re-render missing pages.
+    - Failed scores (``ok=False``) remain skipped on resume so malformed scores that crash
+      Verovio do not keep failing repeatedly.
+    """
+    disk = _inspect_existing_shards(out_root)
+    state_records = _read_state_records(state_path)
+
+    done_score_ids: set[str] = set()
+    resumed_succeeded: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    resumed_pages: dict[str, int] = dict(disk["pages_by_split"])
+    backfill_records: list[dict[str, Any]] = []
+    all_disk_score_ids: set[str] = set()
+    stale_state_records = 0
+
+    for sp in _SPLITS:
+        for sid, keys in sorted(disk["score_keys_by_split"][sp].items()):
+            all_disk_score_ids.add(sid)
+            disk_pages = len(keys)
+            rel_shard = disk["score_last_shard_by_split"][sp][sid]
+            rec = state_records.get(sid)
+            if rec is None or not bool(rec.get("ok", False)):
+                done_score_ids.add(sid)
+                resumed_succeeded[sp] += 1
+                backfill_records.append(
+                    {
+                        "score_id": sid,
+                        "split": sp,
+                        "ok": True,
+                        "pages": disk_pages,
+                        "shard": rel_shard,
+                        "reconciled": True,
+                    }
+                )
+            else:
+                expected_pages = int(rec.get("pages", 0))
+                if expected_pages > 0 and disk_pages < expected_pages:
+                    stale_state_records += 1
+                else:
+                    done_score_ids.add(sid)
+                    resumed_succeeded[sp] += 1
+
+    for sid, rec in state_records.items():
+        if sid in all_disk_score_ids:
+            continue
+        if not bool(rec.get("ok", False)):
+            done_score_ids.add(sid)
+        else:
+            stale_state_records += 1
+
+    if backfill_records:
+        _append_jsonl_records(state_path, backfill_records)
+
+    return {
+        "done_score_ids": done_score_ids,
+        "resumed_succeeded": resumed_succeeded,
+        "resumed_pages": resumed_pages,
+        "shard_counts": disk["next_idx"],
+        "shards_by_split": disk["shards_by_split"],
+        "persisted_keys_by_score": disk["score_keys_by_split"],
+        "last_shard_by_score": disk["score_last_shard_by_split"],
+        "reconciled_from_shards": len(backfill_records),
+        "stale_state_records": stale_state_records,
+    }
 
 
 def build_pdmx_shards(
@@ -695,8 +935,9 @@ def build_pdmx_shards(
 ) -> dict[str, Any]:
     """Stream .mxl members from ``mxl.tar.gz``, render via Verovio+resvg_py, and write split WebDataset shards.
 
-    Supports resumable execution via ``completed_scores.jsonl`` + existing shard numbering and
-    counts split quotas only against successfully rendered scores (U-06).
+    Supports crash-safe resumable execution via atomic shard writes, whole-score variable-size
+    shards, and reconciliation of ``completed_scores.jsonl`` against closed ``.tar`` shards on
+    disk while counting split quotas only against successfully rendered scores (U-06).
     """
     df = _load_manifest_dataframe(manifest_path)
     if "mxl" not in df.columns:
@@ -707,14 +948,26 @@ def build_pdmx_shards(
     state_path = out_root / "completed_scores.jsonl"
 
     if resume:
-        done_score_ids, resumed_succeeded, resumed_pages = _load_resume_state(state_path)
-        shard_counts, shards_by_split = _scan_existing_shards(out_root)
+        reconciled = _reconcile_resume_state(out_root, state_path)
+        done_score_ids: set[str] = reconciled["done_score_ids"]
+        resumed_succeeded: dict[str, int] = reconciled["resumed_succeeded"]
+        resumed_pages: dict[str, int] = reconciled["resumed_pages"]
+        shard_counts: dict[str, int] = reconciled["shard_counts"]
+        shards_by_split: dict[str, list[str]] = reconciled["shards_by_split"]
+        persisted_keys_by_score: dict[str, dict[str, set[str]]] = reconciled["persisted_keys_by_score"]
+        last_shard_by_score: dict[str, dict[str, str]] = reconciled["last_shard_by_score"]
+        reconciled_from_shards = int(reconciled["reconciled_from_shards"])
+        stale_state_records = int(reconciled["stale_state_records"])
     else:
         done_score_ids = set()
-        resumed_succeeded = {"train": 0, "val": 0, "test": 0}
-        resumed_pages = {"train": 0, "val": 0, "test": 0}
-        shard_counts = {"train": 0, "val": 0, "test": 0}
-        shards_by_split = {"train": [], "val": [], "test": []}
+        resumed_succeeded = {sp: 0 for sp in _SPLITS}
+        resumed_pages = {sp: 0 for sp in _SPLITS}
+        shard_counts = {sp: 0 for sp in _SPLITS}
+        shards_by_split = {sp: [] for sp in _SPLITS}
+        persisted_keys_by_score = {sp: {} for sp in _SPLITS}
+        last_shard_by_score = {sp: {} for sp in _SPLITS}
+        reconciled_from_shards = 0
+        stale_state_records = 0
         if state_path.exists():
             state_path.unlink()
 
@@ -723,7 +976,7 @@ def build_pdmx_shards(
     stripped_lookup: dict[str, dict[str, Any]] = {}
     basename_counts: dict[str, int] = {}
     basename_lookup: dict[str, dict[str, Any]] = {}
-    avail_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    avail_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
 
     song_col = next((c for c in ("song_id", "id", "mxl", "path") if c in df.columns), None)
     has_split = "split" in df.columns
@@ -768,36 +1021,50 @@ def build_pdmx_shards(
 
     split_limits = _compute_split_quotas(avail_by_split, max_scores=max_scores)
     succeeded_by_split: dict[str, int] = dict(resumed_succeeded)
-    in_flight_by_split: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    in_flight_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
     matched_by_split: dict[str, int] = dict(resumed_succeeded)
 
-    buffers: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
-    pages_by_split: dict[str, int] = dict(resumed_pages)
-    pending_state_records: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    buffers: dict[str, list[dict[str, Any]]] = {sp: [] for sp in _SPLITS}
+    rendered_pages_by_split: dict[str, int] = {sp: 0 for sp in _SPLITS}
+    persisted_pages_by_split: dict[str, int] = dict(resumed_pages)
+    pending_state_records: dict[str, list[dict[str, Any]]] = {sp: [] for sp in _SPLITS}
+    effective_shard_size = max(1, int(shard_size))
 
     def _append_state_records(records: list[dict[str, Any]]) -> None:
-        if not records:
-            return
-        with state_path.open("a", encoding="utf-8") as sf:
-            for rec in records:
-                sf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _append_jsonl_records(state_path, records)
 
     def _flush_split(split_name: str, force: bool = False) -> None:
         buf = buffers[split_name]
-        flushed_any = False
-        while len(buf) >= shard_size or (force and len(buf) > 0):
-            chunk = buf[:shard_size] if len(buf) >= shard_size else buf[:]
-            del buf[: len(chunk)]
-            idx = shard_counts[split_name]
-            shard_counts[split_name] += 1
-            split_dir = out_root / split_name
-            split_dir.mkdir(parents=True, exist_ok=True)
-            tar_file = split_dir / f"{split_name}-{idx:06d}.tar"
-            write_webdataset_shard(tar_file, chunk)
-            shards_by_split[split_name].append(str(tar_file.relative_to(out_root)).replace("\\", "/"))
-            flushed_any = True
-        if flushed_any and pending_state_records[split_name]:
-            _append_state_records(pending_state_records[split_name])
+        if not buf or (not force and len(buf) < effective_shard_size):
+            return
+        # Keep every score intact inside a single shard (variable shard size): write the
+        # entire current buffer at once so tail pages are never stranded in RAM after commit.
+        chunk = list(buf)
+        idx = shard_counts[split_name]
+        split_dir = out_root / split_name
+        split_dir.mkdir(parents=True, exist_ok=True)
+        tar_file = split_dir / f"{split_name}-{idx:06d}.tar"
+        write_webdataset_shard(tar_file, chunk)
+
+        rel_shard = str(tar_file.relative_to(out_root)).replace("\\", "/")
+        shard_counts[split_name] = idx + 1
+        shards_by_split[split_name].append(rel_shard)
+        buf.clear()
+        persisted_pages_by_split[split_name] += len(chunk)
+        for sample in chunk:
+            meta = sample.get("meta")
+            sid = str(meta.get("score_id", "")) if isinstance(meta, Mapping) else ""
+            key = str(sample.get("key", ""))
+            if sid and key:
+                persisted_keys_by_score[split_name].setdefault(sid, set()).add(key)
+                last_shard_by_score[split_name][sid] = rel_shard
+
+        if pending_state_records[split_name]:
+            committed = [
+                {**rec, "shard": rel_shard}
+                for rec in pending_state_records[split_name]
+            ]
+            _append_state_records(committed)
             pending_state_records[split_name].clear()
 
     matched_rows: set[int] = set()
@@ -825,17 +1092,56 @@ def build_pdmx_shards(
                 errors.append({"score_id": score_id, "split": split_name, "error": "Rendered 0 non-empty pages"})
             _append_state_records([{"score_id": score_id, "split": split_name, "ok": False, "pages": 0}])
             return
+        rendered_pages_by_split[split_name] += len(samples)
         if succeeded_by_split[split_name] >= split_limits[split_name]:
             return
+        score_stratum = stratum_by_score_id.get(score_id, "other")
+        for idx, sample in enumerate(samples):
+            meta = sample.get("meta")
+            if not isinstance(meta, dict):
+                meta = dict(meta) if isinstance(meta, Mapping) else {}
+                sample["meta"] = meta
+            meta["stratum"] = score_stratum
+            meta["score_id"] = str(score_id)
+            meta["split"] = split_name
+            if "page_idx" not in meta:
+                raw_page = meta.get("page")
+                raw_top_page_idx = sample.get("page_idx")
+                if isinstance(raw_page, int) and not isinstance(raw_page, bool):
+                    meta["page_idx"] = int(raw_page)
+                elif isinstance(raw_top_page_idx, int) and not isinstance(raw_top_page_idx, bool):
+                    meta["page_idx"] = int(raw_top_page_idx)
+                else:
+                    meta["page_idx"] = idx + 1
+            if not sample.get("key"):
+                sample["key"] = f"{score_id}_p{int(meta['page_idx']):03d}"
+
+        existing_keys = persisted_keys_by_score[split_name].get(score_id, set())
+        if existing_keys:
+            new_samples = [s for s in samples if str(s["key"]) not in existing_keys]
+        else:
+            new_samples = list(samples)
+
         succeeded_scores += 1
         succeeded_by_split[split_name] += 1
-        pages_by_split[split_name] += len(samples)
-        score_stratum = stratum_by_score_id.get(score_id, "other")
-        for sample in samples:
-            sample.setdefault("meta", {})["stratum"] = score_stratum
-        buffers[split_name].extend(samples)
+        if not new_samples:
+            _append_state_records(
+                [
+                    {
+                        "score_id": score_id,
+                        "split": split_name,
+                        "ok": True,
+                        "pages": len(existing_keys),
+                        "shard": last_shard_by_score[split_name].get(score_id, ""),
+                    }
+                ]
+            )
+            return
+
+        total_score_pages = len(existing_keys) + len(new_samples)
+        buffers[split_name].extend(new_samples)
         pending_state_records[split_name].append(
-            {"score_id": score_id, "split": split_name, "ok": True, "pages": len(samples)}
+            {"score_id": score_id, "split": split_name, "ok": True, "pages": total_score_pages}
         )
         _flush_split(split_name, force=False)
 
@@ -977,8 +1283,12 @@ def build_pdmx_shards(
         "skipped_unmatched": int(skipped_unmatched),
         "skipped_quota_full": int(skipped_quota_full),
         "skipped_resumed": int(skipped_resumed),
-        "total_pages": int(sum(pages_by_split.values())),
-        "pages_by_split": pages_by_split,
+        "total_pages": int(sum(persisted_pages_by_split.values())),
+        "total_rendered_pages": int(sum(rendered_pages_by_split.values())),
+        "total_persisted_pages": int(sum(persisted_pages_by_split.values())),
+        "pages_by_split": dict(persisted_pages_by_split),
+        "rendered_pages_by_split": dict(rendered_pages_by_split),
+        "persisted_pages_by_split": dict(persisted_pages_by_split),
         "shards_by_split": shards_by_split,
         "max_pages_per_score": int(max_pages_per_score),
         "shard_size": int(shard_size),
@@ -986,6 +1296,8 @@ def build_pdmx_shards(
         "target_interline": float(target_interline),
         "verovio_fonts": list(fonts_tuple) if fonts_tuple is not None else None,
         "resumed": bool(resume),
+        "reconciled_from_shards": int(reconciled_from_shards),
+        "stale_state_records": int(stale_state_records),
         "errors": errors,
     }
     (out_root / "build_summary.json").write_text(
@@ -1089,9 +1401,11 @@ def main(argv: list[str] | None = None) -> int:
             resume=not args.no_resume,
         )
         print(
-            f"Built {summary['total_pages']} pages from {summary['succeeded_scores']}/{summary['matched_scores']} "
+            f"Built {summary['total_pages']} persisted pages (rendered={summary['total_rendered_pages']}) "
+            f"from {summary['succeeded_scores']}/{summary['matched_scores']} "
             f"scores (failed={summary['failed_scores']}, resumed_skipped={summary['skipped_resumed']}) "
-            f"-> {args.out_dir} | pages={summary['pages_by_split']}"
+            f"-> {args.out_dir} | persisted={summary['persisted_pages_by_split']} "
+            f"| rendered={summary['rendered_pages_by_split']}"
         )
         return 0
 

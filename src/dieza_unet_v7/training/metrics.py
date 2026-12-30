@@ -979,6 +979,60 @@ def compute_ctc_blank_ratio(
     return ratio
 
 
+def compute_ctc_empty_pred_ratio(
+    preds: Sequence[str],
+    targets: Sequence[str],
+    *,
+    return_counts: bool = False,
+) -> float | None | dict[str, Any]:
+    """Compute empty-prediction ratio and pred/gt length ratio over non-empty GT targets (Point #7).
+
+    Evaluates strictly over pairs with ``len(gt) > 0``:
+      - ``empty_preds``: count of pairs where ``len(pred) == 0``
+      - ``nonempty_gt_count``: count of pairs where ``len(gt) > 0``
+      - ``empty_pred_ratio``: ``empty_preds / nonempty_gt_count`` (or ``None`` if ``nonempty_gt_count == 0``)
+      - ``pred_char_sum`` / ``gt_char_sum``: summed character lengths over non-empty GT pairs
+      - ``pred_gt_len_ratio``: ``pred_char_sum / gt_char_sum`` (or ``None`` if ``gt_char_sum == 0``)
+    """
+    if len(preds) != len(targets):
+        raise ValueError(
+            f"preds ({len(preds)}) and targets ({len(targets)}) must have equal length"
+        )
+
+    empty_preds = 0
+    nonempty_gt_count = 0
+    pred_char_sum = 0
+    gt_char_sum = 0
+
+    for pred, gt in zip(preds, targets):
+        pred_s = str(pred)
+        gt_s = str(gt)
+        if len(gt_s) > 0:
+            nonempty_gt_count += 1
+            if len(pred_s) == 0:
+                empty_preds += 1
+            pred_char_sum += len(pred_s)
+            gt_char_sum += len(gt_s)
+
+    empty_pred_ratio: float | None = (
+        float(empty_preds / nonempty_gt_count) if nonempty_gt_count > 0 else None
+    )
+    pred_gt_len_ratio: float | None = (
+        float(pred_char_sum / gt_char_sum) if gt_char_sum > 0 else None
+    )
+
+    if return_counts:
+        return {
+            "empty_pred_ratio": empty_pred_ratio,
+            "empty_preds": int(empty_preds),
+            "nonempty_gt_count": int(nonempty_gt_count),
+            "pred_char_sum": int(pred_char_sum),
+            "gt_char_sum": int(gt_char_sum),
+            "pred_gt_len_ratio": pred_gt_len_ratio,
+        }
+    return empty_pred_ratio
+
+
 def collect_worst_ocr_examples(
     pred_strings: Sequence[str],
     target_strings: Sequence[str],

@@ -1,25 +1,34 @@
 #!/usr/bin/env python3
-"""Analytical monitoring report, trajectory forecasting, ONNX baseline evaluator, and Go-eval importer (Stage M2/M3).
+"""Analytical monitoring report, trajectory forecasting, external watchdog, backtesting, ONNX baseline evaluator, and Go-eval importer (Stages M1-M3).
 
 Usage examples:
-    # 1. Generate interactive report.html + console traffic-light summary across runs/
+    # 1. Generate interactive report.html + console traffic-light summary across runs/ (reads registry/ + legacy runs/registry.jsonl)
     python scripts/monitor_report.py --runs-dir runs --out runs/report.html
 
-    # 2. Retrospectively recompute rare mIoU on a custom subset of classes directly from raw_stats
+    # 2. Check heartbeat.json watchdog status across runs (exit 2 on alert with --watchdog-fail-on-alert)
+    python scripts/monitor_report.py --runs-dir runs --check-watchdog --no-html
+
+    # 3. Run rolling-origin forecast backtesting (25% / 40% / 60% vs naive last-point baseline)
+    python scripts/monitor_report.py --runs-dir runs --backtest --out runs/report.html
+
+    # 4. Retrospectively recompute rare mIoU on a custom subset of classes directly from raw_stats
     python scripts/monitor_report.py --runs-dir runs --recompute-rare-classes Sharp,Flat,Natural,Dot,Flag
 
-    # 3. Record frozen val baseline for dieza-unet-v6.onnx (or any v7 ONNX) into runs/registry.jsonl
+    # 5. Record frozen val baseline for dieza-unet-v6.onnx (or any v7 ONNX) into registry/<run_id>.json
     python scripts/monitor_report.py \\
         --eval-onnx-baseline models/dieza-unet-v6.onnx \\
         --val-dir data/shards/val \\
-        --baseline-out-dir runs/baseline_v6 \\
-        --registry runs/registry.jsonl
+        --baseline-out-dir runs/baseline_v6
 
-    # 4. Record Go acceptance metrics (sosna_eval, probev36, ORT parity, closed tickets) into runs/registry.jsonl
+    # 6. Record Go acceptance metrics, E2E MusicXML breakdown, and provenance into registry/<run_id>.json
     python scripts/monitor_report.py \\
         --record-go-eval --run-id dieza-unet-v6 --go-phase v6 \\
-        --sosna-score 334/449 --probev36 36/36 --latency-ms 45.0 \\
-        --closed-tickets T-yo,T-slur --registry runs/registry.jsonl --no-html
+        --sosna-score 334/449 --sosna-p1-p3 334/334 --sosna-rhythm 25/25 \\
+        --sosna-p4-offset "-2 semitones / 115 notes" --exact-measures 42/48 \\
+        --slur-both-notes-f1 0.91 --probev36 36/36 --latency-ms 45.0 \\
+        --weights-sha256 abc123 --reference-sha256 def456 \\
+        --go-builder-version dieza-omr@main --tiling-params "tile=768,overlap=128,blend=hann" \\
+        --closed-tickets T-yo,T-slur --no-html
 """
 
 from __future__ import annotations
@@ -46,10 +55,14 @@ if str(_SRC_DIR) not in sys.path:
 
 from dieza_unet_v7.constants import V6_CLASSES, V7_CLASSES
 from dieza_unet_v7.training.forecast import (
+    DEFAULT_REGISTRY_DIR,
     DEFAULT_TRAJECTORIES_PATH,
+    aggregate_backtest_reports,
     append_registry_entry,
+    backtest_run_forecast,
     compute_error_reduction,
     compute_readiness_radar,
+    compute_scaling_2x2_deltas,
     evaluate_run_forecast,
     extract_metric_value,
     fit_scaling_law_nd,
@@ -72,6 +85,7 @@ from dieza_unet_v7.training.monitoring import (
     LOG_SCHEMA_VERSION,
     METRIC_SCHEMA_VERSION,
     JsonlSink,
+    check_run_watchdog,
     compute_dataset_fingerprint,
     get_git_metadata,
 )
@@ -79,6 +93,19 @@ from dieza_unet_v7.training.monitoring import (
 # ---------------------------------------------------------------------------
 # Run Discovery & Loading
 # ---------------------------------------------------------------------------
+
+
+def _json_safe(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC-8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Mapping):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -116,7 +143,7 @@ def discover_run_dirs(runs_dir: Path) -> list[Path]:
         return []
 
     candidates: list[Path] = []
-    marker_files = ("epochs.jsonl", "history.jsonl", "run_manifest.json")
+    marker_files = ("epochs.jsonl", "history.jsonl", "run_manifest.json", "heartbeat.json")
 
     if any((runs_dir / m).is_file() for m in marker_files):
         candidates.append(runs_dir)
@@ -142,8 +169,51 @@ def discover_run_dirs(runs_dir: Path) -> list[Path]:
     return unique
 
 
-def load_run_bundle(run_dir: Path) -> dict[str, Any]:
-    """Load manifest, epochs (canonical or history.jsonl fallback), and steps for one run."""
+def _load_combined_registry(
+    registry_arg: Path | None,
+    runs_dir: Path,
+    *,
+    default_registry_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load registry entries from an explicit path or default ``registry/`` + legacy ``<runs_dir>/registry.jsonl``."""
+    if registry_arg is not None:
+        return load_registry(registry_arg)
+
+    reg_dir = default_registry_dir if default_registry_dir is not None else DEFAULT_REGISTRY_DIR
+    legacy_path = runs_dir / "registry.jsonl"
+
+    tagged: list[tuple[str, int, int, dict[str, Any]]] = []
+    if legacy_path.is_file():
+        for idx, item in enumerate(load_registry(legacy_path)):
+            ts = str(item.get("recorded_at_utc") or item.get("recorded_at") or "")
+            tagged.append((ts, 0, idx, item))
+    if reg_dir.exists():
+        for idx, item in enumerate(load_registry(reg_dir)):
+            ts = str(item.get("recorded_at_utc") or item.get("recorded_at") or "")
+            tagged.append((ts, 1, idx, item))
+
+    tagged.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
+
+    seen_keys: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for _, _, _, item in tagged:
+        norm = {k: v for k, v in item.items() if k != "schema_version"}
+        key = json.dumps(norm, sort_keys=True, ensure_ascii=False, default=str)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def load_run_bundle(
+    run_dir: Path,
+    *,
+    train_stall_sec: float = 900.0,
+    validate_stall_sec: float = 1800.0,
+    sync_stale_sec: float = 3600.0,
+) -> dict[str, Any]:
+    """Load manifest, epochs (canonical or history.jsonl fallback), steps, alerts, and optional heartbeat watchdog."""
     manifest_path = run_dir / "run_manifest.json"
     manifest: dict[str, Any] = {}
     if manifest_path.is_file():
@@ -169,6 +239,15 @@ def load_run_bundle(run_dir: Path) -> dict[str, Any]:
     steps = _read_jsonl(run_dir / "steps.jsonl")
     alerts = _read_jsonl(run_dir / "alerts.jsonl")
 
+    watchdog: dict[str, Any] | None = None
+    if (run_dir / "heartbeat.json").is_file():
+        watchdog = check_run_watchdog(
+            run_dir,
+            train_stall_sec=train_stall_sec,
+            validate_stall_sec=validate_stall_sec,
+            sync_stale_sec=sync_stale_sec,
+        )
+
     created = manifest.get("created_at_utc")
     if not created:
         try:
@@ -176,16 +255,107 @@ def load_run_bundle(run_dir: Path) -> dict[str, Any]:
         except OSError:
             created = ""
 
+    resolved_run_id = str(
+        manifest.get("run_id")
+        or (watchdog.get("run_id") if isinstance(watchdog, Mapping) and watchdog.get("run_id") else None)
+        or run_dir.name
+    )
+
     return {
         "run_dir": str(run_dir),
-        "run_id": str(manifest.get("run_id") or run_dir.name),
+        "run_id": resolved_run_id,
         "created_at_utc": str(created),
         "manifest": manifest,
         "epochs": epochs,
         "steps": steps,
         "alerts": alerts,
+        "watchdog": watchdog,
         "source_kind": source_kind,
     }
+
+
+def _format_duration_sec(sec: float | None) -> str:
+    """Format an elapsed duration in seconds into a compact human-readable token (e.g. ``45s``, ``12m05s``, ``2h15m``)."""
+    if sec is None or isinstance(sec, bool):
+        return "-"
+    try:
+        val = float(sec)
+    except (TypeError, ValueError):
+        return "-"
+    if not math.isfinite(val):
+        return "-"
+    val = max(0.0, val)
+    if val < 60.0:
+        return f"{val:.0f}s"
+    if val < 3600.0:
+        mins, rem = divmod(round(val), 60)
+        return f"{mins}m{rem:02d}s"
+    hours, rem = divmod(round(val), 3600)
+    mins = rem // 60
+    return f"{hours}h{mins:02d}m"
+
+
+def format_watchdog_table(results: Sequence[Mapping[str, Any]]) -> str:
+    """Format external ``heartbeat.json`` watchdog inspection results as a clean console table."""
+    lines: list[str] = []
+    lines.append("=" * 108)
+    lines.append("dieza-unet-v7+ External Watchdog Check (heartbeat.json)")
+    lines.append("=" * 108)
+    if not results:
+        lines.append("No runs found.")
+        lines.append("=" * 108)
+        return "\n".join(lines)
+
+    header = (
+        f"{'RUN ID':<24} {'STATUS':<20} {'STATE':<12} "
+        f"{'PROGRESS_AGE':>12} {'SYNC_AGE':>10}  {'SYNC_ERR'}"
+    )
+    lines.append(header)
+    lines.append("-" * max(len(header), 108))
+
+    alert_count = 0
+    for item in results:
+        rid = str(item.get("run_id") or "unnamed")[:24]
+        status = str(item.get("status") or "UNKNOWN")[:20]
+        state = str(item.get("state") or "-")[:12]
+        prog_s = _format_duration_sec(item.get("progress_age_sec"))
+        sync_s = _format_duration_sec(item.get("sync_age_sec"))
+        sync_err = str(item.get("last_sync_error") or "-")
+        if len(sync_err) > 40:
+            sync_err = sync_err[:37] + "..."
+        if item.get("is_alert"):
+            alert_count += 1
+        lines.append(
+            f"{rid:<24} {status:<20} {state:<12} {prog_s:>12} {sync_s:>10}  {sync_err}"
+        )
+        reasons = item.get("reasons") or []
+        if reasons:
+            lines.append(f"    -> {'; '.join(str(r) for r in reasons)}")
+
+    lines.append("-" * 108)
+    lines.append(f"Checked {len(results)} run(s): {alert_count} alert(s)")
+    lines.append("=" * 108)
+    return "\n".join(lines)
+
+
+def parse_backtest_horizons(raw: str | Sequence[float]) -> list[float]:
+    """Parse comma-separated fractional backtest horizons in ``(0, 1]``."""
+    tokens: Sequence[Any] = (
+        [t.strip() for t in raw.split(",") if t.strip()]
+        if isinstance(raw, str)
+        else list(raw)
+    )
+    horizons: list[float] = []
+    for tok in tokens:
+        if isinstance(tok, bool):
+            raise TypeError(f"Boolean is not a valid backtest horizon: {tok!r}")
+        val = float(tok)
+        if not math.isfinite(val) or val <= 0.0 or val > 1.0:
+            raise ValueError(f"Backtest horizon must be in (0, 1], got {tok!r}")
+        horizons.append(val)
+    if not horizons:
+        raise ValueError("At least one valid backtest horizon is required")
+    return horizons
 
 
 # ---------------------------------------------------------------------------
@@ -238,23 +408,50 @@ def parse_score_or_fraction(raw: str | float) -> tuple[float, int | None, int | 
     return val, None, None
 
 
+def _clean_optional_str(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned if cleaned else None
+
+
+def _parse_finite_optional_float(raw: float | None, name: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError(f"{name} cannot be a boolean: {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    return val
+
+
 def record_go_eval_to_registry(
     registry_path: str | Path,
     *,
     run_id: str,
     sosna_score: str | float | None = None,
+    sosna_p1_p3: str | float | None = None,
+    sosna_rhythm: str | float | None = None,
+    sosna_p4_offset: str | None = None,
+    exact_measures: str | float | None = None,
+    slur_both_notes_f1: float | None = None,
     probev36_pass: int | None = None,
     probev36_total: int | None = None,
     probev36_ratio: float | None = None,
     ort_max_abs_diff: float | None = None,
     int8_miou_delta: float | None = None,
     latency_ms: float | None = None,
+    weights_sha256: str | None = None,
+    reference_sha256: str | None = None,
+    go_builder_version: str | None = None,
+    tiling_params: str | None = None,
     closed_tickets: Sequence[str] | str = (),
     phase: str | None = None,
     change_tag: str | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
-    """Record Go acceptance / ONNX parity metrics into ``runs/registry.jsonl``."""
+    """Record Model-level ONNX parity + Go E2E MusicXML breakdown & provenance into registry."""
     clean_run_id = str(run_id).strip()
     if not clean_run_id:
         raise ValueError("run_id must be a non-empty string")
@@ -276,10 +473,56 @@ def record_go_eval_to_registry(
     if p36_pass_int is not None and p36_total_int is not None:
         resolved_p36_ratio = float(p36_pass_int) / float(p36_total_int)
     elif probev36_ratio is not None:
-        f_ratio = float(probev36_ratio)
-        if not math.isfinite(f_ratio):
-            raise ValueError(f"probev36_ratio must be finite, got {probev36_ratio!r}")
+        f_ratio = _parse_finite_optional_float(probev36_ratio, "probev36_ratio")
         resolved_p36_ratio = f_ratio
+
+    ort_val = _parse_finite_optional_float(ort_max_abs_diff, "ort_max_abs_diff")
+    int8_val = _parse_finite_optional_float(int8_miou_delta, "int8_miou_delta")
+    lat_val = _parse_finite_optional_float(latency_ms, "latency_ms")
+    slur_both_val = _parse_finite_optional_float(slur_both_notes_f1, "slur_both_notes_f1")
+
+    e2e_musicxml: dict[str, Any] = {}
+    if sosna_val is not None:
+        e2e_musicxml["sosna_score"] = sosna_val
+        if sosna_passed is not None and sosna_total is not None:
+            e2e_musicxml["sosna_passed"] = sosna_passed
+            e2e_musicxml["sosna_total"] = sosna_total
+
+    for field_name, raw_val in (
+        ("sosna_p1_p3", sosna_p1_p3),
+        ("sosna_rhythm", sosna_rhythm),
+        ("exact_measures", exact_measures),
+    ):
+        if raw_val is not None:
+            f_val, f_pass, f_tot = parse_score_or_fraction(raw_val)
+            e2e_musicxml[field_name] = f_val
+            if f_pass is not None and f_tot is not None:
+                e2e_musicxml[f"{field_name}_passed"] = f_pass
+                e2e_musicxml[f"{field_name}_total"] = f_tot
+
+    clean_p4_offset = _clean_optional_str(sosna_p4_offset)
+    if clean_p4_offset is not None:
+        e2e_musicxml["sosna_p4_offset"] = clean_p4_offset
+
+    if slur_both_val is not None:
+        e2e_musicxml["slur_both_notes_f1"] = slur_both_val
+
+    if resolved_p36_ratio is not None:
+        e2e_musicxml["probev36_ratio"] = resolved_p36_ratio
+        if p36_pass_int is not None and p36_total_int is not None:
+            e2e_musicxml["probev36_pass"] = p36_pass_int
+            e2e_musicxml["probev36_total"] = p36_total_int
+
+    provenance: dict[str, Any] = {}
+    for prov_key, prov_raw in (
+        ("weights_sha256", weights_sha256),
+        ("reference_sha256", reference_sha256),
+        ("go_builder_version", go_builder_version),
+        ("tiling_params", tiling_params),
+    ):
+        cleaned_v = _clean_optional_str(prov_raw)
+        if cleaned_v is not None:
+            provenance[prov_key] = cleaned_v
 
     if isinstance(closed_tickets, str):
         tickets_list = list(dict.fromkeys(t.strip() for t in closed_tickets.split(",") if t.strip()))
@@ -295,9 +538,9 @@ def record_go_eval_to_registry(
         "probev36_pass": p36_pass_int,
         "probev36_total": p36_total_int,
         "probev36_ratio": resolved_p36_ratio,
-        "ort_max_abs_diff": float(ort_max_abs_diff) if ort_max_abs_diff is not None else None,
-        "int8_miou_delta": float(int8_miou_delta) if int8_miou_delta is not None else None,
-        "latency_ms": float(latency_ms) if latency_ms is not None else None,
+        "ort_max_abs_diff": ort_val,
+        "int8_miou_delta": int8_val,
+        "latency_ms": lat_val,
         "closed_tickets": tickets_list,
         "notes": notes,
         "recorded_at_utc": datetime.now(UTC).isoformat(),
@@ -305,6 +548,10 @@ def record_go_eval_to_registry(
     if sosna_passed is not None and sosna_total is not None:
         entry["sosna_passed"] = sosna_passed
         entry["sosna_total"] = sosna_total
+    if e2e_musicxml:
+        entry["e2e_musicxml"] = e2e_musicxml
+    if provenance:
+        entry["provenance"] = provenance
 
     append_registry_entry(registry_path, entry)
     return entry
@@ -378,6 +625,20 @@ def _extract_latest_metrics_summary(
         if isinstance(ctc_tot, (int, float)) and ctc_tot > 0 and isinstance(ctc_blk, (int, float)):
             ctc_blank_ratio = float(ctc_blk) / float(ctc_tot)
 
+    ctc_empty_pred_ratio = _pick("ctc_empty_pred_ratio")
+    if ctc_empty_pred_ratio is None and isinstance(ocr_raw, Mapping):
+        ep_cnt = ocr_raw.get("empty_preds")
+        ng_cnt = ocr_raw.get("nonempty_gt_count")
+        if isinstance(ep_cnt, (int, float)) and isinstance(ng_cnt, (int, float)) and ng_cnt > 0:
+            ctc_empty_pred_ratio = float(ep_cnt) / float(ng_cnt)
+
+    ctc_pred_gt_len_ratio = _pick("ctc_pred_gt_len_ratio")
+    if ctc_pred_gt_len_ratio is None and isinstance(ocr_raw, Mapping):
+        p_sum = ocr_raw.get("pred_char_sum")
+        g_sum = ocr_raw.get("gt_char_sum")
+        if isinstance(p_sum, (int, float)) and isinstance(g_sum, (int, float)) and g_sum > 0:
+            ctc_pred_gt_len_ratio = float(p_sum) / float(g_sum)
+
     diacritic_acc = _pick("diacritic_acc")
     if diacritic_acc is None and isinstance(ocr_raw, Mapping):
         dia_tot = ocr_raw.get("diacritic_total")
@@ -428,6 +689,8 @@ def _extract_latest_metrics_summary(
         "box_f1": box_f1,
         "diacritic_acc": diacritic_acc,
         "ctc_blank_ratio": ctc_blank_ratio,
+        "ctc_empty_pred_ratio": ctc_empty_pred_ratio,
+        "ctc_pred_gt_len_ratio": ctc_pred_gt_len_ratio,
         "ocr_errors_top20": ocr_errors_top20,
         "score": _pick("score"),
         "raw_score": raw_score_val,
@@ -519,6 +782,76 @@ def _merge_go_eval_fields(
         if reg.get("recorded_at_utc") is not None:
             go_eval_dst["recorded_at_utc"] = str(reg["recorded_at_utc"])
 
+    # Merge E2E MusicXML breakdown sub-dict (Point #6)
+    e2e_merged: dict[str, Any] = dict(go_eval_dst.get("e2e_musicxml") or {})
+    src_e2e = reg.get("e2e_musicxml") if isinstance(reg.get("e2e_musicxml"), Mapping) else {}
+
+    def _merge_fraction_pair(
+        dst: dict[str, Any],
+        src: Mapping[str, Any],
+        score_k: str,
+        pass_k: str,
+        tot_k: str,
+    ) -> None:
+        if src.get(score_k) is not None:
+            dst[score_k] = float(src[score_k])
+            if src.get(pass_k) is not None and src.get(tot_k) is not None:
+                dst[pass_k] = int(src[pass_k])
+                dst[tot_k] = int(src[tot_k])
+            else:
+                dst.pop(pass_k, None)
+                dst.pop(tot_k, None)
+        elif src.get(pass_k) is not None and src.get(tot_k) is not None:
+            p_i = int(src[pass_k])
+            t_i = int(src[tot_k])
+            if t_i > 0:
+                dst[score_k] = float(p_i) / float(t_i)
+                dst[pass_k] = p_i
+                dst[tot_k] = t_i
+
+    for sk, pk, tk in (
+        ("sosna_score", "sosna_passed", "sosna_total"),
+        ("sosna_p1_p3", "sosna_p1_p3_passed", "sosna_p1_p3_total"),
+        ("sosna_rhythm", "sosna_rhythm_passed", "sosna_rhythm_total"),
+        ("exact_measures", "exact_measures_passed", "exact_measures_total"),
+        ("probev36_ratio", "probev36_pass", "probev36_total"),
+    ):
+        if sk in src_e2e or (pk in src_e2e and tk in src_e2e):
+            _merge_fraction_pair(e2e_merged, src_e2e, sk, pk, tk)
+        elif sk in reg or (pk in reg and tk in reg):
+            _merge_fraction_pair(e2e_merged, reg, sk, pk, tk)
+
+    p4_raw = src_e2e.get("sosna_p4_offset") if "sosna_p4_offset" in src_e2e else reg.get("sosna_p4_offset")
+    p4_clean = _clean_optional_str(p4_raw)
+    if p4_clean is not None:
+        e2e_merged["sosna_p4_offset"] = p4_clean
+
+    slur_raw = (
+        src_e2e.get("slur_both_notes_f1")
+        if "slur_both_notes_f1" in src_e2e
+        else reg.get("slur_both_notes_f1")
+    )
+    if slur_raw is not None and not isinstance(slur_raw, bool):
+        slur_f = float(slur_raw)
+        if math.isfinite(slur_f):
+            e2e_merged["slur_both_notes_f1"] = slur_f
+
+    if e2e_merged:
+        go_eval_dst["e2e_musicxml"] = e2e_merged
+        latest_dst["e2e_musicxml"] = dict(e2e_merged)
+
+    # Merge provenance sub-dict (Point #6)
+    prov_merged: dict[str, Any] = dict(go_eval_dst.get("provenance") or {})
+    src_prov = reg.get("provenance") if isinstance(reg.get("provenance"), Mapping) else {}
+    for prov_k in ("weights_sha256", "reference_sha256", "go_builder_version", "tiling_params"):
+        val_p = src_prov.get(prov_k) if prov_k in src_prov else reg.get(prov_k)
+        clean_p = _clean_optional_str(val_p)
+        if clean_p is not None:
+            prov_merged[prov_k] = clean_p
+    if prov_merged:
+        go_eval_dst["provenance"] = prov_merged
+        latest_dst["provenance"] = dict(prov_merged)
+
 
 def analyze_runs(
     run_bundles: Sequence[Mapping[str, Any]],
@@ -527,6 +860,8 @@ def analyze_runs(
     registry_entries: Sequence[Mapping[str, Any]] = (),
     rare_classes_override: Sequence[str] | None = None,
     text_weight: float = 0.4,
+    run_backtest: bool = False,
+    backtest_horizons: Sequence[float] = (0.25, 0.40, 0.60),
 ) -> dict[str, Any]:
     """Run full micro + macro monitoring analysis across discovered runs and registry milestones."""
     thresholds = trajectories.get("thresholds") if isinstance(trajectories.get("thresholds"), Mapping) else {}
@@ -534,11 +869,13 @@ def analyze_runs(
     sorted_bundles = sorted(run_bundles, key=lambda b: (str(b.get("created_at_utc", "")), str(b.get("run_id", ""))))
 
     analyzed_runs: list[dict[str, Any]] = []
+    per_run_backtests: list[dict[str, Any]] = []
     for bundle in sorted_bundles:
         manifest = dict(bundle.get("manifest") or {})
         epochs = list(bundle.get("epochs") or [])
         steps = list(bundle.get("steps") or [])
         alerts = list(bundle.get("alerts") or [])
+        watchdog = dict(bundle["watchdog"]) if isinstance(bundle.get("watchdog"), Mapping) else None
         run_id = str(bundle.get("run_id") or "unnamed")
         phase_raw = str(manifest.get("phase") or "unknown")
         resolved_phase, phase_cfg = resolve_phase_config(phase_raw, trajectories)
@@ -560,6 +897,31 @@ def analyze_runs(
                 include_curves=True,
                 rare_classes_override=rare_classes_override,
             )
+
+        diagnostic_warnings: list[str] = []
+        if forecast is not None and isinstance(forecast.get("diagnostic_warnings"), list):
+            diagnostic_warnings = [str(w) for w in forecast["diagnostic_warnings"] if str(w).strip()]
+        elif epochs:
+            last_fc = epochs[-1].get("forecast")
+            if isinstance(last_fc, Mapping) and isinstance(last_fc.get("diagnostic_warnings"), list):
+                diagnostic_warnings = [str(w) for w in last_fc["diagnostic_warnings"] if str(w).strip()]
+
+        run_bt: dict[str, Any] | None = None
+        if run_backtest and not is_baseline and phase_cfg is not None and len(epochs) >= 4:
+            bt_res = backtest_run_forecast(
+                epochs,
+                phase_cfg,
+                horizons=backtest_horizons,
+                thresholds=thresholds,
+                is_transfer=(str(manifest.get("init_mode", "")) == "init_from"),
+            )
+            if bt_res is not None:
+                run_bt = {
+                    "run_id": run_id,
+                    "phase": resolved_phase or phase_raw,
+                    **bt_res,
+                }
+                per_run_backtests.append(run_bt)
 
         # Build compact per-epoch series for interactive Plotly charts
         ep_nums = [int(r.get("epoch", i)) + 1 for i, r in enumerate(epochs)]
@@ -647,7 +1009,10 @@ def analyze_runs(
                 "latest": latest_metrics,
                 "go_eval": {},
                 "alerts": alerts,
+                "watchdog": watchdog,
+                "diagnostic_warnings": diagnostic_warnings,
                 "forecast": forecast,
+                "backtest": run_bt,
                 "series": {
                     "epochs": ep_nums,
                     "train_loss": train_loss_series,
@@ -810,6 +1175,11 @@ def analyze_runs(
         if n_p and d_s and m_v is not None:
             scaling_obs.append({"n_params": float(n_p), "n_samples": float(d_s), "metric": float(m_v)})
     scaling_law = fit_scaling_law_nd(scaling_obs)
+    scaling_2x2 = (
+        dict(scaling_law["factorial_2x2"])
+        if isinstance(scaling_law, Mapping) and isinstance(scaling_law.get("factorial_2x2"), Mapping)
+        else compute_scaling_2x2_deltas(scaling_obs)
+    )
 
     # 5-Axis Readiness Radar on the latest non-baseline run (or latest node overall)
     radar_cfg = dict(trajectories.get("readiness_radar") or {})
@@ -842,16 +1212,27 @@ def analyze_runs(
     readiness_radar = compute_readiness_radar(radar_source_metrics, radar_cfg)
     readiness_radar["run_id"] = radar_run_id
 
-    return {
+    report_out: dict[str, Any] = {
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "recomputed_rare_classes": list(rare_classes_override) if rare_classes_override is not None else None,
         "text_weight": float(text_weight),
         "runs": analyzed_runs,
         "macro_timeline": macro_nodes,
         "scaling_law": scaling_law,
+        "scaling_2x2": scaling_2x2,
         "scaling_points_count": len(scaling_obs),
         "readiness_radar": readiness_radar,
     }
+    if run_backtest:
+        agg_bt = aggregate_backtest_reports(per_run_backtests)
+        report_out["backtest"] = {
+            "horizons_requested": [round(float(h), 4) for h in backtest_horizons],
+            "num_runs": agg_bt["num_runs"],
+            "horizons": agg_bt["horizons"],
+            "by_horizon": agg_bt["by_horizon"],
+            "per_run": per_run_backtests,
+        }
+    return report_out
 
 
 # ---------------------------------------------------------------------------
@@ -859,37 +1240,135 @@ def analyze_runs(
 # ---------------------------------------------------------------------------
 
 
+def _format_fraction_metric(
+    src: Mapping[str, Any],
+    score_k: str,
+    pass_k: str,
+    tot_k: str,
+    label: str,
+) -> str | None:
+    val = src.get(score_k)
+    p_v, t_v = src.get(pass_k), src.get(tot_k)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        if p_v is not None and t_v is not None:
+            return f"{label}={float(val):.4f} ({int(p_v)}/{int(t_v)})"
+        return f"{label}={float(val):.4f}"
+    if p_v is not None and t_v is not None and int(t_v) > 0:
+        f_v = float(int(p_v)) / float(int(t_v))
+        return f"{label}={f_v:.4f} ({int(p_v)}/{int(t_v)})"
+    return None
+
+
 def _format_go_eval_inline(meta: Mapping[str, Any] | None) -> str:
-    """Format compact single-line Go acceptance / ONNX parity metrics for console output."""
+    """Format compact single-line Model vs MusicXML E2E and provenance summary for console output."""
     if not isinstance(meta, Mapping):
         return ""
-    parts: list[str] = []
-    sosna = meta.get("sosna_score")
-    if isinstance(sosna, (int, float)) and math.isfinite(float(sosna)):
-        sp, st = meta.get("sosna_passed"), meta.get("sosna_total")
-        if sp is not None and st is not None:
-            parts.append(f"sosna={float(sosna):.4f} ({int(sp)}/{int(st)})")
-        else:
-            parts.append(f"sosna={float(sosna):.4f}")
-    p36_r = meta.get("probev36_ratio")
-    p36_p, p36_t = meta.get("probev36_pass"), meta.get("probev36_total")
-    if p36_p is not None and p36_t is not None:
-        parts.append(f"probev36={int(p36_p)}/{int(p36_t)}")
-    elif isinstance(p36_r, (int, float)) and math.isfinite(float(p36_r)):
-        parts.append(f"probev36={float(p36_r):.3f}")
+
+    e2e = meta.get("e2e_musicxml") if isinstance(meta.get("e2e_musicxml"), Mapping) else {}
+    prov = meta.get("provenance") if isinstance(meta.get("provenance"), Mapping) else {}
+
+    model_parts: list[str] = []
     ort_d = meta.get("ort_max_abs_diff")
-    if isinstance(ort_d, (int, float)) and math.isfinite(float(ort_d)):
-        parts.append(f"ort_diff={float(ort_d):.2e}")
+    if isinstance(ort_d, (int, float)) and not isinstance(ort_d, bool) and math.isfinite(float(ort_d)):
+        model_parts.append(f"ort_diff={float(ort_d):.2e}")
     int8_d = meta.get("int8_miou_delta")
-    if isinstance(int8_d, (int, float)) and math.isfinite(float(int8_d)):
-        parts.append(f"int8_delta={float(int8_d):+.4f}")
+    if isinstance(int8_d, (int, float)) and not isinstance(int8_d, bool) and math.isfinite(float(int8_d)):
+        model_parts.append(f"int8_delta={float(int8_d):+.4f}")
     lat_ms = meta.get("latency_ms")
-    if isinstance(lat_ms, (int, float)) and math.isfinite(float(lat_ms)):
-        parts.append(f"latency={float(lat_ms):.1f}ms")
+    if isinstance(lat_ms, (int, float)) and not isinstance(lat_ms, bool) and math.isfinite(float(lat_ms)):
+        model_parts.append(f"latency={float(lat_ms):.1f}ms")
+
+    e2e_parts: list[str] = []
+    sosna_txt = _format_fraction_metric(meta, "sosna_score", "sosna_passed", "sosna_total", "sosna")
+    if sosna_txt is None:
+        sosna_txt = _format_fraction_metric(e2e, "sosna_score", "sosna_passed", "sosna_total", "sosna")
+    if sosna_txt is not None:
+        e2e_parts.append(sosna_txt)
+
+    for label, sk, pk, tk in (
+        ("p1_p3", "sosna_p1_p3", "sosna_p1_p3_passed", "sosna_p1_p3_total"),
+        ("rhythm", "sosna_rhythm", "sosna_rhythm_passed", "sosna_rhythm_total"),
+        ("exact_measures", "exact_measures", "exact_measures_passed", "exact_measures_total"),
+    ):
+        txt = _format_fraction_metric(e2e, sk, pk, tk, label) or _format_fraction_metric(meta, sk, pk, tk, label)
+        if txt is not None:
+            e2e_parts.append(txt)
+
+    p4_off = _clean_optional_str(e2e.get("sosna_p4_offset") or meta.get("sosna_p4_offset"))
+    if p4_off is not None:
+        e2e_parts.append(f"p4_offset={p4_off}")
+
+    slur_f1 = e2e.get("slur_both_notes_f1") if "slur_both_notes_f1" in e2e else meta.get("slur_both_notes_f1")
+    if isinstance(slur_f1, (int, float)) and not isinstance(slur_f1, bool) and math.isfinite(float(slur_f1)):
+        e2e_parts.append(f"slur_both_f1={float(slur_f1):.4f}")
+
+    p36_r = meta.get("probev36_ratio") if meta.get("probev36_ratio") is not None else e2e.get("probev36_ratio")
+    p36_p = meta.get("probev36_pass") if meta.get("probev36_pass") is not None else e2e.get("probev36_pass")
+    p36_t = meta.get("probev36_total") if meta.get("probev36_total") is not None else e2e.get("probev36_total")
+    if p36_p is not None and p36_t is not None:
+        e2e_parts.append(f"probev36={int(p36_p)}/{int(p36_t)}")
+    elif isinstance(p36_r, (int, float)) and not isinstance(p36_r, bool) and math.isfinite(float(p36_r)):
+        e2e_parts.append(f"probev36={float(p36_r):.3f}")
+
     tickets = meta.get("closed_tickets")
     if isinstance(tickets, Sequence) and not isinstance(tickets, str) and len(tickets) > 0:
-        parts.append("tickets=" + ",".join(str(t) for t in tickets))
-    return " ".join(parts)
+        e2e_parts.append("tickets=" + ",".join(str(t) for t in tickets))
+
+    prov_parts: list[str] = []
+    for p_lbl, p_key in (
+        ("weights", "weights_sha256"),
+        ("ref", "reference_sha256"),
+        ("go", "go_builder_version"),
+        ("tiling", "tiling_params"),
+    ):
+        p_val = _clean_optional_str(prov.get(p_key) or meta.get(p_key))
+        if p_val is not None:
+            prov_parts.append(f"{p_lbl}={p_val}")
+
+    groups: list[str] = []
+    if model_parts:
+        groups.append("Model: " + " ".join(model_parts))
+    if e2e_parts:
+        groups.append("E2E: " + " ".join(e2e_parts))
+    if prov_parts:
+        groups.append("Prov: " + " ".join(prov_parts))
+    return " | ".join(groups)
+
+
+def format_backtest_table(backtest: Mapping[str, Any]) -> str:
+    """Format aggregated rolling-origin backtest metrics into a concise console table."""
+    num_runs = int(backtest.get("num_runs", 0))
+    horizons = list(backtest.get("horizons") or [])
+    lines: list[str] = []
+    lines.append(f"Rolling-Origin Forecast Backtest ({num_runs} eligible run(s))")
+    if not horizons:
+        lines.append("  No eligible runs with >= 4 epochs and known phase config.")
+        return "\n".join(lines)
+
+    header = (
+        f"{'HORIZON':<10} {'RUNS':>5} {'ENS_MAE':>10} {'NAIVE_MAE':>10} "
+        f"{'PI95_COV':>10} {'FALSE_STOPS':>14} {'GPU_H_SAVED':>12}"
+    )
+    lines.append(header)
+    lines.append("-" * len(header))
+    for row in horizons:
+        h_val = float(row.get("horizon", 0.0))
+        h_lbl = f"{h_val * 100:.0f}% ({h_val:.2f})"
+        n_r = int(row.get("num_runs", 0))
+        ens_mae = row.get("ensemble_mae")
+        naive_mae = row.get("naive_mae")
+        cov = float(row.get("pi95_coverage", 0.0))
+        fs_cnt = int(row.get("false_stop_count", 0))
+        fs_rate = float(row.get("false_stop_rate", 0.0))
+        saved = float(row.get("total_gpu_hours_saved", 0.0))
+        ens_s = f"{float(ens_mae):.4f}" if isinstance(ens_mae, (int, float)) else "-"
+        naive_s = f"{float(naive_mae):.4f}" if isinstance(naive_mae, (int, float)) else "-"
+        fs_s = f"{fs_cnt} ({fs_rate * 100:.1f}%)"
+        lines.append(
+            f"{h_lbl:<10} {n_r:>5} {ens_s:>10} {naive_s:>10} "
+            f"{cov * 100:>9.1f}% {fs_s:>14} {saved:>12.2f}"
+        )
+    return "\n".join(lines)
 
 
 def _format_alert_brief(alert: Mapping[str, Any]) -> str:
@@ -931,6 +1410,11 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         ]
         if ext_go_lines:
             lines.extend(ext_go_lines)
+        bt = report.get("backtest")
+        if isinstance(bt, Mapping):
+            lines.append("-" * 108)
+            lines.append(format_backtest_table(bt))
+        lines.append("=" * 108)
         return "\n".join(lines)
 
     header = (
@@ -971,7 +1455,22 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
             f"{fact_s:>7} {plan_s:>7} {pred_s:>13} {z_s:>6} {p_s:>7} {err_s:>6} {status_s:<19}"
         )
         if fc and fc.get("reasons"):
-            lines.append(f"    -> {'; '.join(fc['reasons'])}")
+            prefix = "[недостаточно данных] " if status_s == "WARMUP" else ""
+            lines.append(f"    -> {prefix}{'; '.join(fc['reasons'])}")
+        diag_warns = r.get("diagnostic_warnings") or (fc.get("diagnostic_warnings") if fc else None) or []
+        if diag_warns:
+            lines.append(f"    [diagnostic] {'; '.join(str(w) for w in diag_warns)}")
+        wd = r.get("watchdog")
+        if isinstance(wd, Mapping) and wd.get("status"):
+            wd_parts = [
+                f"{wd['status']}",
+                f"state={wd.get('state') or '-'}",
+                f"progress={_format_duration_sec(wd.get('progress_age_sec'))}",
+                f"sync={_format_duration_sec(wd.get('sync_age_sec'))}",
+            ]
+            if wd.get("last_sync_error"):
+                wd_parts.append(f"sync_err={wd['last_sync_error']}")
+            lines.append(f"    [watchdog] {' '.join(wd_parts)}")
         go_inline = _format_go_eval_inline(r.get("go_eval") or lat)
         if go_inline:
             lines.append(f"    [go-eval] {go_inline}")
@@ -1002,12 +1501,47 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
             f"({axes_brief}; * = not yet measured)"
         )
 
+    bt = report.get("backtest")
+    if isinstance(bt, Mapping):
+        lines.append("-" * 108)
+        lines.append(format_backtest_table(bt))
+
     sc = report.get("scaling_law")
-    if sc is not None:
+    f2x2 = (
+        sc.get("factorial_2x2")
+        if isinstance(sc, Mapping) and isinstance(sc.get("factorial_2x2"), Mapping)
+        else report.get("scaling_2x2")
+    )
+    if isinstance(sc, Mapping):
+        sc_status = str(sc.get("status") or ("ok" if "e_inf" in sc else "insufficient_data"))
+        if sc_status == "ok":
+            n_pts = int(sc.get("n_points", sc.get("num_points", 0)))
+            lines.append(
+                f"Scaling Law E(N,D) [{n_pts} runs]: E_inf={sc['e_inf']:.4f}, "
+                f"alpha_N={sc['alpha_n']:.2f}, alpha_D={sc['alpha_d']:.2f}, "
+                f"bottleneck={sc['bottleneck']} (dE/dlnN={sc['d_error_d_ln_n']:+.4f}, dE/dlnD={sc['d_error_d_ln_d']:+.4f})"
+            )
+        else:
+            n_pts = int(sc.get("num_points", report.get("scaling_points_count", 0)))
+            min_req = int(sc.get("min_points_required", 6))
+            if n_pts > 0:
+                lines.append(
+                    f"Scaling Law E(N,D): {sc_status} ({n_pts}/{min_req} points — {sc.get('reason') or 'need more N×D diversity'})"
+                )
+    if isinstance(f2x2, Mapping) and (f2x2.get("delta_N_effects") or f2x2.get("delta_D_effects")):
+        dn_s = (
+            f"{float(f2x2['mean_delta_N']):+.4f}"
+            if isinstance(f2x2.get("mean_delta_N"), (int, float))
+            else "-"
+        )
+        dd_s = (
+            f"{float(f2x2['mean_delta_D']):+.4f}"
+            if isinstance(f2x2.get("mean_delta_D"), (int, float))
+            else "-"
+        )
         lines.append(
-            f"Scaling Law E(N,D) [{sc['n_points']} runs]: E_inf={sc['e_inf']:.4f}, "
-            f"alpha_N={sc['alpha_n']:.2f}, alpha_D={sc['alpha_d']:.2f}, "
-            f"bottleneck={sc['bottleneck']} (dE/dlnN={sc['d_error_d_ln_n']:+.4f}, dE/dlnD={sc['d_error_d_ln_d']:+.4f})"
+            f"Scaling 2x2 Observed [{f2x2.get('num_observations', 0)} obs, {f2x2.get('num_cells', 0)} cells, "
+            f"complete={bool(f2x2.get('is_complete_2x2'))}]: delta_N={dn_s}, delta_D={dd_s}"
         )
     lines.append("=" * 108)
     return "\n".join(lines)
@@ -1018,8 +1552,11 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 _STATUS_BADGE_STYLE: dict[str, tuple[str, str]] = {
+    "WARMUP": ("#e2e8f0", "#475569"),
     "GREEN": ("#dcfce7", "#166534"),
     "BLUE_CHECK_LEAK": ("#dbeafe", "#1e40af"),
+    "YELLOW_DIAGNOSTIC": ("#fef3c7", "#92400e"),
+    "YELLOW_CHECK_GATE": ("#ffedd5", "#c2410c"),
     "YELLOW_PLATEAU": ("#fef9c3", "#854d0e"),
     "YELLOW_DOMAIN_DRIFT": ("#ffedd5", "#9a3412"),
     "RED_UNDERPERFORM": ("#fee2e2", "#991b1b"),
@@ -1029,54 +1566,434 @@ _STATUS_BADGE_STYLE: dict[str, tuple[str, str]] = {
     "NO_PHASE": ("#f1f5f9", "#475569"),
 }
 
+_STATUS_BADGE_META: dict[str, tuple[str, str]] = {
+    "WARMUP": ("WARMUP · недостаточно данных", "Стадия прогрева: недостаточно эпох для адаптивного прогноза"),
+    "YELLOW_DIAGNOSTIC": ("YELLOW_DIAGNOSTIC", "Диагностическое предупреждение (требует проверки, не авария)"),
+    "YELLOW_CHECK_GATE": ("YELLOW_CHECK_GATE", "Рекомендательный запрос на проверку (advisory gate check)"),
+}
+
 
 def _status_badge_html(status: str) -> str:
     bg, fg = _STATUS_BADGE_STYLE.get(status, ("#f1f5f9", "#334155"))
+    display_lbl, title_txt = _STATUS_BADGE_META.get(status, (status, ""))
+    title_attr = f' title="{html.escape(title_txt)}"' if title_txt else ""
     return (
-        f'<span class="badge" style="background:{bg};color:{fg};">'
-        f"{html.escape(status)}</span>"
+        f'<span class="badge" style="background:{bg};color:{fg};"{title_attr}>'
+        f"{html.escape(display_lbl)}</span>"
     )
 
 
+def _watchdog_badge_html(watchdog: Mapping[str, Any] | None) -> str:
+    """Render concise Heartbeat/Sync badges for a run card when ``heartbeat.json`` is present."""
+    if not isinstance(watchdog, Mapping) or not watchdog.get("status"):
+        return ""
+    status = str(watchdog["status"])
+    state = str(watchdog.get("state") or "—")
+    prog_age = _format_duration_sec(watchdog.get("progress_age_sec"))
+
+    if status.startswith("ALERT_") or status == "INVALID_HEARTBEAT":
+        hb_cls = "badge-err"
+    elif status.startswith("WARN_"):
+        hb_cls = "badge-warn"
+    elif status in ("OK", "FINISHED"):
+        hb_cls = "badge-ok"
+    else:
+        hb_cls = "badge-neutral"
+
+    pills: list[str] = [
+        (
+            f"<span class='badge {hb_cls}'>Heartbeat: {html.escape(status)} "
+            f"({html.escape(state)}, {html.escape(prog_age)})</span>"
+        )
+    ]
+
+    sync_age_sec = watchdog.get("sync_age_sec")
+    sync_fails = int(watchdog.get("sync_consecutive_failures") or 0)
+    sync_err = watchdog.get("last_sync_error")
+    sync_ep = watchdog.get("last_synced_ckpt_epoch")
+    sync_step = watchdog.get("last_synced_ckpt_step")
+    sync_ok = int(watchdog.get("sync_ok_count") or 0)
+
+    if sync_age_sec is not None or sync_fails > 0 or sync_err or sync_ok > 0:
+        if status == "ALERT_SYNC_STALE" or sync_fails >= 3:
+            s_cls = "badge-err"
+        elif sync_fails > 0 or status == "WARN_SYNC_FAILING":
+            s_cls = "badge-warn"
+        else:
+            s_cls = "badge-ok"
+        s_bits: list[str] = []
+        if sync_ep is not None and sync_step is not None:
+            s_bits.append(f"ep {int(sync_ep) + 1}/step {int(sync_step)}")
+        elif sync_step is not None:
+            s_bits.append(f"step {int(sync_step)}")
+        if sync_age_sec is not None:
+            s_bits.append(f"{_format_duration_sec(sync_age_sec)} ago")
+        if sync_fails > 0:
+            s_bits.append(f"fail×{sync_fails}")
+        if sync_err:
+            s_bits.append(str(sync_err)[:48])
+        sync_label = ", ".join(s_bits) if s_bits else "synced"
+        pills.append(f"<span class='badge {s_cls}'>Sync: {html.escape(sync_label)}</span>")
+
+    return f"<div class='watchdog-badges'>{' '.join(pills)}</div>"
+
+
 def _go_eval_badges_html(meta: Mapping[str, Any] | None) -> str:
-    """Render compact HTML pill badges for Go-eval & ONNX parity metrics when present."""
+    """Render separated HTML pill badges for Model (ONNX), MusicXML E2E breakdown, and provenance."""
     if not isinstance(meta, Mapping):
         return ""
-    pills: list[str] = []
 
-    sosna = meta.get("sosna_score")
-    if isinstance(sosna, (int, float)) and math.isfinite(float(sosna)):
-        sp, st = meta.get("sosna_passed"), meta.get("sosna_total")
-        lbl = f"sosna={float(sosna):.4f} ({int(sp)}/{int(st)})" if (sp is not None and st is not None) else f"sosna={float(sosna):.4f}"
-        cls = "badge-ok" if float(sosna) >= 0.92 else "badge-go"
-        pills.append(f"<span class='badge {cls}'>{html.escape(lbl)}</span>")
+    e2e = meta.get("e2e_musicxml") if isinstance(meta.get("e2e_musicxml"), Mapping) else {}
+    prov = meta.get("provenance") if isinstance(meta.get("provenance"), Mapping) else {}
 
-    p36_p, p36_t, p36_r = meta.get("probev36_pass"), meta.get("probev36_total"), meta.get("probev36_ratio")
-    if p36_p is not None and p36_t is not None:
-        pills.append(f"<span class='badge badge-go'>probev36={int(p36_p)}/{int(p36_t)}</span>")
-    elif isinstance(p36_r, (int, float)) and math.isfinite(float(p36_r)):
-        pills.append(f"<span class='badge badge-go'>probev36={float(p36_r):.3f}</span>")
-
+    model_pills: list[str] = []
     ort_d = meta.get("ort_max_abs_diff")
-    if isinstance(ort_d, (int, float)) and math.isfinite(float(ort_d)):
+    if isinstance(ort_d, (int, float)) and not isinstance(ort_d, bool) and math.isfinite(float(ort_d)):
         ort_cls = "badge-ok" if float(ort_d) < 1e-4 else "badge-err"
-        pills.append(f"<span class='badge {ort_cls}'>ort_diff={float(ort_d):.2e}</span>")
+        model_pills.append(f"<span class='badge {ort_cls}'>ort_diff={float(ort_d):.2e}</span>")
 
     int8_d = meta.get("int8_miou_delta")
-    if isinstance(int8_d, (int, float)) and math.isfinite(float(int8_d)):
+    if isinstance(int8_d, (int, float)) and not isinstance(int8_d, bool) and math.isfinite(float(int8_d)):
         i8_cls = "badge-ok" if float(int8_d) >= -0.005 else "badge-warn"
-        pills.append(f"<span class='badge {i8_cls}'>int8_Δ={float(int8_d):+.4f}</span>")
+        model_pills.append(f"<span class='badge {i8_cls}'>int8_Δ={float(int8_d):+.4f}</span>")
 
     lat_ms = meta.get("latency_ms")
-    if isinstance(lat_ms, (int, float)) and math.isfinite(float(lat_ms)):
-        pills.append(f"<span class='badge badge-go'>latency={float(lat_ms):.1f}ms</span>")
+    if isinstance(lat_ms, (int, float)) and not isinstance(lat_ms, bool) and math.isfinite(float(lat_ms)):
+        model_pills.append(f"<span class='badge badge-go'>latency={float(lat_ms):.1f}ms</span>")
+
+    e2e_pills: list[str] = []
+    sosna = meta.get("sosna_score") if meta.get("sosna_score") is not None else e2e.get("sosna_score")
+    if isinstance(sosna, (int, float)) and not isinstance(sosna, bool) and math.isfinite(float(sosna)):
+        sp = meta.get("sosna_passed") if meta.get("sosna_passed") is not None else e2e.get("sosna_passed")
+        st = meta.get("sosna_total") if meta.get("sosna_total") is not None else e2e.get("sosna_total")
+        lbl = f"sosna={float(sosna):.4f} ({int(sp)}/{int(st)})" if (sp is not None and st is not None) else f"sosna={float(sosna):.4f}"
+        cls = "badge-ok" if float(sosna) >= 0.92 else "badge-go"
+        e2e_pills.append(f"<span class='badge {cls}'>{html.escape(lbl)}</span>")
+
+    for lbl_k, sk, pk, tk, ok_thr in (
+        ("P1–P3", "sosna_p1_p3", "sosna_p1_p3_passed", "sosna_p1_p3_total", 0.99),
+        ("rhythm", "sosna_rhythm", "sosna_rhythm_passed", "sosna_rhythm_total", 0.99),
+        ("exact_measures", "exact_measures", "exact_measures_passed", "exact_measures_total", 0.90),
+    ):
+        raw_s = e2e.get(sk) if sk in e2e else meta.get(sk)
+        if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and math.isfinite(float(raw_s)):
+            rp = e2e.get(pk) if pk in e2e else meta.get(pk)
+            rt = e2e.get(tk) if tk in e2e else meta.get(tk)
+            txt = f"{lbl_k}={float(raw_s):.4f} ({int(rp)}/{int(rt)})" if (rp is not None and rt is not None) else f"{lbl_k}={float(raw_s):.4f}"
+            cls = "badge-ok" if float(raw_s) >= ok_thr else "badge-go"
+            e2e_pills.append(f"<span class='badge {cls}'>{html.escape(txt)}</span>")
+
+    p4_off = _clean_optional_str(e2e.get("sosna_p4_offset") or meta.get("sosna_p4_offset"))
+    if p4_off is not None:
+        e2e_pills.append(f"<span class='badge badge-warn'>P4 offset: {html.escape(p4_off)}</span>")
+
+    slur_f1 = e2e.get("slur_both_notes_f1") if "slur_both_notes_f1" in e2e else meta.get("slur_both_notes_f1")
+    if isinstance(slur_f1, (int, float)) and not isinstance(slur_f1, bool) and math.isfinite(float(slur_f1)):
+        s_cls = "badge-ok" if float(slur_f1) >= 0.85 else "badge-go"
+        e2e_pills.append(f"<span class='badge {s_cls}'>slur_both_f1={float(slur_f1):.4f}</span>")
+
+    p36_p = meta.get("probev36_pass") if meta.get("probev36_pass") is not None else e2e.get("probev36_pass")
+    p36_t = meta.get("probev36_total") if meta.get("probev36_total") is not None else e2e.get("probev36_total")
+    p36_r = meta.get("probev36_ratio") if meta.get("probev36_ratio") is not None else e2e.get("probev36_ratio")
+    if p36_p is not None and p36_t is not None:
+        e2e_pills.append(f"<span class='badge badge-go'>probev36={int(p36_p)}/{int(p36_t)}</span>")
+    elif isinstance(p36_r, (int, float)) and not isinstance(p36_r, bool) and math.isfinite(float(p36_r)):
+        e2e_pills.append(f"<span class='badge badge-go'>probev36={float(p36_r):.3f}</span>")
 
     tickets = meta.get("closed_tickets")
     if isinstance(tickets, Sequence) and not isinstance(tickets, str) and len(tickets) > 0:
         t_str = ", ".join(str(t) for t in tickets)
-        pills.append(f"<span class='badge badge-ok'>tickets: {html.escape(t_str)}</span>")
+        e2e_pills.append(f"<span class='badge badge-ok'>tickets: {html.escape(t_str)}</span>")
 
-    return " ".join(pills)
+    prov_items: list[str] = []
+    for p_lbl, p_key in (
+        ("weights_sha256", "weights_sha256"),
+        ("reference_sha256", "reference_sha256"),
+        ("go_builder", "go_builder_version"),
+        ("tiling", "tiling_params"),
+    ):
+        p_val = _clean_optional_str(prov.get(p_key) or meta.get(p_key))
+        if p_val is not None:
+            prov_items.append(f"<span class='prov-item'>{html.escape(p_lbl)}=<code>{html.escape(p_val)}</code></span>")
+
+    blocks: list[str] = []
+    if model_pills:
+        blocks.append(
+            "<div class='go-group'><span class='go-group-lbl'>Model (ONNX):</span> "
+            + " ".join(model_pills)
+            + "</div>"
+        )
+    if e2e_pills:
+        blocks.append(
+            "<div class='go-group'><span class='go-group-lbl'>MusicXML E2E:</span> "
+            + " ".join(e2e_pills)
+            + "</div>"
+        )
+    if prov_items:
+        blocks.append(
+            "<div class='go-group go-provenance'><span class='go-group-lbl'>Provenance:</span> "
+            + " ".join(prov_items)
+            + "</div>"
+        )
+    return "".join(blocks)
+
+
+def _format_compact_scale(val: float) -> str:
+    if val >= 1_000_000.0:
+        return f"{val / 1_000_000.0:.2f}M"
+    if val >= 1_000.0:
+        return f"{val / 1_000.0:.1f}k"
+    return f"{val:.0f}"
+
+
+def _render_scaling_section_html(report: Mapping[str, Any]) -> str:
+    """Render Scaling Law E(N, D) status + Observed 2×2 Factorial scaling table (Point #9)."""
+    scaling = report.get("scaling_law")
+    f2x2 = (
+        scaling.get("factorial_2x2")
+        if isinstance(scaling, Mapping) and isinstance(scaling.get("factorial_2x2"), Mapping)
+        else report.get("scaling_2x2")
+    )
+    sc_status = (
+        str(scaling.get("status") or ("ok" if "e_inf" in scaling else "insufficient_data"))
+        if isinstance(scaling, Mapping)
+        else "insufficient_data"
+    )
+
+    if isinstance(scaling, Mapping) and sc_status == "ok":
+        n_pts = int(scaling.get("n_points", scaling.get("num_points", 0)))
+        fit_summary_html = (
+            f"<p>5-параметрический фит по <strong>{n_pts}</strong> прогонам (RMSE={scaling['rmse']:.4f}): "
+            f"<code>E_inf={scaling['e_inf']:.4f}</code>, "
+            f"<code>alpha_N={scaling['alpha_n']:.3f}</code>, "
+            f"<code>alpha_D={scaling['alpha_d']:.3f}</code></p>"
+            f"<p>Чувствительность на фронте (N={_format_compact_scale(float(scaling['frontier_n']))}, "
+            f"D={_format_compact_scale(float(scaling['frontier_d']))}): "
+            f"<code>∂E/∂ln N = {scaling['d_error_d_ln_n']:+.4f}</code> vs "
+            f"<code>∂E/∂ln D = {scaling['d_error_d_ln_d']:+.4f}</code> → "
+            f"<strong>Рекомендация: {html.escape(str(scaling['bottleneck']))}</strong></p>"
+        )
+    else:
+        n_pts = (
+            int(scaling.get("num_points", report.get("scaling_points_count", 0)))
+            if isinstance(scaling, Mapping)
+            else int(report.get("scaling_points_count", 0))
+        )
+        min_req = int(scaling.get("min_points_required", 6)) if isinstance(scaling, Mapping) else 6
+        reason_txt = (
+            str(scaling.get("reason") or "")
+            if isinstance(scaling, Mapping)
+            else ""
+        )
+        reason_part = f" ({html.escape(reason_txt)})" if reason_txt else ""
+        fit_summary_html = (
+            f"<p class='muted'>5-параметрический фит E(N, D): "
+            f"<span class='badge badge-neutral'>{html.escape(sc_status)}</span> — "
+            f"собрано <strong>{n_pts}</strong> из <strong>{min_req}</strong> точек{reason_part}.</p>"
+        )
+
+    f2x2_html = ""
+    if isinstance(f2x2, Mapping) and (
+        f2x2.get("cells") or f2x2.get("delta_N_effects") or f2x2.get("delta_D_effects")
+    ):
+        is_complete = bool(f2x2.get("is_complete_2x2"))
+        mean_dn = f2x2.get("mean_delta_N")
+        mean_dd = f2x2.get("mean_delta_D")
+        kpi_pills: list[str] = [
+            (
+                f"<span class='badge {'badge-ok' if is_complete else 'badge-neutral'}'>"
+                f"{'Complete 2×2 grid' if is_complete else 'Partial N×D grid'}</span>"
+            ),
+            f"<span class='kpi-pill'><code>observations</code>: <strong>{int(f2x2.get('num_observations', 0))}</strong></span>",
+            f"<span class='kpi-pill'><code>cells</code>: <strong>{int(f2x2.get('num_cells', 0))}</strong></span>",
+        ]
+        if isinstance(mean_dn, (int, float)) and math.isfinite(float(mean_dn)):
+            kpi_pills.append(
+                f"<span class='kpi-pill'><code>mean delta_N</code>: <strong>{float(mean_dn):+.4f}</strong></span>"
+            )
+        if isinstance(mean_dd, (int, float)) and math.isfinite(float(mean_dd)):
+            kpi_pills.append(
+                f"<span class='kpi-pill'><code>mean delta_D</code>: <strong>{float(mean_dd):+.4f}</strong></span>"
+            )
+
+        cells_rows: list[str] = []
+        for c in f2x2.get("cells") or []:
+            cells_rows.append(
+                "<tr>"
+                f"<td class='num'>{_format_compact_scale(float(c['num_params']))}</td>"
+                f"<td class='num'>{_format_compact_scale(float(c['num_samples']))}</td>"
+                f"<td class='num'>{int(c.get('count', 1))}</td>"
+                f"<td class='num'>{float(c['metric_mean']):.4f} ± {float(c.get('metric_std', 0.0)):.4f}</td>"
+                f"<td class='num'>{float(c['error_mean']):.4f} ± {float(c.get('error_std', 0.0)):.4f}</td>"
+                "</tr>"
+            )
+
+        delta_rows: list[str] = []
+        for e in f2x2.get("delta_N_effects") or []:
+            delta_rows.append(
+                "<tr>"
+                "<td><span class='badge badge-go'>delta_N</span></td>"
+                f"<td>N: {_format_compact_scale(float(e['n_small']))} → {_format_compact_scale(float(e['n_large']))} "
+                f"({float(e['n_ratio']):.2f}×) @ D={_format_compact_scale(float(e['fixed_num_samples']))}</td>"
+                f"<td class='num'>{float(e['metric_small']):.4f} → {float(e['metric_large']):.4f}</td>"
+                f"<td class='num'><strong>{float(e['delta_metric']):+.4f}</strong></td>"
+                f"<td class='num'>{float(e['delta_error']):+.4f}</td>"
+                "</tr>"
+            )
+        for e in f2x2.get("delta_D_effects") or []:
+            delta_rows.append(
+                "<tr>"
+                "<td><span class='badge badge-ok'>delta_D</span></td>"
+                f"<td>D: {_format_compact_scale(float(e['d_small']))} → {_format_compact_scale(float(e['d_large']))} "
+                f"({float(e['d_ratio']):.2f}×) @ N={_format_compact_scale(float(e['fixed_num_params']))}</td>"
+                f"<td class='num'>{float(e['metric_small']):.4f} → {float(e['metric_large']):.4f}</td>"
+                f"<td class='num'><strong>{float(e['delta_metric']):+.4f}</strong></td>"
+                f"<td class='num'>{float(e['delta_error']):+.4f}</td>"
+                "</tr>"
+            )
+
+        cells_tbl = (
+            "<div class='subcard'><h4>Наблюдаемые ячейки (N × D)</h4>"
+            "<table class='tbl compact'><thead><tr>"
+            "<th class='num'>N (params)</th><th class='num'>D (samples)</th><th class='num'>Runs</th>"
+            "<th class='num'>Metric mean ± std</th><th class='num'>Error mean ± std</th>"
+            f"</tr></thead><tbody>{''.join(cells_rows)}</tbody></table></div>"
+            if cells_rows
+            else ""
+        )
+        deltas_tbl = (
+            "<div class='subcard'><h4>Наблюдаемые разности 2×2 (delta_N vs delta_D)</h4>"
+            "<table class='tbl compact'><thead><tr>"
+            "<th>Ось</th><th>Сравнение</th><th class='num'>Metric</th>"
+            "<th class='num'>ΔMetric</th><th class='num'>ΔError</th>"
+            f"</tr></thead><tbody>{''.join(delta_rows)}</tbody></table></div>"
+            if delta_rows
+            else ""
+        )
+        caveat = str(
+            f2x2.get("effort_caveat")
+            or "Equal relative error reduction does not imply equal engineering or compute effort."
+        )
+        f2x2_html = (
+            f"<div class='kpi-strip'>{''.join(kpi_pills)}</div>"
+            f"<div class='grid-2'>{cells_tbl}{deltas_tbl}</div>"
+            f"<p class='muted' style='margin-top:8px;'>Примечание: одинаковая доля снятой ошибки вдоль N и D не доказывает "
+            f"одинаковую инженерную или вычислительную трудоёмкость ({html.escape(caveat)}).</p>"
+        )
+
+    return (
+        "<section class='card' id='scaling-panel'>"
+        "<h3>Закон масштабирования E(N, D) и наблюдаемая матрица 2×2 (delta_N / delta_D)</h3>"
+        f"{fit_summary_html}"
+        f"{f2x2_html}"
+        "</section>"
+    )
+
+
+def _render_backtest_section_html(report: Mapping[str, Any]) -> str:
+    """Render Backtest Evaluation panel in ``report.html`` when ``--backtest`` data is present."""
+    bt = report.get("backtest")
+    if not isinstance(bt, Mapping):
+        return ""
+
+    num_runs = int(bt.get("num_runs", 0))
+    horizons = list(bt.get("horizons") or [])
+    per_run = list(bt.get("per_run") or [])
+
+    if not horizons:
+        return (
+            "<section class='card' id='backtest-panel'>"
+            "<h2>Backtest Evaluation (Rolling-Origin Forecast)</h2>"
+            "<p class='muted'>Нет завершённых прогонов с ≥ 4 эпохами и известной фазой для бэктестинга.</p>"
+            "</section>"
+        )
+
+    agg_rows: list[str] = []
+    for row in horizons:
+        h_val = float(row.get("horizon", 0.0))
+        ens_mae = row.get("ensemble_mae")
+        naive_mae = row.get("naive_mae")
+        gain_txt = "—"
+        if isinstance(ens_mae, (int, float)) and isinstance(naive_mae, (int, float)):
+            diff = float(naive_mae) - float(ens_mae)
+            gain_txt = f"{diff:+.4f}"
+        cov = float(row.get("pi95_coverage", 0.0))
+        fs_cnt = int(row.get("false_stop_count", 0))
+        fs_rate = float(row.get("false_stop_rate", 0.0))
+        saved = float(row.get("total_gpu_hours_saved", 0.0))
+        agg_rows.append(
+            "<tr>"
+            f"<td><strong>{h_val * 100:.0f}%</strong> <span class='muted'>({h_val:.2f})</span></td>"
+            f"<td class='num'>{int(row.get('num_runs', 0))}</td>"
+            f"<td class='num'>{_fmt_opt(ens_mae)}</td>"
+            f"<td class='num'>{_fmt_opt(naive_mae)}</td>"
+            f"<td class='num'>{gain_txt}</td>"
+            f"<td class='num'>{cov * 100:.1f}%</td>"
+            f"<td class='num'>{fs_cnt} ({fs_rate * 100:.1f}%)</td>"
+            f"<td class='num'>{saved:.2f}</td>"
+            "</tr>"
+        )
+
+    detail_rows: list[str] = []
+    for run_bt in per_run:
+        rid = html.escape(str(run_bt.get("run_id") or "unnamed"))
+        ph = html.escape(str(run_bt.get("phase") or ""))
+        for hr in run_bt.get("horizons") or []:
+            h_v = float(hr.get("horizon", 0.0))
+            in_pi = "yes" if hr.get("within_95_pi") else "no"
+            fs_lbl = "YES" if hr.get("false_stop") else "no"
+            detail_rows.append(
+                "<tr>"
+                f"<td><code>{rid}</code></td>"
+                f"<td>{ph}</td>"
+                f"<td class='num'>{h_v * 100:.0f}% (ep {int(hr.get('cut_epoch', 0))}/{int(hr.get('total_epochs', 0))})</td>"
+                f"<td>{html.escape(str(hr.get('stage') or ''))}</td>"
+                f"<td>{_status_badge_html(str(hr.get('status') or 'NO_PHASE'))}</td>"
+                f"<td class='num'>{_fmt_opt(hr.get('actual_final'))}</td>"
+                f"<td class='num'>{_fmt_opt(hr.get('ensemble_pred'))} ± {_fmt_opt(hr.get('ensemble_std'), digits=3)}</td>"
+                f"<td class='num'>{_fmt_opt(hr.get('naive_pred'))}</td>"
+                f"<td class='num'>{_fmt_opt(hr.get('ensemble_abs_err'))}</td>"
+                f"<td class='num'>{_fmt_opt(hr.get('naive_abs_err'))}</td>"
+                f"<td class='num'>{in_pi}</td>"
+                f"<td class='num'>{fs_lbl}</td>"
+                f"<td class='num'>{float(hr.get('gpu_hours_saved', 0.0)):.2f}</td>"
+                "</tr>"
+            )
+
+    details_html = (
+        "<details class='subcard'>"
+        f"<summary><strong>Детализация бэктеста по прогонам ({len(detail_rows)} срезов)</strong></summary>"
+        "<div class='tbl-scroll'><table class='tbl compact'><thead><tr>"
+        "<th>Run ID</th><th>Фаза</th><th class='num'>Горизонт</th><th>Стадия</th><th>Статус</th>"
+        "<th class='num'>Actual</th><th class='num'>Ens Pred</th><th class='num'>Naive Pred</th>"
+        "<th class='num'>Ens Err</th><th class='num'>Naive Err</th>"
+        "<th class='num'>In PI95</th><th class='num'>False Stop</th><th class='num'>GPU-h Saved</th>"
+        f"</tr></thead><tbody>{''.join(detail_rows)}</tbody></table></div></details>"
+        if detail_rows
+        else ""
+    )
+
+    return (
+        "<section class='card' id='backtest-panel'>"
+        "<h2>Backtest Evaluation (Rolling-Origin Forecast vs Naive Baseline)</h2>"
+        f"<p class='muted'>Оценено прогонов (≥ 4 эпох): <strong>{num_runs}</strong></p>"
+        "<div class='grid-2'>"
+        "<div class='subcard'>"
+        "<h4>Агрегированные метрики по горизонтам</h4>"
+        "<div class='tbl-scroll'><table class='tbl compact'><thead><tr>"
+        "<th>Horizon</th><th class='num'>Runs</th><th class='num'>ens_MAE</th><th class='num'>naive_MAE</th>"
+        "<th class='num'>MAE gain</th><th class='num'>PI95_cov</th>"
+        "<th class='num'>false_stops</th><th class='num'>gpu_h_saved</th>"
+        f"</tr></thead><tbody>{''.join(agg_rows)}</tbody></table></div>"
+        "</div>"
+        "<div class='subcard'>"
+        "<h4>MAE ансамбля vs наивный прогноз по последней точке</h4>"
+        "<div id='chart-backtest-mae' class='plot-sm'></div>"
+        "</div>"
+        "</div>"
+        f"{details_html}"
+        "</section>"
+    )
 
 
 def _alert_level_badge_html(level: str) -> str:
@@ -1105,7 +2022,6 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     runs = list(report.get("runs") or [])
     macro = list(report.get("macro_timeline") or [])
     radar = dict(report.get("readiness_radar") or {})
-    scaling = report.get("scaling_law")
     generated_at = html.escape(str(report.get("generated_at_utc") or ""))
 
     # Summary table rows
@@ -1187,29 +2103,8 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             "</tr>"
         )
 
-    if scaling is not None:
-        scaling_html = (
-            "<div class='card'>"
-            "<h3>Закон масштабирования E(N, D)</h3>"
-            f"<p>Подогнан по <strong>{scaling['n_points']}</strong> прогонам (RMSE={scaling['rmse']:.4f}): "
-            f"<code>E_inf={scaling['e_inf']:.4f}</code>, "
-            f"<code>alpha_N={scaling['alpha_n']:.3f}</code>, "
-            f"<code>alpha_D={scaling['alpha_d']:.3f}</code></p>"
-            f"<p>Чувствительность на фронте (N={scaling['frontier_n']:.0f}, D={scaling['frontier_d']:.0f}): "
-            f"<code>∂E/∂ln N = {scaling['d_error_d_ln_n']:+.4f}</code> vs "
-            f"<code>∂E/∂ln D = {scaling['d_error_d_ln_d']:+.4f}</code> → "
-            f"<strong>Рекомендация: {html.escape(str(scaling['bottleneck']))}</strong></p>"
-            "</div>"
-        )
-    else:
-        n_sc = int(report.get("scaling_points_count", 0))
-        scaling_html = (
-            "<div class='card'>"
-            "<h3>Закон масштабирования E(N, D)</h3>"
-            f"<p class='muted'>Недостаточно разнообразных прогонов для фита E(N, D): "
-            f"собрано {n_sc} точек (нужно ≥ 4 с разными N и D).</p>"
-            "</div>"
-        )
+    scaling_html = _render_scaling_section_html(report)
+    backtest_html = _render_backtest_section_html(report)
 
     # Per-run sections (charts + static per-class / per-stratum tables)
     run_sections_html: list[str] = []
@@ -1308,12 +2203,27 @@ def render_html_report(report: Mapping[str, Any]) -> str:
 
         # OCR Diagnostics & Top-20 Worst Words subcard (whenever OCR metrics or ocr_errors_top20 exist)
         ocr_errors = lat.get("ocr_errors_top20")
-        ocr_metric_keys = ("oracle_cer", "pred_box_cer", "ocr_detector_gap", "box_f1", "diacritic_acc", "ctc_blank_ratio")
+        ocr_metric_keys = (
+            "oracle_cer",
+            "pred_box_cer",
+            "ocr_detector_gap",
+            "box_f1",
+            "diacritic_acc",
+            "ctc_blank_ratio",
+            "ctc_empty_pred_ratio",
+            "ctc_pred_gt_len_ratio",
+        )
         has_ocr = any(lat.get(k) is not None for k in ocr_metric_keys) or (
             isinstance(ocr_errors, list) and len(ocr_errors) > 0
         )
         ocr_html = ""
         if has_ocr:
+            empty_pred_val = lat.get("ctc_empty_pred_ratio")
+            oracle_cer_val = lat.get("oracle_cer")
+            ctc_corroborated = (
+                (isinstance(empty_pred_val, (int, float)) and float(empty_pred_val) >= 0.50)
+                or (isinstance(oracle_cer_val, (int, float)) and float(oracle_cer_val) >= 0.85)
+            )
             ocr_kpis: list[str] = []
             for lbl, key, signed in (
                 ("oracle_cer", "oracle_cer", False),
@@ -1322,15 +2232,25 @@ def render_html_report(report: Mapping[str, Any]) -> str:
                 ("box_f1", "box_f1", False),
                 ("diacritic_acc", "diacritic_acc", False),
                 ("ctc_blank_ratio", "ctc_blank_ratio", False),
+                ("ctc_empty_pred_ratio", "ctc_empty_pred_ratio", False),
+                ("ctc_pred_gt_len_ratio", "ctc_pred_gt_len_ratio", False),
             ):
                 val = lat.get(key)
                 if val is not None:
                     warn_cls = ""
                     if key == "ocr_detector_gap" and float(val) > 0.03:
                         warn_cls = " kpi-warn"
-                    elif key == "ctc_blank_ratio" and float(val) > 0.92:
-                        warn_cls = " kpi-err"
-                    elif key == "diacritic_acc" and float(val) < 0.99:
+                    elif key == "ctc_blank_ratio" and float(val) > 0.95:
+                        warn_cls = " kpi-err" if ctc_corroborated else " kpi-warn"
+                    elif key == "ctc_empty_pred_ratio":
+                        if float(val) >= 0.50:
+                            warn_cls = " kpi-err"
+                        elif float(val) >= 0.20:
+                            warn_cls = " kpi-warn"
+                    elif (
+                        (key == "ctc_pred_gt_len_ratio" and (float(val) < 0.50 or float(val) > 1.50))
+                        or (key == "diacritic_acc" and float(val) < 0.99)
+                    ):
                         warn_cls = " kpi-warn"
                     ocr_kpis.append(
                         f"<span class='kpi-pill{warn_cls}'><code>{lbl}</code>: "
@@ -1436,6 +2356,19 @@ def render_html_report(report: Mapping[str, Any]) -> str:
                 "</div>"
             )
 
+        # Diagnostic warnings subcard (Point #7: non-fatal warnings distinct from RED_DIVERGENCE alerts)
+        diag_warnings = r.get("diagnostic_warnings") or (fc.get("diagnostic_warnings") if fc else None) or []
+        diag_html = ""
+        if diag_warnings:
+            diag_items = "".join(f"<li>{html.escape(str(w))}</li>" for w in diag_warnings)
+            diag_html = (
+                "<div class='subcard subcard-warn'>"
+                f"<h4>Diagnostic Warnings ({len(diag_warnings)})</h4>"
+                f"<ul class='diag-list'>{diag_items}</ul>"
+                "</div>"
+            )
+
+        run_watchdog_html = _watchdog_badge_html(r.get("watchdog"))
         run_go_badges = _go_eval_badges_html(r.get("go_eval") or lat)
         run_go_html = f"<div class='go-badges'>{run_go_badges}</div>" if run_go_badges else ""
 
@@ -1443,6 +2376,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             f"<section class='card run-card' id='run-{idx}'>"
             f"<div class='run-head'><h3>{rid_esc} <span class='muted'>({html.escape(str(r['phase']))})</span></h3>"
             f"{_status_badge_html(status)}</div>"
+            f"{run_watchdog_html}"
             f"{run_go_html}"
             f"<p class='muted'>experiment={html.escape(str(r.get('experiment') or ''))} | "
             f"git={html.escape(str(r.get('git_sha') or 'n/a'))} | "
@@ -1452,6 +2386,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             f"v6_all23={_fmt_opt(lat.get('miou_v6_all23'))} | "
             f"overlap_f1={_fmt_opt(lat.get('overlap_pixel_f1'))} | "
             f"ema_gap={_fmt_opt(lat.get('ema_vs_raw_gap'), signed=True)}</p>"
+            f"{diag_html}"
             f"{alerts_html}"
             f"{charts_grid}"
             f"{canary_html}"
@@ -1461,8 +2396,8 @@ def render_html_report(report: Mapping[str, Any]) -> str:
             "</section>"
         )
 
-    # Escape </script> safely inside embedded JSON payload
-    payload_json = json.dumps(report, ensure_ascii=False).replace("</", "<\\/")
+    # Escape </script> safely inside embedded JSON payload and forbid literal NaN/Infinity
+    payload_json = json.dumps(_json_safe(report), ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
     recomp_banner = ""
     if report.get("recomputed_rare_classes"):
         recomp_banner = (
@@ -1522,14 +2457,22 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     }}
     .badge-go {{ background: #e0e7ff; color: #3730a3; }}
     .badge-ok {{ background: #dcfce7; color: #166534; }}
-    .badge-warn {{ background: #fef9c3; color: #854d0e; }}
+    .badge-warn {{ background: #fef3c7; color: #92400e; }}
     .badge-err {{ background: #fee2e2; color: #991b1b; }}
-    .go-badges {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }}
+    .badge-neutral {{ background: #e2e8f0; color: #475569; }}
+    .go-badges {{ display: flex; flex-direction: column; gap: 4px; margin: 6px 0 4px; }}
+    .go-group {{ display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }}
+    .go-group-lbl {{ font-size: 0.76rem; font-weight: 600; color: #475569; margin-right: 2px; }}
+    .go-provenance {{ font-size: 0.78rem; color: #475569; }}
+    .prov-item {{ background: #f8fafc; border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; }}
+    .watchdog-badges {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }}
     .kpi-strip {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; font-size: 0.85rem; }}
     .kpi-pill {{ background: #f1f5f9; border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; }}
     .kpi-warn {{ background: #fef9c3; border-color: #fde047; color: #854d0e; }}
     .kpi-err {{ background: #fee2e2; border-color: #fca5a5; color: #991b1b; }}
     .subcard-alert {{ border-color: #fca5a5; background: #fffbfb; }}
+    .subcard-warn {{ border-color: #fcd34d; background: #fffdf2; }}
+    .diag-list {{ margin: 4px 0 0 18px; padding: 0; font-size: 0.86rem; color: #92400e; }}
     .tag-warn {{
       display: inline-block; background: #fef3c7; color: #92400e;
       font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; margin-left: 4px;
@@ -1608,6 +2551,8 @@ def render_html_report(report: Mapping[str, Any]) -> str:
 
   {scaling_html}
 
+  {backtest_html}
+
   <h2>3. Детализация по прогонам</h2>
   {"".join(run_sections_html)}
 </div>
@@ -1679,6 +2624,17 @@ window.addEventListener('DOMContentLoaded', () => {{
       polar: {{ radialaxis: {{ visible: true, range: [0, 1.2] }} }},
       legend: {{ orientation: 'h', y: -0.15 }}
     }}, cfg);
+  }}
+
+  // 2b. Backtest Evaluation MAE bar chart
+  const bt = data.backtest;
+  const btEl = document.getElementById('chart-backtest-mae');
+  if (btEl && bt && Array.isArray(bt.horizons) && bt.horizons.length > 0) {{
+    const hLabels = bt.horizons.map(h => `${{Math.round(h.horizon * 100)}}%`);
+    Plotly.newPlot(btEl, [
+      {{ x: hLabels, y: bt.horizons.map(h => h.ensemble_mae), name: 'Ensemble MAE', type: 'bar', marker: {{ color: '#2563eb' }} }},
+      {{ x: hLabels, y: bt.horizons.map(h => h.naive_mae), name: 'Naive Last-Point MAE', type: 'bar', marker: {{ color: '#94a3b8' }} }}
+    ], {{ ...baseLayout, barmode: 'group', xaxis: {{ title: 'Horizon' }}, yaxis: {{ title: 'MAE (lower is better)' }} }}, cfg);
   }}
 
   // 3. Per-run charts
@@ -2074,7 +3030,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--registry",
         type=Path,
         default=None,
-        help="Path to runs/registry.jsonl (defaults to <runs-dir>/registry.jsonl)",
+        help="Path to per-run registry directory (default: registry/) or legacy .jsonl file",
     )
     parser.add_argument(
         "--out",
@@ -2111,6 +3067,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Open generated HTML report in a Pane browser split tab (requires runpane)",
     )
 
+    # External watchdog mode (Point #3)
+    parser.add_argument(
+        "--check-watchdog",
+        action="store_true",
+        help="Inspect heartbeat.json across discovered runs and print external watchdog table",
+    )
+    parser.add_argument(
+        "--train-stall-sec",
+        type=float,
+        default=900.0,
+        help="Watchdog stall threshold in seconds for active training states (default: 900.0)",
+    )
+    parser.add_argument(
+        "--validate-stall-sec",
+        type=float,
+        default=1800.0,
+        help="Watchdog stall threshold in seconds for slow validate/canary states (default: 1800.0)",
+    )
+    parser.add_argument(
+        "--sync-stale-sec",
+        type=float,
+        default=3600.0,
+        help="Watchdog stale threshold in seconds for remote checkpoint sync (default: 3600.0)",
+    )
+    parser.add_argument(
+        "--watchdog-fail-on-alert",
+        action="store_true",
+        help="Exit with code 2 from --check-watchdog when any run has is_alert=True",
+    )
+
+    # Rolling-origin forecast backtesting mode (Point #8)
+    parser.add_argument(
+        "--backtest",
+        action="store_true",
+        help="Run rolling-origin forecast backtesting on runs with >= 4 epochs",
+    )
+    parser.add_argument(
+        "--backtest-horizons",
+        type=str,
+        default="0.25,0.40,0.60",
+        help="Comma-separated fractional horizons for --backtest (default: 0.25,0.40,0.60)",
+    )
+
     # Frozen ONNX baseline mode
     parser.add_argument(
         "--eval-onnx-baseline",
@@ -2134,11 +3133,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--change-tag", type=str, default=None)
     parser.add_argument("--notes", type=str, default=None)
 
-    # Go acceptance importer mode (Stage M3)
+    # Go acceptance importer mode (Stage M3 / Point #6)
     parser.add_argument(
         "--record-go-eval",
         action="store_true",
-        help="Record Go acceptance / ONNX parity metrics into registry.jsonl",
+        help="Record Model-level ONNX parity + Go E2E MusicXML breakdown & provenance into registry",
     )
     parser.add_argument("--run-id", type=str, default=None, help="Run identifier for --record-go-eval")
     parser.add_argument("--go-phase", type=str, default=None, help="Optional phase label for --record-go-eval")
@@ -2146,7 +3145,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sosna-score",
         type=str,
         default=None,
-        help="Sosna acceptance score as float (e.g. 0.92) or fraction (e.g. 334/449)",
+        help="Sosna raw acceptance score as float (e.g. 0.7439) or fraction (e.g. 334/449)",
+    )
+    parser.add_argument(
+        "--sosna-p1-p3",
+        type=str,
+        default=None,
+        help="Sosna P1-P3 breakdown score as float or fraction (e.g. 334/334)",
+    )
+    parser.add_argument(
+        "--sosna-rhythm",
+        type=str,
+        default=None,
+        help="Sosna rhythm accuracy as float or fraction (e.g. 25/25)",
+    )
+    parser.add_argument(
+        "--sosna-p4-offset",
+        type=str,
+        default=None,
+        help="Sosna P4 systematic pitch offset note (e.g. '-2 semitones / 115 notes')",
+    )
+    parser.add_argument(
+        "--exact-measures",
+        type=str,
+        default=None,
+        help="Exact measures accuracy as float or fraction (e.g. 42/48)",
+    )
+    parser.add_argument(
+        "--slur-both-notes-f1",
+        type=float,
+        default=None,
+        help="Dual-notehead slur verification F1 (both start and stop noteheads verified)",
     )
     parser.add_argument(
         "--probev36",
@@ -2173,6 +3202,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Inference / Go E2E latency in ms/page",
     )
     parser.add_argument(
+        "--weights-sha256",
+        type=str,
+        default=None,
+        help="SHA-256 hash of evaluated ONNX weights (provenance)",
+    )
+    parser.add_argument(
+        "--reference-sha256",
+        type=str,
+        default=None,
+        help="SHA-256 hash of reference MusicXML or benchmark manifest (provenance)",
+    )
+    parser.add_argument(
+        "--go-builder-version",
+        type=str,
+        default=None,
+        help="Go builder commit/version string e.g. dieza-omr@<sha> (provenance)",
+    )
+    parser.add_argument(
+        "--tiling-params",
+        type=str,
+        default=None,
+        help="Tiling & blending parameters e.g. 'tile=768,overlap=128,blend=hann' (provenance)",
+    )
+    parser.add_argument(
         "--closed-tickets",
         type=str,
         default=None,
@@ -2197,7 +3250,33 @@ def _open_in_pane(html_path: Path, title: str = "dieza-unet Monitoring Report") 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    registry_path = args.registry if args.registry is not None else (args.runs_dir / "registry.jsonl")
+    registry_write_path = args.registry if args.registry is not None else DEFAULT_REGISTRY_DIR
+
+    watchdog_results: list[dict[str, Any]] | None = None
+    watchdog_exit_code = 0
+    if args.check_watchdog:
+        wd_run_dirs = list(args.run) if args.run else discover_run_dirs(args.runs_dir)
+        watchdog_results = [
+            check_run_watchdog(
+                d,
+                train_stall_sec=args.train_stall_sec,
+                validate_stall_sec=args.validate_stall_sec,
+                sync_stale_sec=args.sync_stale_sec,
+            )
+            for d in wd_run_dirs
+        ]
+        print(format_watchdog_table(watchdog_results), flush=True)
+        if args.watchdog_fail_on_alert and any(bool(w.get("is_alert")) for w in watchdog_results):
+            watchdog_exit_code = 2
+        if (
+            args.no_html
+            and args.out is None
+            and args.json_summary is None
+            and not args.record_go_eval
+            and args.eval_onnx_baseline is None
+            and not args.backtest
+        ):
+            return watchdog_exit_code
 
     if args.record_go_eval:
         if not args.run_id or not args.run_id.strip():
@@ -2213,15 +3292,24 @@ def main(argv: list[str] | None = None) -> int:
             else ()
         )
         go_entry = record_go_eval_to_registry(
-            registry_path,
+            registry_write_path,
             run_id=args.run_id.strip(),
             sosna_score=args.sosna_score,
+            sosna_p1_p3=args.sosna_p1_p3,
+            sosna_rhythm=args.sosna_rhythm,
+            sosna_p4_offset=args.sosna_p4_offset,
+            exact_measures=args.exact_measures,
+            slur_both_notes_f1=args.slur_both_notes_f1,
             probev36_pass=p36_pass,
             probev36_total=p36_total,
             probev36_ratio=p36_ratio,
             ort_max_abs_diff=args.ort_max_abs_diff,
             int8_miou_delta=args.int8_miou_delta,
             latency_ms=args.latency_ms,
+            weights_sha256=args.weights_sha256,
+            reference_sha256=args.reference_sha256,
+            go_builder_version=args.go_builder_version,
+            tiling_params=args.tiling_params,
             closed_tickets=tickets,
             phase=args.go_phase,
             change_tag=args.change_tag,
@@ -2229,9 +3317,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         brief = _format_go_eval_inline(go_entry) or "recorded"
         phase_part = f" ({go_entry['phase']})" if go_entry.get("phase") else ""
-        print(f"[go-eval] {go_entry['run_id']}{phase_part}: {brief} -> {registry_path}", flush=True)
-        if args.out is None and args.no_html and args.json_summary is None:
-            return 0
+        print(f"[go-eval] {go_entry['run_id']}{phase_part}: {brief} -> {registry_write_path}", flush=True)
+        if args.out is None and args.no_html and args.json_summary is None and not args.backtest:
+            return watchdog_exit_code
 
     if args.eval_onnx_baseline is not None:
         if args.val_dir is None:
@@ -2245,7 +3333,7 @@ def main(argv: list[str] | None = None) -> int:
             onnx_path=args.eval_onnx_baseline,
             val_dir=args.val_dir,
             out_dir=base_out,
-            registry_path=registry_path,
+            registry_path=registry_write_path,
             phase_label=args.baseline_phase,
             activation=args.activation,
             tile_size=args.tile_size,
@@ -2261,21 +3349,34 @@ def main(argv: list[str] | None = None) -> int:
             f"v6_core5={reg['anchor']['miou_v6_core5']:.4f} "
             f"v6_all23={reg['anchor']['miou_v6_all23']:.4f} "
             f"miou_rare={reg['miou_rare']:.4f} "
-            f"latency={reg['latency_ms']:.1f}ms/page ({reg['pages_evaluated']} pages) -> {registry_path}",
+            f"latency={reg['latency_ms']:.1f}ms/page ({reg['pages_evaluated']} pages) -> {registry_write_path}",
             flush=True,
         )
-        if args.out is None and args.no_html:
-            return 0
+        if args.out is None and args.no_html and args.json_summary is None and not args.backtest:
+            return watchdog_exit_code
 
     trajectories = load_expected_trajectories(args.trajectories)
     run_dirs = list(args.run) if args.run else discover_run_dirs(args.runs_dir)
-    bundles = [load_run_bundle(d) for d in run_dirs]
-    registry_entries = load_registry(registry_path)
+    bundles = [
+        load_run_bundle(
+            d,
+            train_stall_sec=args.train_stall_sec,
+            validate_stall_sec=args.validate_stall_sec,
+            sync_stale_sec=args.sync_stale_sec,
+        )
+        for d in run_dirs
+    ]
+    registry_entries = _load_combined_registry(args.registry, args.runs_dir)
 
     rare_override = (
         [c.strip() for c in args.recompute_rare_classes.split(",") if c.strip()]
         if args.recompute_rare_classes
         else None
+    )
+    bt_horizons = (
+        parse_backtest_horizons(args.backtest_horizons)
+        if args.backtest
+        else (0.25, 0.40, 0.60)
     )
 
     report = analyze_runs(
@@ -2284,13 +3385,20 @@ def main(argv: list[str] | None = None) -> int:
         registry_entries=registry_entries,
         rare_classes_override=rare_override,
         text_weight=args.text_weight,
+        run_backtest=args.backtest,
+        backtest_horizons=bt_horizons,
     )
+    if watchdog_results is not None:
+        report["watchdog"] = watchdog_results
 
     print(format_console_summary(report), flush=True)
 
     if args.json_summary is not None:
         args.json_summary.parent.mkdir(parents=True, exist_ok=True)
-        args.json_summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        args.json_summary.write_text(
+            json.dumps(_json_safe(report), ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
 
     if not args.no_html:
         out_html = args.out if args.out is not None else (args.runs_dir / "report.html")
@@ -2300,7 +3408,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.open_in_pane:
             _open_in_pane(out_html)
 
-    return 0
+    return watchdog_exit_code
 
 
 if __name__ == "__main__":

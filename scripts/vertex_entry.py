@@ -39,6 +39,26 @@ from dieza_unet_v7.launch import (
     stream_command,
 )
 
+# Telemetry logs restored from GCS on Spot resume (when --force-restart is not set).
+# ``heartbeat.json`` is intentionally excluded: a newly restarted VM must NOT inherit a
+# stale heartbeat from a dead/preempted VM; it writes a fresh heartbeat with an incremented
+# ``attempt_id`` derived from the restored ``run_manifest.json``.
+SPOT_RESTORE_TELEMETRY_FILES: tuple[str, ...] = (
+    "history.jsonl",
+    "epochs.jsonl",
+    "steps.jsonl",
+    "alerts.jsonl",
+    "run_manifest.json",
+)
+
+# Lightweight telemetry files best-effort synced to GCS on job exit so external watchdogs
+# see terminal heartbeat states alongside final alerts and manifest metadata.
+FINAL_SYNC_TELEMETRY_FILES: tuple[str, ...] = (
+    "heartbeat.json",
+    "alerts.jsonl",
+    "run_manifest.json",
+)
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Vertex AI training entrypoint for dieza-unet-v7+")
@@ -86,13 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         syncer = GCSCheckpointSyncer(args.run_dir)
         if not args.force_restart:
             restored = syncer.download_if_exists("last.pt", local_run_dir / "last.pt")
-            for log_name in (
-                "history.jsonl",
-                "epochs.jsonl",
-                "steps.jsonl",
-                "alerts.jsonl",
-                "run_manifest.json",
-            ):
+            for log_name in SPOT_RESTORE_TELEMETRY_FILES:
                 syncer.download_if_exists(log_name, local_run_dir / log_name)
             if restored is not None:
                 print(f"[vertex] restored resume checkpoint from {args.run_dir}/last.pt -> {restored}", flush=True)
@@ -196,6 +210,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         if syncer is not None:
+            for telemetry_name in FINAL_SYNC_TELEMETRY_FILES:
+                fp = run_dir / telemetry_name
+                if fp.is_file():
+                    try:
+                        syncer.upload_file(fp, rel_name=telemetry_name)
+                    except Exception as exc:  # noqa: BLE001 — final telemetry sync must not mask exit status
+                        print(
+                            f"[vertex] WARNING: failed to upload final {telemetry_name}: {type(exc).__name__}",
+                            flush=True,
+                        )
             syncer.close(timeout_sec=25.0)
 
 

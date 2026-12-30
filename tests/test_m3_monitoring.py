@@ -957,7 +957,7 @@ def test_monitor_report_record_go_eval_radar_axis5_and_m3_html(tmp_path: pathlib
 
     out_html = tmp_path / "report.html"
     out_json = tmp_path / "summary.json"
-    reg_path = runs_dir / "registry.jsonl"
+    reg_dir = tmp_path / "registry"
 
     rc = mr.main(
         [
@@ -980,6 +980,8 @@ def test_monitor_report_record_go_eval_radar_axis5_and_m3_html(tmp_path: pathlib
             "T-yo,T-slur",
             "--runs-dir",
             str(runs_dir),
+            "--registry",
+            str(reg_dir),
             "--out",
             str(out_html),
             "--json-summary",
@@ -987,12 +989,12 @@ def test_monitor_report_record_go_eval_radar_axis5_and_m3_html(tmp_path: pathlib
         ]
     )
     assert rc == 0
-    assert reg_path.is_file()
+    assert (reg_dir / f"{run_id}.json").is_file()
     assert out_html.is_file()
     assert out_json.is_file()
 
     # 1. Registry entry recorded accurately
-    reg_entries = load_registry(reg_path)
+    reg_entries = load_registry(reg_dir)
     assert len(reg_entries) == 1
     e0 = reg_entries[0]
     assert e0["kind"] == "go_eval"
@@ -1062,6 +1064,8 @@ def test_monitor_report_record_go_eval_radar_axis5_and_m3_html(tmp_path: pathlib
             "410/449",
             "--runs-dir",
             str(runs_dir),
+            "--registry",
+            str(reg_dir),
             "--no-html",
         ]
     )
@@ -1072,6 +1076,8 @@ def test_monitor_report_record_go_eval_radar_axis5_and_m3_html(tmp_path: pathlib
         [
             "--runs-dir",
             str(runs_dir),
+            "--registry",
+            str(reg_dir),
             "--no-html",
             "--json-summary",
             str(out_json2),
@@ -1209,7 +1215,19 @@ def test_zero_ocr_errors_no_stale_top20_and_alert_epoch_1based(tmp_path: pathlib
         encoding="utf-8",
     )
     out_html = tmp_path / "zero_ocr_report.html"
-    assert mr.main(["--runs-dir", str(runs_dir), "--out", str(out_html)]) == 0
+    assert (
+        mr.main(
+            [
+                "--runs-dir",
+                str(runs_dir),
+                "--registry",
+                str(tmp_path / "empty_registry"),
+                "--out",
+                str(out_html),
+            ]
+        )
+        == 0
+    )
     html_txt = out_html.read_text(encoding="utf-8")
     assert "oracle_cer" in html_txt
     assert "старая_ошибка" not in html_txt

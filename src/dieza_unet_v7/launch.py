@@ -12,13 +12,16 @@ can reuse presets and helpers on a machine without PyTorch.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +157,50 @@ def parse_gcs_uri(uri: str) -> tuple[str, str]:
     return bucket, prefix
 
 
+_SYNC_URI_RE = re.compile(
+    r"(?:file|gs|s3|http|https|ftp|gdrive)://[^\s'\",;)}\]]+",
+    re.IGNORECASE,
+)
+_SYNC_DATA_URI_RE = re.compile(r"\bdata:[^\s'\",;)}\]]+", re.IGNORECASE)
+_SYNC_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\",;)}\]]+")
+_SYNC_UNC_PATH_RE = re.compile(r"\\\\[^\s'\",;)}\]]+")
+_SYNC_UNIX_PATH_RE = re.compile(r"(?:^|(?<=[\s(\['\":=,]))(?:~|\.\.?)?/[^\s'\",;)}\]]+")
+_SYNC_FILE_TOKEN_RE = re.compile(
+    r"[^\s'\",;)}\]]+\.(?:png|jpe?g|webp|tiff?|bmp|pdf|svg|tar|gz|zip|pt|pth|onnx|ckpt|"
+    r"ya?ml|jsonl?|py|txt|csv|xml|mxl|mei|musicxml)\b",
+    re.IGNORECASE,
+)
+_SYNC_AUTH_SCHEME_RE = re.compile(r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SYNC_SECRET_KV_RE = re.compile(
+    r"\b(token|secret|password|passwd|api[_-]?key|authorization|auth|cookie)(\s*[=:]\s*)[^\s,;)}\]]+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_sync_error(error: BaseException | str | None, *, max_len: int = 160) -> str | None:
+    """Return a short privacy-safe error summary (no URIs, local paths, filenames, or secrets)."""
+    if error is None:
+        return None
+    raw = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
+    text = re.sub(r"[\r\n\t\x00]+", " ", raw).strip()
+    if not text:
+        return None
+    text = _SYNC_URI_RE.sub("<redacted_uri>", text)
+    text = _SYNC_DATA_URI_RE.sub("<redacted_uri>", text)
+    text = _SYNC_WIN_PATH_RE.sub("<redacted_path>", text)
+    text = _SYNC_UNC_PATH_RE.sub("<redacted_path>", text)
+    text = _SYNC_UNIX_PATH_RE.sub("<redacted_path>", text)
+    text = _SYNC_FILE_TOKEN_RE.sub("<redacted_file>", text)
+    text = _SYNC_AUTH_SCHEME_RE.sub(r"\1 <redacted_secret>", text)
+    text = _SYNC_SECRET_KV_RE.sub(r"\1\2<redacted_secret>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text
+
+
 class GCSCheckpointSyncer:
     """Async checkpoint & artifact syncer between local SSD and GCS (U-19 / U-26).
 
@@ -164,6 +211,8 @@ class GCSCheckpointSyncer:
       - Creates ``best.pt`` via **server-side ``bucket.copy_blob``** instead of uploading a
         second 250-870 MB file, fitting easily within the 30s Spot SIGTERM window.
       - Supports a local filesystem directory mirror as target (useful for tests/local runs).
+      - Tracks thread-safe sync observability (``get_sync_status``) and invokes an optional
+        ``on_sync_result(ok, epoch, global_step, error_str)`` callback after every upload.
     """
 
     def __init__(
@@ -171,6 +220,7 @@ class GCSCheckpointSyncer:
         remote_uri: str | Path,
         *,
         gcs_client: Any | None = None,
+        on_sync_result: Callable[[bool, int | None, int | None, str | None], None] | None = None,
     ) -> None:
         self.remote_uri = str(remote_uri)
         self.is_gcs = self.remote_uri.startswith("gs://")
@@ -178,6 +228,14 @@ class GCSCheckpointSyncer:
         self._pending: Future[None] | None = None
         self._last_error: Exception | None = None
         self._stage_seq = 0
+        self._on_sync_result = on_sync_result
+        self._status_lock = threading.Lock()
+        self._last_synced_utc: str | None = None
+        self._last_synced_epoch: int | None = None
+        self._last_synced_step: int | None = None
+        self._last_sync_error_str: str | None = None
+        self._consecutive_failures: int = 0
+        self._sync_ok_count: int = 0
 
         if self.is_gcs:
             self.bucket_name, self.prefix = parse_gcs_uri(self.remote_uri)
@@ -281,6 +339,51 @@ class GCSCheckpointSyncer:
             count += 1
         return count
 
+    def get_sync_status(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of checkpoint sync observability counters."""
+        with self._status_lock:
+            return {
+                "last_synced_utc": self._last_synced_utc,
+                "last_synced_epoch": self._last_synced_epoch,
+                "last_synced_step": self._last_synced_step,
+                "last_sync_error": self._last_sync_error_str,
+                "consecutive_failures": self._consecutive_failures,
+                "sync_ok_count": self._sync_ok_count,
+            }
+
+    def _record_sync_outcome(
+        self,
+        ok: bool,
+        epoch: int | None,
+        global_step: int | None,
+        err_str: str | None,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._status_lock:
+            if ok:
+                self._last_synced_utc = now_iso
+                if epoch is not None:
+                    self._last_synced_epoch = int(epoch)
+                if global_step is not None:
+                    self._last_synced_step = int(global_step)
+                self._last_sync_error_str = None
+                self._consecutive_failures = 0
+                self._sync_ok_count += 1
+            else:
+                self._consecutive_failures += 1
+                self._last_sync_error_str = err_str or "sync_failed"
+
+        cb = self._on_sync_result
+        if cb is not None:
+            try:
+                cb(ok, epoch, global_step, err_str)
+            except Exception as cb_exc:  # noqa: BLE001 — callback errors must never crash sync/training
+                safe_cb_err = _sanitize_sync_error(cb_exc) or type(cb_exc).__name__
+                print(
+                    f"[gcs-sync] WARNING: on_sync_result callback failed: {safe_cb_err}",
+                    flush=True,
+                )
+
     def sync_checkpoint_async(
         self,
         local_last_path: str | Path,
@@ -289,8 +392,12 @@ class GCSCheckpointSyncer:
         history_path: str | Path | None = None,
         extra_files: Sequence[str | Path] | None = None,
         extra_dirs: Sequence[tuple[str | Path, str]] | None = None,
+        epoch: int | None = None,
+        global_step: int | None = None,
     ) -> Future[None]:
         """Snapshot local ``last.pt`` + telemetry artifacts and asynchronously upload (+ server-side ``best.pt`` copy)."""
+        epoch_val = int(epoch) if epoch is not None else None
+        step_val = int(global_step) if global_step is not None else None
         self._stage_seq += 1
         seq = self._stage_seq
         src = Path(local_last_path)
@@ -346,8 +453,12 @@ class GCSCheckpointSyncer:
                         self.upload_file(tmp_fp, rel_name=rel_name)
             except Exception as exc:
                 self._last_error = exc
-                print(f"[gcs-sync] WARNING: async checkpoint upload failed: {exc}", flush=True)
+                err_str = _sanitize_sync_error(exc) or type(exc).__name__
+                print(f"[gcs-sync] WARNING: async checkpoint upload failed: {err_str}", flush=True)
+                self._record_sync_outcome(False, epoch_val, step_val, err_str)
                 raise
+            else:
+                self._record_sync_outcome(True, epoch_val, step_val, None)
             finally:
                 for tmp_f in (staged, *(p for p, _ in staged_extras)):
                     if tmp_f is not None and tmp_f.exists():
@@ -368,7 +479,8 @@ class GCSCheckpointSyncer:
             fut.result(timeout=timeout_sec)
             return True
         except Exception as exc:  # noqa: BLE001 — Spot shutdown flush must not crash caller
-            print(f"[gcs-sync] WARNING: flush did not complete within {timeout_sec:.1f}s: {exc}", flush=True)
+            err_str = _sanitize_sync_error(exc) or type(exc).__name__
+            print(f"[gcs-sync] WARNING: flush did not complete within {timeout_sec:.1f}s: {err_str}", flush=True)
             return False
 
     def close(self, timeout_sec: float = 25.0) -> bool:

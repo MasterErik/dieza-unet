@@ -1,0 +1,78 @@
+{
+  "kind": "go_eval",
+  "run_id": "dieza-unet-v6",
+  "phase": "v6",
+  "change_tag": "baseline-v6-20261230",
+  "sosna_score": 0.7438752783964365,
+  "probev36_pass": null,
+  "probev36_total": null,
+  "probev36_ratio": null,
+  "ort_max_abs_diff": null,
+  "int8_miou_delta": null,
+  "latency_ms": null,
+  "closed_tickets": [],
+  "notes": "Viskov 736/741 (F1=0.992, 42/48 exact measures, slur endpoints 82/182, ties 1/5, syl F1=0.899, CER=0.082); Sosna 334/449 (P1-P3 100%, P4 rhythm 25/25, CER=0.084); EvaluateMusic slur chord bug noted",
+  "recorded_at_utc": "2026-12-30T21:02:29.534252+00:00",
+  "sosna_passed": 334,
+  "sosna_total": 449,
+  "e2e_musicxml": {
+    "sosna_score": 0.7438752783964365,
+    "sosna_passed": 334,
+    "sosna_total": 449,
+    "sosna_p1_p3": 1.0,
+    "sosna_p1_p3_passed": 334,
+    "sosna_p1_p3_total": 334,
+    "sosna_rhythm": 1.0,
+    "sosna_rhythm_passed": 25,
+    "sosna_rhythm_total": 25,
+    "exact_measures": 0.875,
+    "exact_measures_passed": 42,
+    "exact_measures_total": 48,
+    "sosna_p4_offset": "bass +2st ref transpose (brass.tuba, 115 notes)"
+  },
+  "provenance": {
+    "weights_sha256": "d33f2bcce78a088adff8ad653bcc11badcd791aa42909bca2a55add8c00fbee7",
+    "go_builder_version": "16084f7/ORT-1.32.0"
+  },
+  "schema_version": 1,
+  "entries": [
+    {
+      "kind": "go_eval",
+      "run_id": "dieza-unet-v6",
+      "phase": "v6",
+      "change_tag": "baseline-v6-20261230",
+      "sosna_score": 0.7438752783964365,
+      "probev36_pass": null,
+      "probev36_total": null,
+      "probev36_ratio": null,
+      "ort_max_abs_diff": null,
+      "int8_miou_delta": null,
+      "latency_ms": null,
+      "closed_tickets": [],
+      "notes": "Viskov 736/741 (F1=0.992, 42/48 exact measures, slur endpoints 82/182, ties 1/5, syl F1=0.899, CER=0.082); Sosna 334/449 (P1-P3 100%, P4 rhythm 25/25, CER=0.084); EvaluateMusic slur chord bug noted",
+      "recorded_at_utc": "2026-12-30T21:02:29.534252+00:00",
+      "sosna_passed": 334,
+      "sosna_total": 449,
+      "e2e_musicxml": {
+        "sosna_score": 0.7438752783964365,
+        "sosna_passed": 334,
+        "sosna_total": 449,
+        "sosna_p1_p3": 1.0,
+        "sosna_p1_p3_passed": 334,
+        "sosna_p1_p3_total": 334,
+        "sosna_rhythm": 1.0,
+        "sosna_rhythm_passed": 25,
+        "sosna_rhythm_total": 25,
+        "exact_measures": 0.875,
+        "exact_measures_passed": 42,
+        "exact_measures_total": 48,
+        "sosna_p4_offset": "bass +2st ref transpose (brass.tuba, 115 notes)"
+      },
+      "provenance": {
+        "weights_sha256": "d33f2bcce78a088adff8ad653bcc11badcd791aa42909bca2a55add8c00fbee7",
+        "go_builder_version": "16084f7/ORT-1.32.0"
+      },
+      "schema_version": 1
+    }
+  ]
+}

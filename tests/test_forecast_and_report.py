@@ -206,10 +206,27 @@ def test_health_traffic_light_all_statuses() -> None:
     fc_red = evaluate_run_forecast(_make_epoch_records(bad_vals), v70, thresholds=thr)
     assert fc_red is not None and fc_red["status"] == "RED_UNDERPERFORM"
 
-    # RED_DIVERGENCE: val_loss spikes > 25% over last 2 epochs
-    vl_spike = [0.60, 0.50, 0.42, 0.40, 0.45, 0.65]
+    # WARMUP: during warmup epochs (<= t_warm=6 for v7.0), non-divergent status is WARMUP
+    fc_warm = evaluate_run_forecast(_make_epoch_records(plan15[:4]), v70, thresholds=thr)
+    assert fc_warm is not None
+    assert fc_warm["is_warmup"] is True
+    assert fc_warm["status"] == "WARMUP"
+
+    # YELLOW_DIAGNOSTIC: finite val_loss spikes > 25% over last 2 epochs (post-warmup, Point #7)
+    vl_spike = [0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.45, 0.65]
+    fc_diag = evaluate_run_forecast(
+        _make_epoch_records(plan15[:8], val_losses=vl_spike),
+        v70,
+        thresholds=thr,
+    )
+    assert fc_diag is not None
+    assert fc_diag["status"] == "YELLOW_DIAGNOSTIC"
+    assert any("val_loss spiked" in w for w in fc_diag["diagnostic_warnings"])
+
+    # RED_DIVERGENCE: hard NaN/Inf loss triggers crash-level divergence
+    vl_nan = [0.60, 0.50, 0.42, 0.40, 0.45, float("nan")]
     fc_div = evaluate_run_forecast(
-        _make_epoch_records(plan15[:6], val_losses=vl_spike),
+        _make_epoch_records(plan15[:6], val_losses=vl_nan),
         v70,
         thresholds=thr,
     )
@@ -412,7 +429,8 @@ def test_trainer_per_stratum_ema_gap_and_live_forecast(tmp_path: Path) -> None:
     assert fc is not None
     assert fc["target_metric"] == "miou_v6_core5"
     assert fc["stage"] == "warmup"
-    assert fc["status"] in {"GREEN", "BLUE_CHECK_LEAK", "YELLOW_PLATEAU", "YELLOW_DOMAIN_DRIFT", "RED_UNDERPERFORM", "RED_DIVERGENCE"}
+    assert fc["is_warmup"] is True
+    assert fc["status"] == "WARMUP"
 
     # Manifest captures num_params for Scaling Law analysis
     manifest = json.loads((tmp_path / "run_v70" / "run_manifest.json").read_text(encoding="utf-8"))
@@ -555,6 +573,8 @@ def test_monitor_report_cli_end_to_end_multi_run_and_html(tmp_path: Path) -> Non
         [
             "--runs-dir",
             str(runs_dir),
+            "--registry",
+            str(reg_path),
             "--out",
             str(out_html),
             "--json-summary",

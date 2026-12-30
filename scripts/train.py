@@ -813,30 +813,6 @@ def main(argv: list[str] | None = None) -> int:
         crops_per_page=args.crops_per_page,
     )
 
-    syncer: GCSCheckpointSyncer | None = None
-    if args.gcs_sync_dir:
-        syncer = GCSCheckpointSyncer(args.gcs_sync_dir)
-
-    def _ckpt_callback(last_path: Path, is_best: bool, epoch: int, record: dict[str, Any]) -> None:
-        if syncer is not None:
-            out_root = Path(args.out_dir)
-            mon_cfg = cfg.get("monitoring", {}) if isinstance(cfg.get("monitoring"), dict) else {}
-            extra_dirs: list[tuple[Path, str]] = [(out_root / "tb", "tb")]
-            if args.dvclive or bool(mon_cfg.get("dvclive", False)):
-                extra_dirs.append((out_root / "dvclive", "dvclive"))
-            syncer.sync_checkpoint_async(
-                last_path,
-                is_best=is_best,
-                history_path=out_root / "history.jsonl",
-                extra_files=(
-                    out_root / "run_manifest.json",
-                    out_root / "epochs.jsonl",
-                    out_root / "steps.jsonl",
-                    out_root / "alerts.jsonl",
-                ),
-                extra_dirs=tuple(extra_dirs),
-            )
-
     canary_cb = (
         _make_holdout_canary_callback(args.holdout_scans_dir, cfg)
         if args.holdout_scans_dir is not None and args.holdout_scans_dir.exists()
@@ -870,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         visual_callback=_make_visual_callback(val_loader, cfg),
         visual_every=args.visual_every,
-        checkpoint_callback=_ckpt_callback if syncer is not None else None,
+        checkpoint_callback=None,
         canary_callback=canary_cb,
         mid_epoch_ckpt_every=args.mid_epoch_ckpt_every,
         enable_tensorboard=not args.no_tensorboard,
@@ -882,6 +858,38 @@ def main(argv: list[str] | None = None) -> int:
         trajectories_path=args.trajectories,
         manifest_meta=manifest_meta,
     )
+
+    syncer: GCSCheckpointSyncer | None = None
+    if args.gcs_sync_dir:
+        syncer = GCSCheckpointSyncer(
+            args.gcs_sync_dir,
+            on_sync_result=trainer.record_remote_sync,
+        )
+
+        def _ckpt_callback(last_path: Path, is_best: bool, epoch: int, record: dict[str, Any]) -> None:
+            assert syncer is not None
+            out_root = Path(args.out_dir)
+            mon_cfg = cfg.get("monitoring", {}) if isinstance(cfg.get("monitoring"), dict) else {}
+            extra_dirs: list[tuple[Path, str]] = [(out_root / "tb", "tb")]
+            if args.dvclive or bool(mon_cfg.get("dvclive", False)):
+                extra_dirs.append((out_root / "dvclive", "dvclive"))
+            syncer.sync_checkpoint_async(
+                last_path,
+                is_best=is_best,
+                history_path=out_root / "history.jsonl",
+                extra_files=(
+                    out_root / "run_manifest.json",
+                    out_root / "epochs.jsonl",
+                    out_root / "steps.jsonl",
+                    out_root / "alerts.jsonl",
+                    out_root / "heartbeat.json",
+                ),
+                extra_dirs=tuple(extra_dirs),
+                epoch=epoch,
+                global_step=trainer.global_step,
+            )
+
+        trainer.checkpoint_callback = _ckpt_callback
 
     # Register SIGTERM/SIGINT handler for Spot preemption safety (<30s grace period, U-19)
     def _handle_stop_signal(signum: int, _frame: Any) -> None:
@@ -915,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[dieza-v7] Starting training | experiment={cfg.get('experiment', 'unnamed')} | "
         f"device={trainer.device} | amp={trainer.use_amp} ({trainer.amp_dtype}) | "
-        f"epochs={trainer.epochs} | grad_accum={trainer.grad_accum}",
+        f"epochs={trainer.epochs} | grad_accum={trainer.grad_accum} | attempt_id={trainer.attempt_id}",
         flush=True,
     )
 
@@ -926,23 +934,50 @@ def main(argv: list[str] | None = None) -> int:
             max_val_steps=args.smoke_steps,
         )
     finally:
+        if syncer is not None:
+            syncer.flush(timeout_sec=25.0)
         trainer.close()
         if syncer is not None:
+            out_root = Path(args.out_dir)
+            for rel_name in ("heartbeat.json", "alerts.jsonl", "run_manifest.json", "epochs.jsonl"):
+                fp = out_root / rel_name
+                if fp.is_file():
+                    try:
+                        syncer.upload_file(fp, rel_name=rel_name)
+                    except Exception as exc:  # noqa: BLE001 — final telemetry sync must not mask exit status
+                        logger.warning("Final telemetry upload failed for %s: %s", rel_name, type(exc).__name__)
             syncer.close(timeout_sec=25.0)
 
     print(
         f"[dieza-v7] Finished | best_score={summary['best_score']:.4f} | "
-        f"best_ckpt={summary['best_checkpoint']} | interrupted={summary.get('interrupted', False)}",
+        f"epochs_completed={summary.get('epochs_completed')}/{summary.get('epochs_planned')} | "
+        f"best_ckpt={summary['best_checkpoint']} | interrupted={summary.get('interrupted', False)} | "
+        f"aborted_nonfinite={summary.get('aborted_nonfinite', False)}",
         flush=True,
     )
 
     if summary.get("interrupted", False):
         return 143
 
+    if summary.get("aborted_nonfinite", False):
+        print(
+            "[dieza-v7] Training aborted due to non-finite loss/gradients; "
+            "skipping ONNX export and preserving last known good checkpoints.",
+            flush=True,
+        )
+        return 1
+
     if args.export_onnx:
         best_ckpt = Path(summary["best_checkpoint"])
         if not best_ckpt.exists():
             best_ckpt = Path(summary["last_checkpoint"])
+        if not best_ckpt.exists():
+            print(
+                "[dieza-v7] WARNING: No valid checkpoint found (best.pt/last.pt missing); "
+                "skipping ONNX export.",
+                flush=True,
+            )
+            return 1
         print(f"[dieza-v7] Exporting EMA weights from {best_ckpt} to ONNX opset 17...")
         export_info = export_best_checkpoint_to_onnx(cfg, best_ckpt, args.out_dir)
         print(f"[dieza-v7] ONNX export & parity check PASSED: {json.dumps(export_info, indent=2)}")

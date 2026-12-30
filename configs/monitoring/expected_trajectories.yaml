@@ -15,12 +15,15 @@ thresholds:
   underperform_consecutive_epochs: 3
   gate_stop_prob: 0.10
   gate_stop_min_progress: 0.40
+  gate_stop_mode: "advisory"
   plateau_min_progress: 0.50
   plateau_window_epochs: 5
   plateau_consecutive_windows: 2
   val_loss_spike_ratio: 0.25
   ctc_blank_collapse_threshold: 0.95
   ctc_blank_min_epoch: 5
+  ctc_empty_pred_collapse_threshold: 0.50
+  ctc_collapse_min_cer: 0.85
   domain_drift_entropy_delta: 0.01
   domain_drift_consecutive: 2
   e_floor_default: 0.05
