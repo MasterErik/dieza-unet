@@ -19,7 +19,7 @@
 
 | GPU | VRAM | Точность | Рекомендуемый `batch_size` / `grad_accum` | Рекомендуемые конфиги | Примечание |
 |---|---:|---|---|---|---|
-| **T4** (Free) | 16 ГБ | `FP16` (`GradScaler`) | `4` / `4` (eff. 16) | `v7_0_base_dropin.yaml` | Отладка, smoke-прогоны, Фаза 1 с авто-резюмом |
+| **T4** (Free) | 16 ГБ | `FP16` (`GradScaler`) | `2` / `8` (eff. 16) | `v7_0_base_dropin.yaml` | Smoke, пробный PDMX, Фаза 1 с авто-резюмом |
 | **L4** (Pro) | 24 ГБ | `BF16` (нативный) | `8` / `2` (`Base`), `4` / `4` (`Large`) | `v7_0`, `v7_5`, `v7_8`, `v8_0` | Лучшее соотношение цена/скорость (`3–6 ч` на прогон) |
 | **A100** (Pro+) | 40/80 ГБ | `BF16` (нативный) | `16` / `1` (`Base`), `8` / `2` (`Large`) | `v7_8_multitask_large.yaml`, `v8_0_realscan_large.yaml` | Полные Multi-Task и Noisy Student модели `1024²` (`2–4 ч`) |
 
@@ -27,7 +27,8 @@
 
 1. **`"drive_shards"`** — копирует заранее собранные WebDataset `.tar`-шарды из Google Drive (`MyDrive/dieza-unet-v7/shards/{train,val,test}`) на быстрый локальный NVMe SSD (`/content/data/shards`) в 4 потока. Лучший выбор для повторных запусков и переключения между фазами без пересборки датасета.
 2. **`"build_pdmx_in_colab"`** — скачивает `PDMX.csv` и `mxl.tar.gz` напрямую с Zenodo (`https://zenodo.org/api/records/14648209/files/.../content`) по гигабитному каналу Colab, запускает `scripts/prepare_pdmx.py --pdmx-csv` (строгая очистка + стратификация + leak-free split) и `scripts/prepare_pdmx.py --build-shards` (рендер Verovio + `resvg-py` в Multi-Label `.tar`-шарды прямо в `/content/data/shards`).
-   - Настраиваемые параметры: `MAX_SCORES` (например, `1000` или `None` для всех), `MAX_PAGES_PER_SCORE` (по умолчанию `4`), `CYRILLIC_PROB = 0.5`, `SHARD_SIZE = 100`.
+   - Настраиваемые параметры: `BUILD_PROFILE` (`"trial"` → `MAX_SCORES_TRIAL = 1000` для первой пробы; `"full"` → `MAX_SCORES_FULL = 8000` или `None` для всех отобранных, бэкап на Drive включается автоматически), `MAX_PAGES_PER_SCORE` (по умолчанию `4`), `CYRILLIC_PROB = 0.5`, `SHARD_SIZE = 100`.
+   - Стратификация манифеста: поровну по 25% `choral` / `keyboard` / `complex` / `other`; контрольные партитуры (`HOLDOUT_BLOCKLIST_PATTERNS`) принудительно уходят в `test`.
    - Опциональный бэкап: `BACKUP_SHARDS_TO_DRIVE = True` сохраняет готовые шарды, `pdmx_manifest.csv` и `build_summary.json` обратно на Google Drive для последующих сессий через `DATA_MODE = "drive_shards"`.
 3. **`"smoke_synthetic"`** — за ~2 секунды генерирует компактные синтетические хоровые `.tar`-шарды (`scripts/prepare_pdmx.py --smoke-synthetic`) в `/content/data/shards/{train,val}` и автоматически включает быстрые параметры в Ячейке 4 (`1` эпоха, `2` шага, тайл `128`). Позволяет проверить весь пайплайн от чтения шардов до ONNX FP16/INT8 экспорта и ORT-паритета за ~1–2 минуты.
 
@@ -69,5 +70,7 @@
 
 ## Быстрый старт в Colab
 1. Откройте ноутбук по 1-click ссылке: https://colab.research.google.com/github/MasterErik/dieza-unet/blob/main/notebooks/train_colab.ipynb (`Runtime → Change runtime type → GPU`).
-2. Для мгновенной проверки оставьте `DATA_MODE = "smoke_synthetic"` в Ячейке 3 и запустите все ячейки — полный прогон (обучение → экспорт FP32/FP16/INT8 + ORT parity `< 1e-4` → графики и оверлеи) займёт ~1–2 минуты.
-3. Для боевого обучения выберите `DATA_MODE = "build_pdmx_in_colab"` (первый раз, можно включить `BACKUP_SHARDS_TO_DRIVE = True`) или `DATA_MODE = "drive_shards"` (последующие запуски), укажите нужный конфиг в Ячейке 4 и запустите все ячейки.
+2. Режим по умолчанию — `DATA_MODE = "build_pdmx_in_colab"` с `BUILD_PROFILE = "trial"` (1000 партитур). Для мгновенной проверки пайплайна без PDMX выберите `DATA_MODE = "smoke_synthetic"` — полный прогон (обучение → экспорт FP32/FP16/INT8 + ORT parity `< 1e-4` → графики и оверлеи) займёт ~1–2 минуты.
+3. Для боевого обучения: `BUILD_PROFILE = "full"` (один раз, шарды сохраняются на Drive), затем `DATA_MODE = "drive_shards"` в последующих сессиях; укажите нужный конфиг в Ячейке 4 и запустите все ячейки.
+4. Smoke- и trial-прогоны пишутся в отдельные каталоги `runs/<config>_smoke` / `runs/<config>_trial`, поэтому боевой прогон не подхватит их `last.pt`. Если пробный прогон был сделан старой версией ноутбука (прямо в `runs/<config>/`), включите `FORCE_RESTART = True` **один раз** для первого боевого запуска и затем верните `False`.
+5. Разбивка этапов «бесплатный Colab → Vertex AI (Google AI Ultra)» — см. раздел 6.2 в [`DIEZA_UNET_V7_PLAN.md`](../DIEZA_UNET_V7_PLAN.md).

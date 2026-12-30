@@ -12,6 +12,7 @@ from dieza_unet_v7.data.dataset import (
 )
 from dieza_unet_v7.data.masks import (
     V6_PRIORITY_ORDER,
+    V7_TO_V6_FOLD,
     build_geom_targets,
     compress_u32_mask,
     compute_overlap_weights,
@@ -21,6 +22,7 @@ from dieza_unet_v7.data.masks import (
     project_u32_to_v6_u8,
 )
 from dieza_unet_v7.data.pdmx_filter import (
+    DEFAULT_STRATA_RATIOS,
     HARD_FILTER_COLUMNS,
     HOLDOUT_BLOCKLIST_PATTERNS,
     assign_pdmx_strata,
@@ -60,8 +62,9 @@ __all__ = [
     # xml_cyrillic
     "CHORAL_REMARKS",
     "CHURCH_SLAVONIC_WORDS",
-    "EUROPEAN_LATIN_WORDS",
     # pdmx_filter
+    "DEFAULT_STRATA_RATIOS",
+    "EUROPEAN_LATIN_WORDS",
     "HARD_FILTER_COLUMNS",
     "HOLDOUT_BLOCKLIST_PATTERNS",
     "MUSIC_FONTS",
@@ -71,6 +74,7 @@ __all__ = [
     "TEXT_FONT_PRESETS",
     # masks
     "V6_PRIORITY_ORDER",
+    "V7_TO_V6_FOLD",
     "WORD_BANKS",
     "ChoralOmrDataset",
     # augmentations

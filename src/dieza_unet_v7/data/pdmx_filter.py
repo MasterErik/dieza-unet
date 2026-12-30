@@ -7,10 +7,11 @@ Implements the dataset curation protocol from DIEZA_UNET_V7_PLAN.md:
    - non-null mxl path (when 'mxl' column is present)
    - Priority tiering: subset:rated_deduplicated == True first, with optional backfill
      from subset:deduplicated == True when a stratum's quota exceeds rated_deduplicated
-2. Stratified sampling:
-   - 60% choral / vocal scores (has_lyrics == True)
+2. Stratified sampling (equal shares, the model must handle any kind of score):
+   - 25% choral / vocal scores (has_lyrics == True)
    - 25% polyphonic keyboard / organ scores
-   - 15% complex time-signature / multi-voice / high-complexity scores
+   - 25% complex time-signature / multi-voice / high-complexity scores
+   - 25% other (single-line melodies, lead sheets, other instruments)
 3. Leak-free train/val/test split grouped by BOTH song/arrangement ID AND normalized
    composer_name (via connected components), with an explicit holdout blocklist for
    reference scores so benchmark compositions never enter train or val.
@@ -62,7 +63,25 @@ HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
     "висков",
     "херувимская",
     "kheruvimskaya",
+    # Alexander Arkhangelsky
+    "arkhangelsky",
+    "arkhangelskii",
+    "archangelsky",
+    "архангельский",
+    # Urmas Sisask
+    "sisask",
+    "сисаск",
+    # "You Raise Me Up"
+    "you raise me up",
 )
+
+# Default stratification shares for stratified_sample_pdmx / curate_pdmx
+DEFAULT_STRATA_RATIOS: dict[str, float] = {
+    "choral": 0.25,
+    "keyboard": 0.25,
+    "complex": 0.25,
+    "other": 0.25,
+}
 
 _KEYBOARD_KEYWORDS: tuple[str, ...] = (
     "piano",
@@ -338,14 +357,14 @@ def stratified_sample_pdmx(
     ratios: dict[str, float] | None = None,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Sample PDMX scores using 60% choral / 25% keyboard / 15% complex stratification.
+    """Sample PDMX scores with equal 25% choral / keyboard / complex / other stratification.
 
     Adds a 'stratum' column to the returned DataFrame.
     If ``target_count`` is None, selects the maximum balanced total achievable under
     the target ratios (bounded by the tightest non-empty stratum).
     """
     if ratios is None:
-        ratios = {"choral": 0.60, "keyboard": 0.25, "complex": 0.15}
+        ratios = dict(DEFAULT_STRATA_RATIOS)
 
     ratio_sum = sum(ratios.values())
     if ratio_sum <= 0:
@@ -596,11 +615,12 @@ def curate_pdmx(
     test_frac: float = 0.07,
     seed: int = 42,
     allow_dedup_backfill: bool = True,
+    ratios: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Run full PDMX curation: hard filters -> tiered stratified sampling -> leak-free split."""
     filtered = filter_pdmx_dataframe(
         df,
         allow_dedup_backfill=allow_dedup_backfill and (target_count is not None),
     )
-    sampled = stratified_sample_pdmx(filtered, target_count=target_count, seed=seed)
+    sampled = stratified_sample_pdmx(filtered, target_count=target_count, ratios=ratios, seed=seed)
     return split_train_val_test(sampled, val_frac=val_frac, test_frac=test_frac, seed=seed)

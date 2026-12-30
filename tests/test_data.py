@@ -47,6 +47,7 @@ from dieza_unet_v7.data import (
     encode_text_ctc,
     filter_pdmx_dataframe,
     inject_lyrics_into_musicxml,
+    is_blocklisted_row,
     normalize_composer_name,
     project_u32_to_v6_u8,
     read_webdataset_shard,
@@ -61,7 +62,9 @@ from dieza_unet_v7.data import (
 # ---------------------------------------------------------------------------
 
 
-def _make_synthetic_pdmx_df(n_choral: int = 120, n_keyboard: int = 60, n_complex: int = 40) -> pd.DataFrame:
+def _make_synthetic_pdmx_df(
+    n_choral: int = 120, n_keyboard: int = 60, n_complex: int = 40, n_other: int = 0
+) -> pd.DataFrame:
     rows = []
     idx = 0
 
@@ -119,6 +122,24 @@ def _make_synthetic_pdmx_df(n_choral: int = 120, n_keyboard: int = 60, n_complex
         )
         idx += 1
 
+    for i in range(n_other):
+        rows.append(
+            {
+                "song_id": f"song_other_{i}",
+                "composer_name": f"Composer Other {i}",
+                "title": f"Melody {i}",
+                "mxl": f"other/{i}.mxl",
+                "subset:no_license_conflict": True,
+                "subset:all_valid": True,
+                "subset:rated_deduplicated": True,
+                "has_lyrics": False,
+                "instruments": "Flute",
+                "time_signatures": "4/4",
+                "n_voices": 1,
+            }
+        )
+        idx += 1
+
     # Invalid rows that MUST be dropped by hard filters
     for bad_col in ("subset:no_license_conflict", "subset:all_valid", "subset:rated_deduplicated"):
         bad = {
@@ -168,17 +189,59 @@ def _make_synthetic_pdmx_df(n_choral: int = 120, n_keyboard: int = 60, n_complex
 
 
 def test_pdmx_hard_filters_and_stratification():
-    df = _make_synthetic_pdmx_df()
+    df = _make_synthetic_pdmx_df(n_other=40)
     filtered = filter_pdmx_dataframe(df)
     assert len(filtered) == len(df) - 3
     assert not filtered["song_id"].str.startswith("bad_").any()
 
+    # Default stratification: equal 25% shares for choral / keyboard / complex / other
     sampled = stratified_sample_pdmx(filtered, target_count=100, seed=42)
     assert len(sampled) == 100
     counts = sampled["stratum"].value_counts().to_dict()
-    assert counts["choral"] == 60
-    assert counts["keyboard"] == 25
-    assert counts["complex"] == 15
+    assert counts == {"choral": 25, "keyboard": 25, "complex": 25, "other": 25}
+
+    # Custom ratios are still honoured
+    legacy = stratified_sample_pdmx(
+        filtered, target_count=100, ratios={"choral": 0.60, "keyboard": 0.25, "complex": 0.15}, seed=42
+    )
+    legacy_counts = legacy["stratum"].value_counts().to_dict()
+    assert legacy_counts == {"choral": 60, "keyboard": 25, "complex": 15}
+
+
+@pytest.mark.parametrize(
+    ("composer", "title"),
+    [
+        ("Alexander Arkhangelsky", "Pomyshlyayu den strashnyy"),
+        ("A. Arkhangelskii", "Concerto"),
+        ("Archangelsky, A.", "Vespers"),
+        ("Александр Архангельский", "Помышляю день страшный"),
+        ("Urmas Sisask", "Benedictio"),
+        ("Урмас Сисаск", "Gloria Patri"),
+        ("Rolf Løvland", "You Raise Me Up (SATB)"),
+    ],
+)
+def test_pdmx_blocklist_reference_scores(composer, title):
+    assert is_blocklisted_row(composer=composer, title=title)
+
+    df = pd.DataFrame(
+        [
+            {
+                "song_id": f"plain_{i}",
+                "composer_name": f"Plain Composer {i}",
+                "title": f"Plain Work {i}",
+                "mxl": f"plain/{i}.mxl",
+            }
+            for i in range(20)
+        ]
+        + [{"song_id": "ref", "composer_name": composer, "title": title, "mxl": "ref/ref.mxl"}]
+    )
+    split_df = split_train_val_test(df, val_frac=0.10, test_frac=0.10, seed=42)
+    assert split_df.loc[split_df["song_id"] == "ref", "split"].item() == "test"
+
+
+def test_pdmx_blocklist_does_not_flag_unrelated_scores():
+    assert not is_blocklisted_row(composer="J. S. Bach", title="Jesu, meine Freude")
+    assert not is_blocklisted_row(composer="Arkadelt", title="Il bianco e dolce cigno")
 
 
 def test_pdmx_leak_free_split_and_blocklist():
@@ -398,8 +461,16 @@ def test_pdmx_real_schema_and_dedup_backfill():
     strict_filtered = filter_pdmx_dataframe(real_df)
     assert len(strict_filtered) == 10 + 20 + 15 + 1
 
-    # Curate 50 scores with priority tiering: 30 choral (11 rated + 19 dedup backfill), 13/12 keyboard (all rated), 7/8 complex (all rated)
-    curated = curate_pdmx(real_df, target_count=50, val_frac=0.10, test_frac=0.10, seed=42)
+    # Curate 50 scores with priority tiering (legacy 60/25/15 ratios exercise the backfill path):
+    # 30 choral (11 rated + 19 dedup backfill), 13/12 keyboard (all rated), 7/8 complex (all rated)
+    curated = curate_pdmx(
+        real_df,
+        target_count=50,
+        val_frac=0.10,
+        test_frac=0.10,
+        seed=42,
+        ratios={"choral": 0.60, "keyboard": 0.25, "complex": 0.15},
+    )
     assert len(curated) == 50
     assert not curated["path"].str.contains("/bad/").any()
     assert curated["mxl"].notna().all()
@@ -623,6 +694,52 @@ def test_masks_u32_roundtrip_compression_and_v6_projection():
     assert int(v6[32, 32]) == 0
     # And at (24, 24) where Text(22) + Slur(24) overlap, V6 projects to Text(22)
     assert int(v6[24, 24]) == 22
+
+
+def test_project_u32_to_v6_folds_v7_extra_classes():
+    """v7-only classes 24..30 must fold onto Text/Other instead of vanishing into BG."""
+    h, w = 16, 16
+    expected_fold = {
+        "Slur": "Other",
+        "Tie": "Other",
+        "Hairpin": "Other",
+        "Dynamic": "Text",
+        "Accent": "Other",
+        "BarNumber": "Text",
+        "ClefC": "Other",
+    }
+    for col, (src_name, dst_name) in enumerate(expected_fold.items()):
+        src_id = V7_CLASSES.index(src_name)
+        dst_id = V6_CLASSES.index(dst_name)
+        layer = np.zeros((h, w), dtype=np.uint8)
+        layer[2:4, col] = 1
+        v6 = project_u32_to_v6_u8(encode_multilabel_u32({src_id: layer}))
+        assert int(v6[2, col]) == dst_id, f"{src_name} ({src_id}) must project to {dst_name} ({dst_id})"
+        assert int(v6[0, col]) == 0  # untouched pixels stay BG
+
+    # Folded classes keep the V6 priority: real V6 symbols still win over them
+    stem_id, slur_id = V7_CLASSES.index("Stem"), V7_CLASSES.index("Slur")
+    head_id, dyn_id = V7_CLASSES.index("HeadBlack"), V7_CLASSES.index("Dynamic")
+    staff_id = V7_CLASSES.index("Staff")
+    stem = np.zeros((h, w), dtype=np.uint8)
+    slur = np.zeros((h, w), dtype=np.uint8)
+    head = np.zeros((h, w), dtype=np.uint8)
+    dyn = np.zeros((h, w), dtype=np.uint8)
+    staff = np.zeros((h, w), dtype=np.uint8)
+    stem[8:12, 8] = 1
+    slur[10, 4:12] = 1
+    head[13:15, 4:6] = 1
+    dyn[13:15, 4:10] = 1
+    staff[14, :] = 1
+    v6 = project_u32_to_v6_u8(
+        encode_multilabel_u32({stem_id: stem, slur_id: slur, head_id: head, dyn_id: dyn, staff_id: staff})
+    )
+    assert int(v6[10, 8]) == V6_CLASSES.index("Stem")  # Stem beats Slur->Other
+    assert int(v6[10, 5]) == V6_CLASSES.index("Other")  # bare Slur -> Other
+    assert int(v6[14, 4]) == V6_CLASSES.index("HeadBlack")  # HeadBlack beats Dynamic->Text
+    assert int(v6[14, 8]) == V6_CLASSES.index("Text")  # Dynamic->Text beats Staff
+    assert int(v6[14, 12]) == V6_CLASSES.index("Staff")
+    assert v6.max() < len(V6_CLASSES)
 
 
 def test_masks_overlap_weights_and_geom_targets():

@@ -42,6 +42,24 @@ V6_PRIORITY_ORDER: tuple[int, ...] = (
     18,  # Dot
 )
 
+_V7_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
+
+# Folding of v7-only classes 24..30 onto their V6 parent class for the 24-class
+# drop-in projection. Mirrors C:\go\dieza-omr\go\internal\ml\synthsvg.go, where
+# "dynam"/"mNum"/"reh" render as Text and slur/tie/hairpin/artic/fermata/C-clef
+# fall through to Other. Without this fold these pixels would become BG (0).
+# TextDiacritic (31) is intentionally not folded: it is stamped on top of text ink
+# that already carries the Text (22) bit.
+V7_TO_V6_FOLD: dict[int, int] = {
+    _V7_ID["Slur"]: _V7_ID["Other"],
+    _V7_ID["Tie"]: _V7_ID["Other"],
+    _V7_ID["Hairpin"]: _V7_ID["Other"],
+    _V7_ID["Dynamic"]: _V7_ID["Text"],
+    _V7_ID["Accent"]: _V7_ID["Other"],
+    _V7_ID["BarNumber"]: _V7_ID["Text"],
+    _V7_ID["ClefC"]: _V7_ID["Other"],
+}
+
 
 def encode_multilabel_u32(
     layer_dict: Mapping[int, np.ndarray],
@@ -87,14 +105,23 @@ def decode_multilabel_u32(
 
 
 def project_u32_to_v6_u8(mask_u32: np.ndarray) -> np.ndarray:
-    """Priority-ordered projection of uint32 multi-label bitmask onto uint8 [H, W] in 0..23."""
+    """Priority-ordered projection of uint32 multi-label bitmask onto uint8 [H, W] in 0..23.
+
+    v7-only classes 24..30 are first folded onto their V6 parent (see ``V7_TO_V6_FOLD``):
+    Dynamic/BarNumber -> Text (22); Slur/Tie/Hairpin/Accent/ClefC -> Other (23).
+    The regular V6 priority order then resolves overlaps (e.g. Stem beats a folded Slur).
+    """
     arr = np.asarray(mask_u32, dtype=np.uint32)
     if arr.ndim != 2:
         raise ValueError(f"mask_u32 must be 2D [H, W], got shape {arr.shape}")
+    folded = arr.copy()
+    for src, dst in V7_TO_V6_FOLD.items():
+        src_hit = (arr & (np.uint32(1) << np.uint32(src))) != 0
+        folded[src_hit] |= np.uint32(1) << np.uint32(dst)
     out = np.zeros(arr.shape, dtype=np.uint8)
     for cid in V6_PRIORITY_ORDER:
         bit = np.uint32(1) << np.uint32(cid)
-        out[(arr & bit) != 0] = np.uint8(cid)
+        out[(folded & bit) != 0] = np.uint8(cid)
     return out
 
 
