@@ -1,0 +1,1 @@
+{"epoch": 0, "lr": 0.0003, "elapsed_sec": 4.209, "train_loss": 1.5712025165557861, "train_loss_omr": 0.6058154106140137, "train_loss_ds": 0.358423188328743, "train_loss_geom": 1.2139279246330261, "train_loss_text": 0.0, "val_loss": 1.0169989466667175, "miou_rare": 0.0, "cer": null, "wer": null, "score": 0.0}

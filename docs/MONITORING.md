@@ -308,7 +308,7 @@ $$s_j = \text{clip}\!\left(\frac{M_j - M_j^{\text{base}}}{M_j^{\text{target}} - 
 |---|---|---|
 | Код, конфиги, `expected_trajectories.yaml`, Git-реестр **`registry/<run_id>.json`** (`training_run` + `epoch_curve`, `onnx_baseline`, `go_eval`), опц. лёгкие метрики `DVCLive` | **Git (`MasterErik/dieza-unet`)** | `git` / `dvc exp` |
 | Полные шарды PDMX (`data/shards/*.tar`), чекпоинты (`last.pt`, `best.pt`), `tb/`, `epochs.jsonl` / `steps.jsonl` / `heartbeat.json` / `alerts.jsonl` | **GCS (`gs://<bucket>/...`)** *(вне Git — `/runs/` в `.gitignore`)* | `GCSCheckpointSyncer` (`launch.py`) + `--push-telemetry` / `--pull-telemetry` в `monitor_report.py` |
-| Пробные шарды (`600` стр.), готовые `.onnx`, HTML-отчёты и локальный обмен телеметрией между рабочими машинами | **Google Drive (`dieza-unet-v7`)** | Общая папка Google Drive for Desktop (передаётся как обычный путь вместо `gs://...` в `--push/--pull-telemetry`; для headless Vertex AI Drive не подходит из-за квоты Service Account 15 ГБ и OAuth) |
+| Пробные и боевые шарды (`shards/`, `pdmx/`), `models/*.onnx`, готовые экспорты, чекпоинты и обмен с напарником | **Google Drive (`dieza-unet-v7`)** | [scripts/sync_drive.py](../scripts/sync_drive.py) (`drive-dir` / `rclone` / `gdown`, конфиг [configs/sync/drive_sync.yaml](../configs/sync/drive_sync.yaml), подробнее в [STORAGE.md](STORAGE.md)) + `--push/--pull-telemetry` для лёгкой телеметрии (для headless Vertex AI Drive не подходит — там используется GCS) |
 
 ### 5.2. Перенос эволюции и лёгкой телеметрии между машинами
 1. **Git-реестр (`registry/<run_id>.json` — работает на любой машине сразу после `git pull` без `runs/`):**

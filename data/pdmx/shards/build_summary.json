@@ -1,0 +1,44 @@
+{
+  "manifest": "data/pdmx/manifest.csv",
+  "mxl_tar": "data/pdmx/raw/mxl.tar.gz",
+  "out_dir": "data\\pdmx\\shards",
+  "manifest_total": 8000,
+  "split_limits": {
+    "train": 30,
+    "val": 5,
+    "test": 5
+  },
+  "matched_by_split": {
+    "train": 30,
+    "val": 5,
+    "test": 5
+  },
+  "matched_scores": 40,
+  "succeeded_scores": 40,
+  "failed_scores": 0,
+  "skipped_unmatched": 3058,
+  "skipped_quota_full": 60,
+  "total_pages": 67,
+  "pages_by_split": {
+    "train": 50,
+    "val": 8,
+    "test": 9
+  },
+  "shards_by_split": {
+    "train": [
+      "train/train-000000.tar",
+      "train/train-000001.tar",
+      "train/train-000002.tar"
+    ],
+    "val": [
+      "val/val-000000.tar"
+    ],
+    "test": [
+      "test/test-000000.tar"
+    ]
+  },
+  "max_pages_per_score": 2,
+  "shard_size": 20,
+  "cyrillic_prob": 0.5,
+  "errors": []
+}

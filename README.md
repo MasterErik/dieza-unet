@@ -6,8 +6,28 @@
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
 - **Пошаговая дорожная карта с чекбоксами по фазам:** [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md).
+- **Хранение данных, моделей и синхронизация с Google Drive:** [docs/STORAGE.md](docs/STORAGE.md).
 - **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP.md](docs/CLEANUP.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
+
+## Синхронизация данных и моделей (Git + Google Drive)
+
+Все рабочие каталоги (`data/`, `models/`, `runs/`, `checkpoints/`, `exports/`) и мелкие метаданные/логи хранятся в Git, а тяжёлые артефакты (шарды PDMX `.tar`, `manifest.csv`, `models/*.onnx`, чекпоинты `.pt`, экспорты) синхронизируются через общую папку Google Drive **`dieza-unet-v7`** с помощью [scripts/sync_drive.py](scripts/sync_drive.py) и [configs/sync/drive_sync.yaml](configs/sync/drive_sync.yaml). Подробная раскладка хранилищ и приватности — в [docs/STORAGE.md](docs/STORAGE.md).
+
+```bash
+# Проверить статус локальных папок и доступный бэкенд (Google Drive Desktop / rclone / gdown)
+python scripts/sync_drive.py status
+
+# Подтянуть шарды, manifest.csv, models/*.onnx и exports/ с Google Drive
+python scripts/sync_drive.py pull
+
+# Выгрузить локальные тяжёлые файлы на Google Drive (сначала preview через --dry-run)
+python scripts/sync_drive.py push --dry-run
+python scripts/sync_drive.py push
+
+# Дополнительно: чекпоинты runs/ или исходники PDMX (~2.1 ГБ)
+python scripts/sync_drive.py pull --groups runs pdmx_raw
+```
 
 ## Примеры запуска
 

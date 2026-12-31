@@ -1,0 +1,85 @@
+# Конфигурация синхронизации тяжёлых артефактов dieza-unet-v7+ с Google Drive.
+# Структура папок (.gitkeep), конфиги, реестр registry/ и мелкие логи хранятся в Git.
+# Тяжёлые датасеты (PDMX), шарды (.tar), веса (.onnx / .pt) и экспорты синкаются через Drive.
+# Защищённые авторским правом сканы (canary/, holdout_scans/, pseudo_v6_smoke/, *.pdf)
+# и секреты жёстко исключены на уровне скрипта и НИКОГДА не выгружаются.
+schema_version: 1
+
+# Единое имя общей папки на Google Drive (Windows Drive Desktop, macOS, Colab, rclone).
+drive_folder_name: dieza-unet-v7
+
+# Имя remote в rclone (можно переопределить через --rclone-remote или DIEZA_RCLONE_REMOTE).
+rclone_remote: gdrive:dieza-unet-v7
+
+# Опционально: ID общих папок/файлов Google Drive для скачивания через gdown
+# (ссылка вида https://drive.google.com/drive/folders/<FOLDER_ID>).
+# Заполните ID после создания общей папки на Google Drive и открытия доступа напарнику.
+gdrive_folder_ids:
+  root: ""
+  shards: ""
+  pdmx_shards: ""
+  pdmx_manifest: ""
+  pdmx_raw: ""
+  models: ""
+  runs: ""
+  exports: ""
+
+# Группы артефактов (маппинг: локальный путь <-> путь внутри dieza-unet-v7 на Drive).
+# default_pull: true  -> подтягивается при `python scripts/sync_drive.py pull` без --groups.
+# default_push: true  -> выгружается при `python scripts/sync_drive.py push` без --groups.
+groups:
+  shards:
+    local: data/shards
+    remote: shards
+    kind: dir
+    description: "Боевые WebDataset .tar-шарды PDMX (train/val/test)"
+    default_pull: true
+    default_push: true
+
+  pdmx_shards:
+    local: data/pdmx/shards
+    remote: pdmx/shards
+    kind: dir
+    description: "Шарды PDMX в data/pdmx/shards (train/val/test)"
+    default_pull: true
+    default_push: true
+
+  pdmx_manifest:
+    local: data/pdmx/manifest.csv
+    remote: pdmx/manifest.csv
+    kind: file
+    description: "Зафиксированный сплит-манифест PDMX (manifest.csv, ~7 МБ)"
+    default_pull: true
+    default_push: true
+
+  pdmx_raw:
+    local: data/pdmx/raw
+    remote: pdmx/raw
+    kind: dir
+    description: "Исходники PDMX (PDMX.csv + mxl.tar.gz, ~2.1 ГБ; нужно только для пересборки шардов)"
+    default_pull: false
+    default_push: false
+
+  models:
+    local: models
+    remote: models
+    kind: dir
+    description: "Базовые и релизные ONNX-модели (включая dieza-unet-v6.onnx)"
+    default_pull: true
+    default_push: true
+
+  exports:
+    local: exports
+    remote: exports
+    kind: dir
+    description: "Экспортированные ONNX-артефакты (FP32/FP16/INT8) и export_report.json"
+    default_pull: true
+    default_push: true
+
+  runs:
+    local: runs
+    remote: runs
+    kind: dir
+    description: "Чекпоинты обучения (best.pt/last.pt) и логи прогонов (без canary/ и сканов)"
+    default_pull: false
+    default_push: false

@@ -1,0 +1,254 @@
+{
+  "name_prefix": "dieza-v7",
+  "experiment": "dieza_unet_v7_0_base",
+  "config_path": "configs\\v7_0_base_dropin.yaml",
+  "checkpoint_path": "runs\\real_pdmx_smoke\\v7_0\\best.pt",
+  "weights_source": "ema",
+  "opset": 17,
+  "atol": 0.0001,
+  "fused_rep_blocks": 28,
+  "deep_supervision_stripped": true,
+  "has_geom_head": false,
+  "has_text_head": false,
+  "artifacts": {
+    "vision_fp32": {
+      "path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision.onnx",
+      "filename": "dieza-v7-vision.onnx",
+      "component": "vision",
+      "precision": "fp32",
+      "sha256": "f0a5ae032a2d1d251c7d7bea4327bf9aa6513d4f56da0e0c4d95d7ee3981235b",
+      "file_size_bytes": 61845244,
+      "file_size_mb": 58.980220794677734,
+      "opset": 17,
+      "input_names": [
+        "input"
+      ],
+      "output_names": [
+        "logits"
+      ],
+      "ort_parity": {
+        "passed": true,
+        "atol": 0.0001,
+        "max_abs_diff": 8.642673492431641e-07,
+        "by_shape": {
+          "1x1x64x64": {
+            "passed": true,
+            "atol": 0.0001,
+            "max_abs_diff": 7.152557373046875e-07,
+            "outputs": {
+              "logits": {
+                "shape": [
+                  1,
+                  24,
+                  64,
+                  64
+                ],
+                "max_abs_diff": 7.152557373046875e-07,
+                "mean_abs_diff": 2.6647172066129876e-08
+              }
+            }
+          },
+          "1x1x128x160": {
+            "passed": true,
+            "atol": 0.0001,
+            "max_abs_diff": 8.642673492431641e-07,
+            "outputs": {
+              "logits": {
+                "shape": [
+                  1,
+                  24,
+                  128,
+                  160
+                ],
+                "max_abs_diff": 8.642673492431641e-07,
+                "mean_abs_diff": 2.6752903320523964e-08
+              }
+            }
+          }
+        }
+      },
+      "benchmark": {
+        "onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision.onnx",
+        "file_size_bytes": 61845244,
+        "file_size_mb": 58.980220794677734,
+        "warmup": 2,
+        "runs": 5,
+        "latencies_ms": [
+          35.31219999422319,
+          36.58129999530502,
+          38.74299999733921,
+          38.90729999693576,
+          39.327799997408874
+        ],
+        "median_ms": 38.74299999733921,
+        "mean_ms": 37.77431999624241,
+        "min_ms": 35.31219999422319,
+        "max_ms": 39.327799997408874,
+        "std_ms": 1.5569596248779178,
+        "providers": [
+          "CPUExecutionProvider"
+        ],
+        "available_providers": [
+          "AzureExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "input_shapes": {
+          "input": [
+            1,
+            1,
+            128,
+            128
+          ]
+        }
+      }
+    },
+    "vision_fp16": {
+      "path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_fp16.onnx",
+      "filename": "dieza-v7-vision_fp16.onnx",
+      "component": "vision",
+      "precision": "fp16",
+      "sha256": "dd7d3f25d9935d45fbaa4e9fc814e10de8e20b74a5b688dbcd56b1e8696c0e9e",
+      "file_size_bytes": 31184157,
+      "file_size_mb": 29.739529609680176,
+      "quantization": {
+        "passed": true,
+        "fp32_onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision.onnx",
+        "fp16_onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_fp16.onnx",
+        "keep_io_types": true,
+        "fp32_size_bytes": 61845244,
+        "fp16_size_bytes": 31184157,
+        "size_ratio": 0.5042288619639046,
+        "size_reduction_ratio": 0.4957711380360954,
+        "compression_ratio": 1.9832264184662745,
+        "max_abs_diff": 0.00045913830399513245,
+        "mean_abs_diff": 2.2997125130430618e-05,
+        "input_types": {
+          "input": "tensor(float)"
+        },
+        "output_types": {
+          "logits": "tensor(float)"
+        },
+        "outputs": {
+          "logits": {
+            "shape": [
+              1,
+              24,
+              128,
+              128
+            ],
+            "max_abs_diff": 0.00045913830399513245,
+            "mean_abs_diff": 2.2997125130430618e-05
+          }
+        }
+      },
+      "benchmark": {
+        "onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_fp16.onnx",
+        "file_size_bytes": 31184157,
+        "file_size_mb": 29.739529609680176,
+        "warmup": 2,
+        "runs": 5,
+        "latencies_ms": [
+          46.21999998926185,
+          42.40810000919737,
+          45.23049999261275,
+          44.239099996048026,
+          46.60650000732858
+        ],
+        "median_ms": 45.23049999261275,
+        "mean_ms": 44.940839998889714,
+        "min_ms": 42.40810000919737,
+        "max_ms": 46.60650000732858,
+        "std_ms": 1.5100852521377766,
+        "providers": [
+          "CPUExecutionProvider"
+        ],
+        "available_providers": [
+          "AzureExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "input_shapes": {
+          "input": [
+            1,
+            1,
+            128,
+            128
+          ]
+        }
+      }
+    },
+    "vision_int8": {
+      "path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_int8.onnx",
+      "filename": "dieza-v7-vision_int8.onnx",
+      "component": "vision",
+      "precision": "int8",
+      "sha256": "c0d57fa9688d89b4d4c99665ae2aa5eb297d1fa81c61c8c8e05f33c5b7c1d783",
+      "file_size_bytes": 16250014,
+      "file_size_mb": 15.497220993041992,
+      "quantization": {
+        "passed": true,
+        "fp32_onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision.onnx",
+        "int8_onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_int8.onnx",
+        "weight_type": "QUInt8",
+        "fp32_size_bytes": 61845244,
+        "int8_size_bytes": 16250014,
+        "size_ratio": 0.2627528480605558,
+        "size_reduction_ratio": 0.7372471519394441,
+        "compression_ratio": 3.8058578903378177,
+        "max_abs_diff": 0.018303245306015015,
+        "mean_abs_diff": 0.0021290619251950935,
+        "input_types": {
+          "input": "tensor(float)"
+        },
+        "output_types": {
+          "logits": "tensor(float)"
+        },
+        "outputs": {
+          "logits": {
+            "shape": [
+              1,
+              24,
+              128,
+              128
+            ],
+            "max_abs_diff": 0.018303245306015015,
+            "mean_abs_diff": 0.0021290619251950935
+          }
+        }
+      },
+      "benchmark": {
+        "onnx_path": "runs\\real_pdmx_smoke\\export_v7_0\\dieza-v7-vision_int8.onnx",
+        "file_size_bytes": 16250014,
+        "file_size_mb": 15.497220993041992,
+        "warmup": 2,
+        "runs": 5,
+        "latencies_ms": [
+          92.72739999869373,
+          93.6717000004137,
+          98.77419999975245,
+          101.25259999767877,
+          96.82140000222716
+        ],
+        "median_ms": 96.82140000222716,
+        "mean_ms": 96.64945999975316,
+        "min_ms": 92.72739999869373,
+        "max_ms": 101.25259999767877,
+        "std_ms": 3.161727076713829,
+        "providers": [
+          "CPUExecutionProvider"
+        ],
+        "available_providers": [
+          "AzureExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "input_shapes": {
+          "input": [
+            1,
+            1,
+            128,
+            128
+          ]
+        }
+      }
+    }
+  }
+}

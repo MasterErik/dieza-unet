@@ -11,13 +11,57 @@ build/
 .ruff_cache/
 
 # Datasets, weights, checkpoints & exports
-/data/
+# Keep directory structure (.gitkeep) and small non-private metadata/logs in Git;
+# heavy datasets, shards, weights, and checkpoints are synced via Google Drive (scripts/sync_drive.py).
 .local-data/
-/checkpoints/
-/exports/
-/models/
-/runs/
 /wandb/
+
+/data/**
+!/data/**/
+!/data/**/.gitkeep
+!/data/pdmx/download_report.json
+!/data/pdmx/shards/build_summary.json
+!/data/shards/build_summary.json
+
+/models/**
+!/models/**/
+!/models/**/.gitkeep
+
+/checkpoints/**
+!/checkpoints/**/
+!/checkpoints/**/.gitkeep
+
+/exports/**
+!/exports/**/
+!/exports/**/.gitkeep
+!/exports/**/export_report.json
+
+/runs/**
+!/runs/**/
+!/runs/**/.gitkeep
+!/runs/**/run_manifest.json
+!/runs/**/heartbeat.json
+!/runs/**/epochs.jsonl
+!/runs/**/history.jsonl
+!/runs/**/steps.jsonl
+!/runs/**/alerts.jsonl
+!/runs/**/launch_info.json
+!/runs/**/export_report.json
+!/runs/**/tb/events.out.tfevents.*
+!/runs/**/dvclive/metrics.json
+!/runs/**/dvclive/params.yaml
+
+# Hard privacy & size guards inside runs/ (never commit scans, overlays, or copyrighted-score outputs)
+/runs/pseudo_v6_smoke/**
+/runs/baseline_v6/baseline_v6_metrics.json
+/runs/baseline_v6/*.png
+/runs/**/canary/**
+/runs/**/visuals/**
+/runs/**/cvat_hardest/**
+/runs/**/pseudo_shards/**
+/runs/**/report.html
+
+# Heavy binary & archive extensions (global guard)
 *.onnx
 *.pt
 *.pth
@@ -29,6 +73,7 @@ build/
 *.tar
 *.tar.gz
 *.zip
+*.part
 
 # Local test scores / copyrighted PDFs & renders (never push to public repo)
 tests/fixtures/*.pdf

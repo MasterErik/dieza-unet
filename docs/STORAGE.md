@@ -1,0 +1,116 @@
+# Хранение данных, моделей и синхронизация между машинами (`Git` · `Google Drive` · `GCS`)
+
+**Назначение:** единая схема раскладки артефактов для двух разработчиков (`MasterErik` на Windows и `ddkolja` на macOS `M2 Max`), Google Colab и Vertex AI.  
+**Конфиг синка:** [configs/sync/drive_sync.yaml](../configs/sync/drive_sync.yaml) · **Скрипт:** [scripts/sync_drive.py](../scripts/sync_drive.py) · **Мониторинг:** [MONITORING.md](MONITORING.md)
+
+---
+
+## 1. Принцип разделения: что где хранится
+
+| Категория файлов | Локальный путь в репо | Где хранится | Как синхронизируется |
+|---|---|---|---|
+| Код, конфиги, доки, Git-реестр метрик | `src/`, `scripts/`, `configs/`, `docs/`, `registry/*.json` | **Git** (`MasterErik/dieza-unet`) | `git pull` / `git push` |
+| Структура каталогов | `data/**/.gitkeep`, `models/.gitkeep`, `runs/.gitkeep`, `checkpoints/.gitkeep`, `exports/.gitkeep` | **Git** | Создаются автоматически при `git clone` |
+| Мелкие метаданные данных и лёгкая телеметрия прогонов | `data/pdmx/download_report.json`, `data/pdmx/shards/build_summary.json`, `runs/**/{run_manifest,heartbeat,launch_info,export_report}.json`, `runs/**/{epochs,history,steps,alerts}.jsonl`, `runs/**/tb/events.out.tfevents.*` | **Git** *(+ опц. Drive/GCS)* | `git pull` / `git push` *(без `.pt`, `.onnx`, `.tar` и PNG)* |
+| Боевые и пробные шарды PDMX (`WebDataset .tar`) | `data/shards/{train,val,test}/*.tar`, `data/pdmx/shards/{train,val,test}/*.tar` | **Google Drive** (`dieza-unet-v7/shards/`, `dieza-unet-v7/pdmx/shards/`) + **GCS** для Vertex AI | `python scripts/sync_drive.py pull` / `push` |
+| Зафиксированный сплит-манифест PDMX (`~7 МБ`) | `data/pdmx/manifest.csv` | **Google Drive** (`dieza-unet-v7/pdmx/manifest.csv`) | `python scripts/sync_drive.py pull --groups pdmx_manifest` |
+| Исходный архив PDMX (`~2.1 ГБ`) | `data/pdmx/raw/{PDMX.csv,mxl.tar.gz}` | **Google Drive** (`dieza-unet-v7/pdmx/raw/`) *(опц., либо Zenodo)* | `python scripts/sync_drive.py pull --groups pdmx_raw` |
+| Веса и экспорты ONNX (`dieza-unet-v6.onnx`, `v7+`) | `models/*.onnx`, `exports/**` | **Google Drive** (`dieza-unet-v7/models/`, `dieza-unet-v7/exports/`) | `python scripts/sync_drive.py pull --groups models exports` |
+| Чекпоинты обучения (`best.pt`, `last.pt`) | `runs/<run_id>/{best,last}.pt` | **Google Drive** (`dieza-unet-v7/runs/`) и/или **GCS** (`gs://<bucket>/runs/`) | `python scripts/sync_drive.py pull --groups runs` |
+| Защищённые авторским правом сканы, оверлеи, секреты | `data/holdout_scans/`, `tests/fixtures/*.{pdf,png,jpg}`, `runs/**/canary/`, `runs/**/visuals/`, `runs/pseudo_v6_smoke/`, `runs/baseline_v6/*.png`, `.env*` | **Строго локально** *(никогда не попадают ни в Git, ни в Drive, ни в GCS)* | Блокируется и в [`.gitignore`](../.gitignore), и в `scripts/sync_drive.py` |
+
+---
+
+## 2. Структура общей папки на Google Drive
+
+Единое имя корневой папки на всех машинах (Windows, macOS, Colab, `rclone`): **`dieza-unet-v7`**.
+
+```text
+Google Drive / dieza-unet-v7/
+├── shards/
+│   ├── train/                   # боевые WebDataset .tar (train-000000.tar, ...)
+│   ├── val/                     # замороженный val-шард
+│   └── test/
+├── pdmx/
+│   ├── manifest.csv             # зафиксированный сплит (6986 партитур для v7.0 → v7.5a)
+│   ├── shards/{train,val,test}/ # локальные/пробные шарды PDMX
+│   └── raw/                     # опционально: PDMX.csv + mxl.tar.gz (~2.1 ГБ)
+├── models/
+│   └── dieza-unet-v6.onnx       # бейзлайн v6 + релизные v7+ .onnx
+├── exports/
+│   └── <experiment>/            # dieza-v7-vision*.onnx, dieza-v7-text*.onnx, export_report.json
+└── runs/
+    └── <experiment>/            # best.pt, last.pt, jsonl/tb (без canary/, visuals/, сканов)
+```
+
+---
+
+## 3. Как подтянуть или выгрузить файлы (`scripts/sync_drive.py`)
+
+Скрипт поддерживает 3 бэкенда (`--backend auto` выбирает первый доступный в порядке `drive-dir → rclone → gdown`):
+
+### Быстрая проверка состояния
+```bash
+python scripts/sync_drive.py status
+```
+
+### Вариант A — Google Drive for Desktop (Windows / macOS / Colab)
+Если на машине стоит Google Drive for Desktop и общая папка `dieza-unet-v7` добавлена в «Мой диск» (или в «Общие диски»), скрипт находит её автоматически (можно также задать `--drive-dir` или переменную среды `DIEZA_DRIVE_DIR`):
+
+```bash
+# Подтянуть базовый набор (shards, pdmx_shards, pdmx_manifest, models, exports)
+python scripts/sync_drive.py pull
+
+# Выгрузить свои шарды и модели напарнику (сначала можно проверить с --dry-run)
+python scripts/sync_drive.py push --dry-run
+python scripts/sync_drive.py push
+
+# Дополнительно подтянуть чекпоинты runs/ или исходники PDMX (2.1 ГБ)
+python scripts/sync_drive.py pull --groups runs
+python scripts/sync_drive.py pull --groups pdmx_raw
+python scripts/sync_drive.py pull --all
+
+# Явный путь (если Drive смонтирован нестандартно)
+python scripts/sync_drive.py pull --drive-dir "G:/My Drive/dieza-unet-v7"
+```
+
+### Вариант B — `rclone` (без установки Drive Desktop, удобно на macOS / Linux / Windows)
+Один раз настроить remote `gdrive` командой `rclone config` (тип `drive`), после чего:
+
+```bash
+python scripts/sync_drive.py pull --backend rclone --rclone-remote gdrive:dieza-unet-v7
+python scripts/sync_drive.py push --backend rclone --rclone-remote gdrive:dieza-unet-v7
+```
+
+*(Можно сохранить в `DIEZA_RCLONE_REMOTE=gdrive:dieza-unet-v7`, тогда `--rclone-remote` передавать не нужно.)*
+
+### Вариант C — `gdown` по ID папок Google Drive (только скачивание `pull`)
+1. Создайте общую папку `dieza-unet-v7` на Google Drive и откройте доступ напарнику.
+2. Впишите ID подпапок (из ссылки `https://drive.google.com/drive/folders/<FOLDER_ID>`) в секцию `gdrive_folder_ids` файла [configs/sync/drive_sync.yaml](../configs/sync/drive_sync.yaml) и закоммитьте конфиг.
+3. Напарник ставит `gdown` (`uv pip install -e ".[drive]"`) и запускает:
+   ```bash
+   python scripts/sync_drive.py pull --backend gdown
+   # или разово для одной группы:
+   python scripts/sync_drive.py pull --backend gdown --groups models --folder-id <FOLDER_ID>
+   ```
+
+---
+
+## 4. Чеклист старта на новой машине (для напарника)
+
+```bash
+git clone https://github.com/MasterErik/dieza-unet.git
+cd dieza-unet
+uv venv --python 3.11
+# установить torch + зависимости (см. README.md)
+
+# 1. Проверить структуру и подтянуть тяжёлые файлы (models, shards, manifest) с Google Drive
+python scripts/sync_drive.py status
+python scripts/sync_drive.py pull
+
+# 2. Открыть историю метрик и TensorBoard сразу из Git + подтянутых логов
+python scripts/monitor_report.py --runs-dir runs --registry registry --out runs/report.html
+tensorboard --logdir runs
+```
+
+> **Инвариант приватности:** [`.gitignore`](../.gitignore) и `scripts/sync_drive.py` жёстко блокируют `canary/`, `holdout_scans/`, `real_scans/`, `cvat_hardest/`, `pseudo_v6_smoke/`, `tests/fixtures/*.{pdf,png,jpg}`, `*.pdf`, оверлеи Вискова и любые файлы секретов (`.env*`, `*token*`, `*client_secret*`). Защищённые авторским правом партитуры никогда не покидают локальную машину.
