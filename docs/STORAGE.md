@@ -47,14 +47,72 @@ Google Drive / dieza-unet-v7/
 
 ## 3. Как подтянуть или выгрузить файлы (`scripts/sync_drive.py`)
 
-Скрипт поддерживает 3 бэкенда (`--backend auto` выбирает первый доступный в порядке `drive-dir → rclone → gdown`):
+Скрипт поддерживает 4 бэкенда (`--backend auto` выбирает первый доступный в порядке `gcs → drive-dir → rclone → gdown`):
 
 ### Быстрая проверка состояния
 ```bash
 python scripts/sync_drive.py status
 ```
 
-### Вариант A — Google Drive for Desktop (Windows / macOS / Colab)
+### Вариант 1 (Рекомендуемый) — Google Cloud Storage (`gs://<bucket>`) + ключ Service Account
+Решает лимит `15 ГБ` личного Google Drive напарника навсегда: квота и оплата идут с вашего GCP-проекта (кредиты AI Ultra), а шарды и чекпоинты напрямую доступны на Windows, macOS `M2 Max` и в Vertex AI.
+
+#### Однократная настройка бакета и ключа прямого доступа (владелец GCP-проекта)
+```bash
+# 1. Включить API и создать закрытый бакет в регионе Vertex AI (europe-west4)
+CLOUDSDK_METRICS_ENVIRONMENT="${CLOUDSDK_METRICS_ENVIRONMENT:+$CLOUDSDK_METRICS_ENVIRONMENT }gcs-skills gcs-skills/1.0 (skill:google-cloud-storage-basics)" \
+gcloud services enable storage.googleapis.com --project YOUR_PROJECT --quiet
+
+CLOUDSDK_METRICS_ENVIRONMENT="${CLOUDSDK_METRICS_ENVIRONMENT:+$CLOUDSDK_METRICS_ENVIRONMENT }gcs-skills gcs-skills/1.0 (skill:google-cloud-storage-basics)" \
+gcloud storage buckets create gs://YOUR_BUCKET \
+  --project=YOUR_PROJECT \
+  --location=europe-west4 \
+  --uniform-bucket-level-access \
+  --public-access-prevention
+
+# 2. Создать отдельный Service Account и выдать права СТРОГО на этот бакет (не на весь проект!)
+gcloud iam service-accounts create dieza-sync \
+  --project=YOUR_PROJECT \
+  --display-name="dieza-unet shared storage sync"
+
+CLOUDSDK_METRICS_ENVIRONMENT="${CLOUDSDK_METRICS_ENVIRONMENT:+$CLOUDSDK_METRICS_ENVIRONMENT }gcs-skills gcs-skills/1.0 (skill:google-cloud-storage-basics)" \
+gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET \
+  --member="serviceAccount:dieza-sync@YOUR_PROJECT.iam.gserviceaccount.com" \
+  --role="roles/storage.objectUser"
+
+# 3. Выпустить JSON-ключ (передать напарнику ВНЕ Git — в личку/1Password; в .gitignore он заблокирован)
+gcloud iam service-accounts keys create dieza-sync-sa-key.json \
+  --iam-account="dieza-sync@YOUR_PROJECT.iam.gserviceaccount.com"
+```
+
+После создания впишите `gcs_uri: "gs://YOUR_BUCKET/dieza-unet-v7"` в [configs/sync/drive_sync.yaml](../configs/sync/drive_sync.yaml) (сам URI — не секрет).
+
+#### Использование (Windows / macOS `M2 Max` / Linux)
+```bash
+# Установить SDK (один раз)
+uv pip install -e ".[vertex]"
+
+# Указать путь к выданному JSON-ключу (локально, вне репозитория!)
+# macOS / Linux:
+export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/dieza-unet/dieza-sync-sa-key.json"
+# Windows PowerShell:
+# $env:GOOGLE_APPLICATION_CREDENTIALS = "$env:USERPROFILE\.config\dieza-unet\dieza-sync-sa-key.json"
+
+# Подтянуть базовый набор (shards, pdmx_shards, pdmx_manifest, models, exports)
+python scripts/sync_drive.py pull --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7
+
+# Выгрузить свои шарды/модели/чекпоинты (сначала preview через --dry-run)
+python scripts/sync_drive.py push --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7 --dry-run
+python scripts/sync_drive.py push --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7
+python scripts/sync_drive.py push --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7 --groups runs
+
+# Можно также передать ключ явным флагом без переменной окружения:
+python scripts/sync_drive.py pull --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7 --gcs-credentials ~/.config/dieza-unet/dieza-sync-sa-key.json
+```
+
+*(Если `gcs_uri` прописан в `configs/sync/drive_sync.yaml` или в `DIEZA_GCS_URI`, флаги `--backend gcs --gcs-uri ...` можно опускать — достаточно `python scripts/sync_drive.py pull` / `push`.)*
+
+### Вариант 2 — Google Drive for Desktop (Windows / macOS / Colab)
 Если на машине стоит Google Drive for Desktop и общая папка `dieza-unet-v7` добавлена в «Мой диск» (или в «Общие диски»), скрипт находит её автоматически (можно также задать `--drive-dir` или переменную среды `DIEZA_DRIVE_DIR`):
 
 ```bash
@@ -74,7 +132,7 @@ python scripts/sync_drive.py pull --all
 python scripts/sync_drive.py pull --drive-dir "G:/My Drive/dieza-unet-v7"
 ```
 
-### Вариант B — `rclone` (без установки Drive Desktop, удобно на macOS / Linux / Windows)
+### Вариант 3 — `rclone` (без установки Drive Desktop, удобно на macOS / Linux / Windows)
 Один раз настроить remote `gdrive` командой `rclone config` (тип `drive`), после чего:
 
 ```bash
@@ -84,7 +142,7 @@ python scripts/sync_drive.py push --backend rclone --rclone-remote gdrive:dieza-
 
 *(Можно сохранить в `DIEZA_RCLONE_REMOTE=gdrive:dieza-unet-v7`, тогда `--rclone-remote` передавать не нужно.)*
 
-### Вариант C — `gdown` по ID папок Google Drive (только скачивание `pull`)
+### Вариант 4 — `gdown` по ID папок Google Drive (только скачивание `pull`)
 1. Создайте общую папку `dieza-unet-v7` на Google Drive и откройте доступ напарнику.
 2. Впишите ID подпапок (из ссылки `https://drive.google.com/drive/folders/<FOLDER_ID>`) в секцию `gdrive_folder_ids` файла [configs/sync/drive_sync.yaml](../configs/sync/drive_sync.yaml) и закоммитьте конфиг.
 3. Напарник ставит `gdown` (`uv pip install -e ".[drive]"`) и запускает:

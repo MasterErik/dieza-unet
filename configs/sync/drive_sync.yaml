@@ -1,9 +1,14 @@
-# Конфигурация синхронизации тяжёлых артефактов dieza-unet-v7+ с Google Drive.
+# Конфигурация синхронизации тяжёлых артефактов dieza-unet-v7+ (Google Cloud Storage и Google Drive).
 # Структура папок (.gitkeep), конфиги, реестр registry/ и мелкие логи хранятся в Git.
-# Тяжёлые датасеты (PDMX), шарды (.tar), веса (.onnx / .pt) и экспорты синкаются через Drive.
+# Тяжёлые датасеты (PDMX), шарды (.tar), веса (.onnx / .pt) и экспорты синкаются через GCS или Drive.
 # Защищённые авторским правом сканы (canary/, holdout_scans/, pseudo_v6_smoke/, *.pdf)
-# и секреты жёстко исключены на уровне скрипта и НИКОГДА не выгружаются.
+# и секреты (включая JSON-ключи Service Account) жёстко исключены и НИКОГДА не выгружаются.
 schema_version: 1
+
+# Основной облачный бэкенд для команды и Vertex AI — бакет Google Cloud Storage.
+# Пример: "gs://dieza-unet-shared/dieza-unet-v7" (можно переопределить через --gcs-uri или DIEZA_GCS_URI).
+# Авторизация: GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa-key.json (или --gcs-credentials).
+gcs_uri: "gs://dieza-unet-v7-shared/dieza-unet-v7"
 
 # Единое имя общей папки на Google Drive (Windows Drive Desktop, macOS, Colab, rclone).
 drive_folder_name: dieza-unet-v7

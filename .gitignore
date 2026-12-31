@@ -86,6 +86,11 @@ tmp/
 .env
 .env.*
 !.env.example
+*service-account*.json
+*sa-key*.json
+*gcs-key*.json
+google_token.json
+google_client_secret.json
 .DS_Store
 Thumbs.db
 .idea/

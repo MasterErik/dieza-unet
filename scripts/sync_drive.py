@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Universal Google Drive sync for heavy dieza-unet-v7+ assets (data, models, exports, runs).
+"""Universal cloud sync for heavy dieza-unet-v7+ assets (GCS + Google Drive).
 
 Small metadata files, registry entries, and directory ``.gitkeep`` placeholders live in Git.
 Heavy binaries (PDMX raw archives, WebDataset ``.tar`` shards, ``.onnx`` models, ``.pt``
-checkpoints) are synced via Google Drive using whichever backend is available on the machine:
+checkpoints) are synced via Google Cloud Storage (recommended for teams & Vertex AI) or
+Google Drive using whichever backend is configured on the machine:
 
-1. ``drive-dir`` — local mounted Google Drive folder (Google Drive for Desktop on Windows/macOS,
+1. ``gcs`` — Google Cloud Storage bucket (``gs://<bucket>[/prefix]``) via
+   ``google-cloud-storage`` SDK + Service Account JSON key (``GOOGLE_APPLICATION_CREDENTIALS``
+   or ``--gcs-credentials``) or ``gcloud auth application-default login``. No personal 15 GB
+   Drive quota limits; shared directly with Vertex AI training jobs.
+2. ``drive-dir`` — local mounted Google Drive folder (Google Drive for Desktop on Windows/macOS,
    or ``/content/drive/MyDrive/dieza-unet-v7`` in Colab).
-2. ``rclone`` — CLI sync via an ``rclone`` remote (e.g. ``gdrive:dieza-unet-v7``).
-3. ``gdown`` — pull-only download by Google Drive folder/file IDs configured in
+3. ``rclone`` — CLI sync via an ``rclone`` remote (e.g. ``gdrive:dieza-unet-v7``).
+4. ``gdown`` — pull-only download by Google Drive folder/file IDs configured in
    ``configs/sync/drive_sync.yaml``.
 
 Privacy invariant (AGENTS.md):
 Copyrighted score scans (``canary/``, ``holdout_scans/``, ``real_scans/``, ``pseudo_v6_smoke/``,
-``cvat_hardest/``, ``tests/fixtures/``, ``*.pdf``, Viskov overlays) and credentials/secrets are
-hard-blocked and NEVER uploaded or synced.
+``cvat_hardest/``, ``tests/fixtures/``, ``*.pdf``, Viskov overlays) and credentials/secrets
+(including Service Account JSON keys) are hard-blocked and NEVER uploaded or synced.
 """
 
 from __future__ import annotations
@@ -80,7 +85,13 @@ BLOCKED_NAME_SUBSTRINGS: tuple[str, ...] = (
     "_hann_overlay.png",
     "_seam_diff.png",
     "client_secret",
+    "service-account",
+    "service_account",
+    "sa-key",
+    "gcs-key",
 )
+
+GCS_USER_AGENT = "gcs-skills/1.0 (skill:google-cloud-storage-basics)"
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,7 @@ class SyncGroup:
 
 @dataclass(frozen=True)
 class DriveSyncConfig:
+    gcs_uri: str
     drive_folder_name: str
     rclone_remote: str
     gdrive_folder_ids: dict[str, str]
@@ -110,6 +122,7 @@ def load_sync_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> DriveSync
     if not isinstance(raw, dict):
         raise TypeError(f"Invalid YAML root in {path}")
 
+    gcs_uri = str(raw.get("gcs_uri") or "").strip()
     folder_name = str(raw.get("drive_folder_name") or "dieza-unet-v7").strip()
     rclone_remote = str(raw.get("rclone_remote") or f"gdrive:{folder_name}").strip()
     raw_ids = raw.get("gdrive_folder_ids") or {}
@@ -136,6 +149,7 @@ def load_sync_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> DriveSync
         )
 
     return DriveSyncConfig(
+        gcs_uri=gcs_uri,
         drive_folder_name=folder_name,
         rclone_remote=rclone_remote,
         gdrive_folder_ids=folder_ids,
@@ -408,6 +422,7 @@ def build_rclone_command(
     dry_run: bool = False,
     transfers: int = 4,
     rclone_bin: str = "rclone",
+    drive_root_folder_id: str | None = None,
 ) -> list[str]:
     remote_base = rclone_remote.rstrip("/")
     remote_path = f"{remote_base}/{group.remote}"
@@ -424,6 +439,8 @@ def build_rclone_command(
         cmd.extend([local_path, remote_path])
 
     cmd.extend(["--transfers", str(max(1, int(transfers))), "--stats-one-line", "--stats", "10s"])
+    if drive_root_folder_id:
+        cmd.extend(["--drive-root-folder-id", str(drive_root_folder_id).strip()])
     if group.kind == "dir":
         cmd.extend(build_rclone_exclude_args())
     if dry_run:
@@ -439,6 +456,7 @@ def sync_group_via_rclone(
     rclone_remote: str,
     dry_run: bool = False,
     transfers: int = 4,
+    drive_root_folder_id: str | None = None,
 ) -> dict[str, Any]:
     rclone_bin = shutil.which("rclone")
     if not rclone_bin:
@@ -469,12 +487,274 @@ def sync_group_via_rclone(
         dry_run=dry_run,
         transfers=transfers,
         rclone_bin=rclone_bin,
+        drive_root_folder_id=drive_root_folder_id,
     )
     print(f"[rclone] {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"rclone failed for group '{group.name}' (exit {proc.returncode})")
     return {"group": group.name, "status": "dry_run" if dry_run else "ok", "cmd": cmd}
+
+
+def parse_gcs_uri(uri: str) -> tuple[str, str]:
+    """Parse ``gs://<bucket>[/prefix]`` into ``(bucket_name, prefix_without_slashes)``."""
+    raw = str(uri).strip()
+    if not raw.startswith("gs://"):
+        raise ValueError(f"GCS URI must start with 'gs://', got {uri!r}")
+    rest = raw[5:].strip("/")
+    if not rest:
+        raise ValueError(f"GCS URI is missing bucket name: {uri!r}")
+    parts = rest.split("/", 1)
+    bucket_name = parts[0].strip()
+    prefix = parts[1].strip("/") if len(parts) == 2 else ""
+    if not bucket_name:
+        raise ValueError(f"GCS URI is missing bucket name: {uri!r}")
+    return bucket_name, prefix
+
+
+def _create_gcs_client(credentials_path: str | Path | None = None) -> Any:
+    """Create a ``google.cloud.storage.Client`` using SA JSON key or ADC."""
+    try:
+        from google.api_core.client_info import ClientInfo  # type: ignore[import-untyped]
+        from google.cloud import storage  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            "google-cloud-storage is required for --backend gcs. "
+            "Install with: uv pip install -e '.[vertex]'"
+        ) from exc
+
+    client_info = ClientInfo(user_agent=GCS_USER_AGENT)
+    cred_str = str(credentials_path).strip() if credentials_path else ""
+    if not cred_str:
+        cred_str = os.environ.get("DIEZA_GCS_CREDENTIALS", "").strip()
+    if cred_str:
+        cred_file = Path(cred_str).expanduser()
+        if not cred_file.is_file():
+            raise FileNotFoundError(f"GCS credentials file not found: {cred_file}")
+        return storage.Client.from_service_account_json(str(cred_file), client_info=client_info)
+    return storage.Client(client_info=client_info)
+
+
+def _blob_updated_ts(blob: Any) -> float | None:
+    updated = getattr(blob, "updated", None)
+    if updated is None:
+        return None
+    if hasattr(updated, "timestamp"):
+        return float(updated.timestamp())
+    try:
+        return float(updated)
+    except (TypeError, ValueError):
+        return None
+
+
+def _gcs_needs_upload(local_file: Path, remote_blob: Any | None, *, force: bool = False) -> bool:
+    if force or remote_blob is None:
+        return True
+    l_stat = local_file.stat()
+    r_size = getattr(remote_blob, "size", None)
+    if r_size is None or int(r_size) != l_stat.st_size:
+        return True
+    r_ts = _blob_updated_ts(remote_blob)
+    if r_ts is None:
+        return False
+    return l_stat.st_mtime > r_ts + 2.0
+
+
+def _gcs_needs_download(remote_blob: Any, local_file: Path, *, force: bool = False) -> bool:
+    if force or not local_file.is_file():
+        return True
+    l_stat = local_file.stat()
+    r_size = getattr(remote_blob, "size", None)
+    if r_size is None or int(r_size) != l_stat.st_size:
+        return True
+    r_ts = _blob_updated_ts(remote_blob)
+    if r_ts is None:
+        return False
+    return r_ts > l_stat.st_mtime + 2.0
+
+
+def _atomic_download_blob(blob: Any, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.upload_stage.{os.getpid()}.tmp")
+    try:
+        blob.download_to_filename(str(tmp))
+        os.replace(tmp, dst)
+        r_ts = _blob_updated_ts(blob)
+        if r_ts is not None:
+            os.utime(dst, (r_ts, r_ts))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def sync_group_via_gcs(
+    group: SyncGroup,
+    *,
+    action: str,
+    repo_root: Path,
+    gcs_uri: str,
+    dry_run: bool = False,
+    force: bool = False,
+    gcs_client: Any | None = None,
+    credentials_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Sync a single ``SyncGroup`` between ``repo_root`` and ``gs://<bucket>[/prefix]``."""
+    bucket_name, base_prefix = parse_gcs_uri(gcs_uri)
+    remote_prefix = f"{base_prefix}/{group.remote}".strip("/") if base_prefix else group.remote.strip("/")
+    local_target = repo_root / group.local
+
+    client = gcs_client if gcs_client is not None else _create_gcs_client(credentials_path)
+    bucket = client.bucket(bucket_name)
+
+    copied = 0
+    skipped = 0
+    blocked = 0
+    bytes_copied = 0
+
+    if group.kind == "file":
+        if not is_sync_path_allowed(group.local):
+            return {
+                "group": group.name,
+                "status": "blocked",
+                "uri": f"gs://{bucket_name}/{remote_prefix}",
+                "copied": 0,
+                "skipped": 0,
+                "blocked": 1,
+                "bytes_copied": 0,
+            }
+        blob = bucket.blob(remote_prefix)
+        if action == "push":
+            if not local_target.is_file():
+                return {
+                    "group": group.name,
+                    "status": "missing_source",
+                    "uri": f"gs://{bucket_name}/{remote_prefix}",
+                    "copied": 0,
+                    "skipped": 0,
+                    "blocked": 0,
+                    "bytes_copied": 0,
+                }
+            existing = bucket.get_blob(remote_prefix) if hasattr(bucket, "get_blob") else None
+            if _gcs_needs_upload(local_target, existing, force=force):
+                size = local_target.stat().st_size
+                if not dry_run:
+                    blob.upload_from_filename(str(local_target))
+                copied = 1
+                bytes_copied = size
+            else:
+                skipped = 1
+        else:
+            existing = bucket.get_blob(remote_prefix) if hasattr(bucket, "get_blob") else None
+            if existing is None:
+                return {
+                    "group": group.name,
+                    "status": "missing_source",
+                    "uri": f"gs://{bucket_name}/{remote_prefix}",
+                    "copied": 0,
+                    "skipped": 0,
+                    "blocked": 0,
+                    "bytes_copied": 0,
+                }
+            if _gcs_needs_download(existing, local_target, force=force):
+                size = int(getattr(existing, "size", 0) or 0)
+                if not dry_run:
+                    _atomic_download_blob(existing, local_target)
+                copied = 1
+                bytes_copied = size
+            else:
+                skipped = 1
+
+        return {
+            "group": group.name,
+            "status": "dry_run" if dry_run else "ok",
+            "uri": f"gs://{bucket_name}/{remote_prefix}",
+            "copied": copied,
+            "skipped": skipped,
+            "blocked": blocked,
+            "bytes_copied": bytes_copied,
+        }
+
+    # Directory group
+    dir_prefix = f"{remote_prefix}/" if remote_prefix else ""
+    if action == "push":
+        if not local_target.is_dir():
+            return {
+                "group": group.name,
+                "status": "missing_source",
+                "uri": f"gs://{bucket_name}/{dir_prefix}",
+                "copied": 0,
+                "skipped": 0,
+                "blocked": 0,
+                "bytes_copied": 0,
+            }
+        existing_map: dict[str, Any] = {
+            b.name: b for b in bucket.list_blobs(prefix=dir_prefix) if not str(b.name).endswith("/")
+        }
+        for src_file in sorted(local_target.rglob("*")):
+            if not src_file.is_file():
+                continue
+            rel_inside = src_file.relative_to(local_target).as_posix()
+            rel_full = f"{group.local}/{rel_inside}"
+            if not is_sync_path_allowed(rel_full):
+                blocked += 1
+                continue
+            blob_name = f"{dir_prefix}{rel_inside}"
+            existing_blob = existing_map.get(blob_name)
+            if _gcs_needs_upload(src_file, existing_blob, force=force):
+                size = src_file.stat().st_size
+                if not dry_run:
+                    bucket.blob(blob_name).upload_from_filename(str(src_file))
+                copied += 1
+                bytes_copied += size
+            else:
+                skipped += 1
+    else:
+        blobs = [b for b in bucket.list_blobs(prefix=dir_prefix) if not str(b.name).endswith("/")]
+        if not blobs:
+            return {
+                "group": group.name,
+                "status": "missing_source",
+                "uri": f"gs://{bucket_name}/{dir_prefix}",
+                "copied": 0,
+                "skipped": 0,
+                "blocked": 0,
+                "bytes_copied": 0,
+            }
+        if not dry_run:
+            local_target.mkdir(parents=True, exist_ok=True)
+        for remote_blob in sorted(blobs, key=lambda b: str(b.name)):
+            name = str(remote_blob.name)
+            if not name.startswith(dir_prefix):
+                continue
+            rel_inside = name[len(dir_prefix) :].lstrip("/")
+            if not rel_inside:
+                continue
+            rel_full = f"{group.local}/{rel_inside}"
+            if not is_sync_path_allowed(rel_full):
+                blocked += 1
+                continue
+            dst_file = local_target / Path(*rel_inside.split("/"))
+            if _gcs_needs_download(remote_blob, dst_file, force=force):
+                size = int(getattr(remote_blob, "size", 0) or 0)
+                if not dry_run:
+                    _atomic_download_blob(remote_blob, dst_file)
+                copied += 1
+                bytes_copied += size
+            else:
+                skipped += 1
+
+    return {
+        "group": group.name,
+        "status": "dry_run" if dry_run else "ok",
+        "uri": f"gs://{bucket_name}/{dir_prefix}",
+        "copied": copied,
+        "skipped": skipped,
+        "blocked": blocked,
+        "bytes_copied": bytes_copied,
+    }
 
 
 def pull_group_via_gdown(
@@ -529,15 +809,32 @@ def pull_group_via_gdown(
     return {"group": group.name, "status": "ok", "folder_id": folder_id, "dst": str(local_target)}
 
 
+def _has_gcs_sdk() -> bool:
+    try:
+        import google.cloud.storage  # noqa: F401  # type: ignore[import-untyped]
+    except ImportError:
+        return False
+    return True
+
+
 def select_backend(
     requested: str,
     *,
     cfg: DriveSyncConfig,
     explicit_drive_dir: str | Path | None = None,
+    explicit_gcs_uri: str | None = None,
     action: str = "pull",
 ) -> tuple[str, Path | None]:
+    gcs_uri = (explicit_gcs_uri or os.environ.get("DIEZA_GCS_URI", "") or cfg.gcs_uri).strip()
     drive_dir = detect_mounted_drive_dir(cfg.drive_folder_name, explicit_dir=explicit_drive_dir)
     if requested != "auto":
+        if requested == "gcs":
+            if not gcs_uri:
+                raise RuntimeError(
+                    "GCS URI is not set. Pass --gcs-uri gs://<bucket>[/prefix], "
+                    "set DIEZA_GCS_URI, or fill gcs_uri in configs/sync/drive_sync.yaml."
+                )
+            return "gcs", None
         if requested == "drive-dir":
             if drive_dir is None:
                 raise RuntimeError(
@@ -547,6 +844,8 @@ def select_backend(
             return "drive-dir", drive_dir
         return requested, drive_dir
 
+    if gcs_uri and (_has_gcs_sdk() or explicit_gcs_uri):
+        return "gcs", None
     if drive_dir is not None and (drive_dir.is_dir() or explicit_drive_dir is not None):
         return "drive-dir", drive_dir
     if shutil.which("rclone"):
@@ -590,50 +889,70 @@ def print_status(
     *,
     repo_root: Path,
     explicit_drive_dir: str | Path | None = None,
+    explicit_gcs_uri: str | None = None,
+    explicit_gcs_credentials: str | Path | None = None,
     rclone_remote: str | None = None,
 ) -> int:
-    backend, drive_dir = select_backend("auto", cfg=cfg, explicit_drive_dir=explicit_drive_dir, action="pull")
+    gcs_uri = (explicit_gcs_uri or os.environ.get("DIEZA_GCS_URI", "") or cfg.gcs_uri).strip()
+    gcs_creds = (
+        str(explicit_gcs_credentials)
+        if explicit_gcs_credentials
+        else os.environ.get("DIEZA_GCS_CREDENTIALS") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or ""
+    ).strip()
+    backend, drive_dir = select_backend(
+        "auto",
+        cfg=cfg,
+        explicit_drive_dir=explicit_drive_dir,
+        explicit_gcs_uri=gcs_uri or None,
+        action="pull",
+    )
     remote_name = rclone_remote or os.environ.get("DIEZA_RCLONE_REMOTE", "").strip() or cfg.rclone_remote
     has_rclone = bool(shutil.which("rclone"))
+    has_gcs = _has_gcs_sdk()
     has_gdown_ids = [k for k, v in cfg.gdrive_folder_ids.items() if v]
 
-    print("=" * 96)
-    print("dieza-unet-v7+ Google Drive Sync Status")
-    print("=" * 96)
+    print("=" * 98)
+    print("dieza-unet-v7+ Cloud Sync Status (GCS + Google Drive)")
+    print("=" * 98)
     print(f"Auto backend      : {backend}")
+    print(
+        f"GCS bucket URI    : {gcs_uri if gcs_uri else '(not set — pass --gcs-uri or set DIEZA_GCS_URI)'} "
+        f"[sdk={'installed' if has_gcs else 'missing: pip install -e .[vertex]'}]"
+    )
+    print(f"GCS credentials   : {gcs_creds if gcs_creds else '(ADC / default gcloud login)'}")
     print(f"Drive folder name : {cfg.drive_folder_name}")
     print(f"Mounted Drive dir : {drive_dir if drive_dir else '(not detected — pass --drive-dir or set DIEZA_DRIVE_DIR)'}")
     print(f"rclone            : {'installed' if has_rclone else 'not installed'} (remote={remote_name})")
     print(f"gdown IDs set     : {', '.join(has_gdown_ids) if has_gdown_ids else '(none in configs/sync/drive_sync.yaml)'}")
-    print("-" * 96)
+    print("-" * 98)
     print(f"{'GROUP':<15} {'DEF':<6} {'LOCAL PATH':<24} {'LOCAL FILES':>12} {'LOCAL SIZE':>11}  {'REMOTE / ID'}")
-    print("-" * 96)
+    print("-" * 98)
     for g in cfg.groups.values():
         cnt, size = _dir_stats(repo_root / g.local, g.kind, g.local)
         flags = ("P" if g.default_pull else "-") + ("U" if g.default_push else "-")
-        remote_info = g.remote
+        remote_info = f"{gcs_uri.rstrip('/')}/{g.remote}" if gcs_uri else g.remote
         gid = cfg.gdrive_folder_ids.get(g.name, "")
-        if drive_dir and (drive_dir / g.remote).exists():
+        if not gcs_uri and drive_dir and (drive_dir / g.remote).exists():
             rcnt, rsize = _dir_stats(drive_dir / g.remote, g.kind, g.local)
             remote_info = f"{g.remote} ({rcnt} files, {_fmt_bytes(rsize)})"
-        elif gid:
+        elif not gcs_uri and gid:
             remote_info = f"{g.remote} [id={gid[:10]}...]"
         print(f"{g.name:<15} {flags:<6} {g.local:<24} {cnt:>12} {_fmt_bytes(size):>11}  {remote_info}")
-    print("-" * 96)
+    print("-" * 98)
     print("DEF flags: P = included in default pull, U = included in default push (use --all or --groups ...)")
-    print("Privacy  : canary/, holdout_scans/, pseudo_v6_smoke/, *.pdf, secrets are ALWAYS excluded.")
-    print("=" * 96)
+    print("Privacy  : canary/, holdout_scans/, pseudo_v6_smoke/, *.pdf, secrets/SA keys are ALWAYS excluded.")
+    print("=" * 98)
     return 0
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync heavy dieza-unet-v7+ datasets, shards, models, and checkpoints with Google Drive."
+        description="Sync heavy dieza-unet-v7+ datasets, shards, models, and checkpoints via GCS or Google Drive."
     )
     parser.add_argument(
         "action",
         choices=("status", "pull", "push"),
-        help="status: inspect local/remote state; pull: Drive -> local; push: local -> Drive",
+        help="status: inspect local/remote state; pull: remote -> local; push: local -> remote",
     )
     parser.add_argument(
         "--config",
@@ -643,9 +962,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--backend",
-        choices=("auto", "drive-dir", "rclone", "gdown"),
+        choices=("auto", "gcs", "drive-dir", "rclone", "gdown"),
         default="auto",
-        help="Sync backend (default: auto -> drive-dir -> rclone -> gdown)",
+        help="Sync backend (default: auto -> gcs -> drive-dir -> rclone -> gdown)",
+    )
+    parser.add_argument(
+        "--gcs-uri",
+        type=str,
+        default=None,
+        help="GCS bucket/prefix URI (e.g. 'gs://dieza-unet-shared/dieza-unet-v7'). Also reads DIEZA_GCS_URI.",
+    )
+    parser.add_argument(
+        "--gcs-credentials",
+        type=Path,
+        default=None,
+        help="Path to GCS Service Account JSON key (optional; also reads DIEZA_GCS_CREDENTIALS / GOOGLE_APPLICATION_CREDENTIALS).",
     )
     parser.add_argument(
         "--drive-dir",
@@ -684,7 +1015,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing files even when size & mtime match (drive-dir backend)",
+        help="Overwrite existing files even when size & mtime match (gcs / drive-dir backends)",
     )
     parser.add_argument(
         "--transfers",
@@ -698,6 +1029,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_sync_config(args.config)
+    gcs_uri = (args.gcs_uri or os.environ.get("DIEZA_GCS_URI", "") or cfg.gcs_uri).strip()
     rclone_remote = args.rclone_remote or os.environ.get("DIEZA_RCLONE_REMOTE", "").strip() or cfg.rclone_remote
 
     if args.action == "status":
@@ -705,6 +1037,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg,
             repo_root=REPO_ROOT,
             explicit_drive_dir=args.drive_dir,
+            explicit_gcs_uri=gcs_uri or None,
+            explicit_gcs_credentials=args.gcs_credentials,
             rclone_remote=rclone_remote,
         )
 
@@ -717,40 +1051,73 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.backend,
         cfg=cfg,
         explicit_drive_dir=args.drive_dir,
+        explicit_gcs_uri=gcs_uri or None,
         action=args.action,
     )
 
     if backend == "none":
         print(
-            "No Google Drive backend detected.\n"
+            "No cloud sync backend detected.\n"
             "Choose one of:\n"
-            f"  1) Google Drive for Desktop: pass --drive-dir <path/to/{cfg.drive_folder_name}> "
+            "  1) Google Cloud Storage (recommended): pass --gcs-uri gs://<bucket>/dieza-unet-v7 "
+            "(or set DIEZA_GCS_URI / configs/sync/drive_sync.yaml) + GOOGLE_APPLICATION_CREDENTIALS\n"
+            f"  2) Google Drive for Desktop: pass --drive-dir <path/to/{cfg.drive_folder_name}> "
             "or set DIEZA_DRIVE_DIR\n"
-            f"  2) rclone: install rclone, run `rclone config` (remote 'gdrive'), "
+            f"  3) rclone: install rclone, run `rclone config` (remote 'gdrive'), "
             f"then rerun with --backend rclone --rclone-remote {rclone_remote}\n"
-            "  3) gdown (pull-only): fill gdrive_folder_ids in configs/sync/drive_sync.yaml "
+            "  4) gdown (pull-only): fill gdrive_folder_ids in configs/sync/drive_sync.yaml "
             "and rerun with --backend gdown",
             file=sys.stderr,
         )
         return 2
 
     if backend == "gdown" and args.action == "push":
-        print("Error: --backend gdown is pull-only. Use --backend drive-dir or --backend rclone to push.", file=sys.stderr)
+        print(
+            "Error: --backend gdown is pull-only. Use --backend gcs, --backend drive-dir, or --backend rclone to push.",
+            file=sys.stderr,
+        )
         return 2
 
     if args.folder_id and len(groups) != 1:
         print("Error: --folder-id can only be used with a single --groups <name>.", file=sys.stderr)
         return 2
 
-    print(f"[sync-drive] action={args.action} backend={backend} groups={[g.name for g in groups]} dry_run={args.dry_run}", flush=True)
+    print(
+        f"[sync] action={args.action} backend={backend} groups={[g.name for g in groups]} dry_run={args.dry_run}",
+        flush=True,
+    )
 
     total_copied = 0
     total_skipped = 0
     total_blocked = 0
     total_bytes = 0
+    gcs_client: Any | None = None
+    if backend == "gcs":
+        gcs_client = _create_gcs_client(args.gcs_credentials)
 
     for g in groups:
-        if backend == "drive-dir":
+        if backend == "gcs":
+            res = sync_group_via_gcs(
+                g,
+                action=args.action,
+                repo_root=REPO_ROOT,
+                gcs_uri=gcs_uri,
+                dry_run=args.dry_run,
+                force=args.force,
+                gcs_client=gcs_client,
+                credentials_path=args.gcs_credentials,
+            )
+            total_copied += res["copied"]
+            total_skipped += res["skipped"]
+            total_blocked += res["blocked"]
+            total_bytes += res["bytes_copied"]
+            print(
+                f"  [{g.name:<13}] {res['status']:<14} "
+                f"copied={res['copied']} ({_fmt_bytes(res['bytes_copied'])}) "
+                f"skipped={res['skipped']} blocked={res['blocked']} -> {res['uri']}",
+                flush=True,
+            )
+        elif backend == "drive-dir":
             assert drive_dir is not None
             if args.action == "push" and not args.dry_run:
                 drive_dir.mkdir(parents=True, exist_ok=True)
@@ -780,6 +1147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rclone_remote=rclone_remote,
                 dry_run=args.dry_run,
                 transfers=args.transfers,
+                drive_root_folder_id=cfg.gdrive_folder_ids.get("root") or None,
             )
             print(f"  [{g.name:<13}] {res['status']}", flush=True)
         elif backend == "gdown":
@@ -793,9 +1161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             extra = f" — {res['message']}" if "message" in res else ""
             print(f"  [{g.name:<13}] {res['status']}{extra}", flush=True)
 
-    if backend == "drive-dir":
+    if backend in ("gcs", "drive-dir"):
         print(
-            f"[sync-drive] done: copied={total_copied} ({_fmt_bytes(total_bytes)}), "
+            f"[sync] done: copied={total_copied} ({_fmt_bytes(total_bytes)}), "
             f"skipped={total_skipped}, privacy_blocked={total_blocked}",
             flush=True,
         )

@@ -10,23 +10,23 @@
 - **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP.md](docs/CLEANUP.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
 
-## Синхронизация данных и моделей (Git + Google Drive)
+## Синхронизация данных и моделей (Git + GCS / Google Drive)
 
-Все рабочие каталоги (`data/`, `models/`, `runs/`, `checkpoints/`, `exports/`) и мелкие метаданные/логи хранятся в Git, а тяжёлые артефакты (шарды PDMX `.tar`, `manifest.csv`, `models/*.onnx`, чекпоинты `.pt`, экспорты) синхронизируются через общую папку Google Drive **`dieza-unet-v7`** с помощью [scripts/sync_drive.py](scripts/sync_drive.py) и [configs/sync/drive_sync.yaml](configs/sync/drive_sync.yaml). Подробная раскладка хранилищ и приватности — в [docs/STORAGE.md](docs/STORAGE.md).
+Все рабочие каталоги (`data/`, `models/`, `runs/`, `checkpoints/`, `exports/`) и мелкие метаданные/логи хранятся в Git, а тяжёлые артефакты (шарды PDMX `.tar`, `manifest.csv`, `models/*.onnx`, чекпоинты `.pt`, экспорты) синхронизируются через **Google Cloud Storage (`gs://<bucket>`)** (рекомендуется для команды и Vertex AI — без лимита 15 ГБ личного Drive) или **Google Drive (`dieza-unet-v7`)** с помощью [scripts/sync_drive.py](scripts/sync_drive.py) и [configs/sync/drive_sync.yaml](configs/sync/drive_sync.yaml). Подробная раскладка хранилищ, создание SA-ключа строго на бакет и правила приватности — в [docs/STORAGE.md](docs/STORAGE.md).
 
 ```bash
-# Проверить статус локальных папок и доступный бэкенд (Google Drive Desktop / rclone / gdown)
+# Проверить статус локальных папок и доступный бэкенд (gcs / drive-dir / rclone / gdown)
 python scripts/sync_drive.py status
 
-# Подтянуть шарды, manifest.csv, models/*.onnx и exports/ с Google Drive
+# GCS (основной способ для команды с JSON-ключом Service Account или ADC):
+# export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/dieza-unet/dieza-sync-sa-key.json"
+python scripts/sync_drive.py pull --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7
+python scripts/sync_drive.py push --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7 --dry-run
+python scripts/sync_drive.py push --backend gcs --gcs-uri gs://YOUR_BUCKET/dieza-unet-v7
+
+# Или авто-выбор бэкенда (когда gcs_uri задан в configs/sync/drive_sync.yaml / DIEZA_GCS_URI или смонтирован Drive):
 python scripts/sync_drive.py pull
-
-# Выгрузить локальные тяжёлые файлы на Google Drive (сначала preview через --dry-run)
-python scripts/sync_drive.py push --dry-run
-python scripts/sync_drive.py push
-
-# Дополнительно: чекпоинты runs/ или исходники PDMX (~2.1 ГБ)
-python scripts/sync_drive.py pull --groups runs pdmx_raw
+python scripts/sync_drive.py push --groups runs
 ```
 
 ## Примеры запуска
