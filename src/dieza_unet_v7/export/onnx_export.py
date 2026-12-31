@@ -328,18 +328,18 @@ def export_text_onnx(
 
         onnx.checker.check_model(str(output_path))
 
-        # Verify dynamic N, dynamic W_roi buckets (48, 96, 192), and real key_padding_mask tails
-        kpm_48 = torch.zeros((3, 12), dtype=torch.bool)
-        kpm_48[0, 8:] = True
-        kpm_48[2, 4:] = True
-        kpm_192 = torch.zeros((2, 48), dtype=torch.bool)
-        kpm_192[1, 32:] = True
-
-        verify_cases = [
-            ("bucket48_n3", torch.randn(3, int(f4_channels), roi_h, 48, generator=torch.Generator().manual_seed(101)), kpm_48),
-            ("bucket96_n2", sample_roi, sample_kpm),
-            ("bucket192_n2", torch.randn(2, int(f4_channels), roi_h, 192, generator=torch.Generator().manual_seed(102)), kpm_192),
-        ]
+        # Verify every width bucket of this head, including the widest one. Each batch mixes the shortest
+        # possible text (one timestep), a half-filled row and a full row without padding.
+        verify_cases: list[tuple[str, torch.Tensor, torch.Tensor]] = [("trace_sample", sample_roi, sample_kpm)]
+        for bucket_w in getattr(work_head, "roi_buckets", (48, 96, 192, 384)):
+            seq_len = int(bucket_w) // 4
+            valid_steps = (1, max(1, seq_len // 2), seq_len)
+            kpm_t = torch.zeros((len(valid_steps), seq_len), dtype=torch.bool)
+            for row, steps in enumerate(valid_steps):
+                kpm_t[row, steps:] = True
+            roi_gen = torch.Generator().manual_seed(100 + int(bucket_w))
+            roi_t = torch.randn(len(valid_steps), int(f4_channels), roi_h, seq_len * 4, generator=roi_gen)
+            verify_cases.append((f"bucket{int(bucket_w)}_n{len(valid_steps)}", roi_t, kpm_t))
 
         parity_by_case: dict[str, dict[str, Any]] = {}
         overall_max_diff = 0.0

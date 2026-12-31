@@ -40,7 +40,7 @@ GPU-ноутбук для проверки пайплайна и экспорт�
 | Конфиг | Фаза | Классы / Активация | Головы | Рекомендуемый GPU |
 |---|---|---|---|---|
 | `configs/v7_0_base_dropin.yaml` | Phase 1 | 24 / `softmax` | OMR | `T4` / `L4` / `A100` |
-| `configs/v7_5_multilabel_base.yaml` | Phase 2 | 32 / `sigmoid` | OMR + Geom (6 ch) | `L4` / `A100` |
+| `configs/v7_5_multilabel_base.yaml` | Phase 2 | 32 / `sigmoid` | OMR + Geom (8 ch) | `L4` / `A100` |
 | `configs/v7_8_multitask_large.yaml` | Phase 3 | 32 / `sigmoid` | OMR + Geom + TextHead (CTC) | `L4` / `A100` |
 | `configs/v8_0_realscan_large.yaml` | Phase 4 | 32 / `sigmoid` | OMR + Geom + TextHead (Noisy Student) | `L4` / `A100` |
 

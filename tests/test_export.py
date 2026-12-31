@@ -608,3 +608,44 @@ def test_text_head_onnx_parity_with_varied_right_pad_garbage(tmp_path: pathlib.P
     (ort_nan_inf,) = sess.run(["char_logits"], {"roi": nan_inf_roi, "key_padding_mask": kpm})
     assert np.all(np.isfinite(ort_nan_inf))
     assert float(np.max(np.abs(ort_nan_inf - ort_base))) == 0.0
+
+
+def test_text_onnx_matches_pytorch_on_every_width_bucket(tmp_path: pathlib.Path) -> None:
+    """C2: page features + boxes -> external RoIAlign -> ONNX equals PyTorch for all widths 48..384."""
+    from dieza_unet_v7.models import DiezaUNetV7TextHead
+    from dieza_unet_v7.models.heads import extract_bucketed_rois_numpy
+
+    buckets = (48, 96, 192, 384)
+    torch.manual_seed(53)
+    head = DiezaUNetV7TextHead(
+        in_channels=16, d_model=32, num_layers=2, nhead=4, roi_buckets=buckets, feature_stride=4
+    ).eval()
+    text_onnx = tmp_path / "text_all_buckets.onnx"
+    report = export_text_onnx(head, text_onnx, f4_channels=16, opset=17, atol=1e-4)
+    assert set(report["parity"]) == {"trace_sample", *(f"bucket{b}_n3" for b in buckets)}
+
+    # Box height 16 px keeps width in px == valid RoI width; the last box is wider than the widest bucket
+    widths = (3, 30, 48, 50, 96, 100, 190, 192, 200, 380, 384, 600)
+    f4 = torch.randn(2, 16, 64, 160, generator=torch.Generator().manual_seed(7))
+    boxes = torch.tensor(
+        [[i % 2, 4.0, 4.0 + 18 * i, 4.0 + w, 20.0 + 18 * i] for i, w in enumerate(widths)], dtype=torch.float32
+    )
+    with torch.no_grad():
+        want, want_lens, _ = head.forward_with_lengths(f4, boxes)
+
+    sess = ort.InferenceSession(str(text_onnx), providers=["CPUExecutionProvider"])
+    seen: dict[int, list[int]] = {}
+    for part in extract_bucketed_rois_numpy(f4.numpy(), boxes.numpy(), roi_buckets=buckets):
+        (got,) = sess.run(["char_logits"], {"roi": part["roi"], "key_padding_mask": part["key_padding_mask"]})
+        seen[int(part["bucket_w"])] = part["indices"].tolist()
+        for row, idx in enumerate(part["indices"].tolist()):
+            steps = int(part["input_lengths"][row])
+            assert steps == int(want_lens[idx])
+            assert np.abs(got[row, :steps] - want[idx, :steps].numpy()).max() < 1e-4, f"width {widths[idx]}"
+    assert sorted(seen) == list(buckets)
+    assert sorted(i for idxs in seen.values() for i in idxs) == list(range(len(widths)))
+
+    # A page without text: nothing to run, and PyTorch returns an empty result of the same layout
+    no_boxes = np.zeros((0, 5), dtype=np.float32)
+    assert extract_bucketed_rois_numpy(f4.numpy(), no_boxes, roi_buckets=buckets) == []
+    assert head(f4, torch.from_numpy(no_boxes)).shape[0] == 0
