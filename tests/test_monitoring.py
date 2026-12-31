@@ -526,3 +526,26 @@ def test_grad_norms_and_ema_delta_on_mps_match_cpu() -> None:
         assert not nonfinite
         results.append((norms["total"], compute_ema_param_delta(model, ema)))
     assert results[1] == pytest.approx(results[0], rel=1e-4)
+
+
+def test_registry_keeps_planned_epochs_of_unfinished_run(tmp_path: pathlib.Path) -> None:
+    """U-36: a run recorded before its last epoch must not look finished."""
+    from dieza_unet_v7.training import record_training_run_to_registry
+
+    cfg = {
+        "phase": 3,
+        "model": {"num_classes": 32, "activation": "sigmoid", "geom_head": True, "text_head": True},
+        "train": {"precision": "fp32", "epochs": 3, "batch_size": 2, "grad_accum": 1, "lr": 1e-3},
+    }
+    loader = DataLoader(_MiniDataset(), batch_size=2, shuffle=False, collate_fn=_mini_collate)
+    out_dir = tmp_path / "unfinished"
+    trainer = DiezaTrainer(
+        model=_MiniMultiTaskModel(), cfg=cfg, train_loader=loader, val_loader=loader,
+        out_dir=out_dir, device="cpu", enable_tensorboard=False,
+    )
+    trainer.checkpoint_callback = lambda *_args: trainer.request_stop()
+    trainer.fit(max_train_steps=1, max_val_steps=1)
+    trainer.close()
+
+    _, entry = record_training_run_to_registry(out_dir, tmp_path / "registry")
+    assert (entry["epochs_completed"], entry["epochs_planned"]) == (1, 3)
