@@ -608,6 +608,7 @@ class GeometryAccumulator:
                     pred_pairs.append((px, py, px + dx, py + dy))
 
                 gt_pairs: list[tuple[float, float, float, float]] = []
+                masked_gt: list[tuple[int, int]] = []
                 for gx, gy, _ in gt_peaks:
                     if geom_mask is not None:
                         m_val = (
@@ -620,6 +621,7 @@ class GeometryAccumulator:
                             )
                         )
                         if m_val < 0.5:
+                            masked_gt.append((gx, gy))
                             continue
                     gdx = float(targets_f32[bi, off_slice.start, gy, gx].item()) * self.interline
                     gdy = float(targets_f32[bi, off_slice.start + 1, gy, gx].item()) * self.interline
@@ -627,6 +629,7 @@ class GeometryAccumulator:
 
                 used_gt: set[int] = set()
                 p_tp = 0
+                unmatched: list[tuple[float, float]] = []
                 for px, py, ptx, pty in pred_pairs:
                     best_j = -1
                     best_d = self.match_dist_px + 1e-6
@@ -642,8 +645,13 @@ class GeometryAccumulator:
                     if best_j >= 0:
                         used_gt.add(best_j)
                         p_tp += 1
+                    else:
+                        unmatched.append((px, py))
+                # A correct endpoint whose target note is unknown (masked GT, e.g. a slur broken across
+                # systems) is neither right nor wrong as a pair, so it must not count as a false positive.
+                ignored, _, _ = _greedy_match_points(unmatched, masked_gt, max_dist=self.match_dist_px)
                 self.pair_tp += p_tp
-                self.pair_fp += max(0, len(pred_pairs) - p_tp)
+                self.pair_fp += max(0, len(unmatched) - ignored)
                 self.pair_fn += max(0, len(gt_pairs) - p_tp)
 
         # Offset MAE in pixels over masked pixels
@@ -780,9 +788,23 @@ def evaluate_predicted_box_ocr(
 ) -> dict[str, float]:
     """Evaluate full-page predicted-box OCR (separate from oracle-box CER, U-25).
 
+    One tile/page; use :func:`evaluate_predicted_box_ocr_tiles` for a corpus.
     Matches predicted text boxes to GT boxes by IoU >= ``iou_thresh``; unmatched GT boxes count
     as empty predictions (full deletions) and unmatched predicted boxes count as insertions.
     """
+    return evaluate_predicted_box_ocr_tiles(
+        [(pred_boxes, pred_texts, gt_boxes, gt_texts)], iou_thresh=iou_thresh
+    )
+
+
+def _align_predicted_boxes(
+    pred_boxes: Sequence[Sequence[float]],
+    pred_texts: Sequence[str],
+    gt_boxes: Sequence[Sequence[float]],
+    gt_texts: Sequence[str],
+    iou_thresh: float,
+) -> tuple[list[str], list[str], int]:
+    """Pair predicted and GT strings by box IoU -> (aligned predictions, aligned GT, matched boxes)."""
     used_pred: set[int] = set()
     aligned_preds: list[str] = []
     aligned_gts: list[str] = []
@@ -812,10 +834,31 @@ def evaluate_predicted_box_ocr(
         if i not in used_pred and str(p_text).strip():
             aligned_preds.append(str(p_text))
             aligned_gts.append("")
+    return aligned_preds, aligned_gts, matched
 
-    ocr = compute_cer_wer(aligned_preds, aligned_gts)
-    recall = float(matched / len(gt_boxes)) if gt_boxes else 1.0
-    precision = float(matched / len(pred_boxes)) if pred_boxes else (1.0 if not gt_boxes else 0.0)
+
+def evaluate_predicted_box_ocr_tiles(
+    tiles: Sequence[
+        tuple[Sequence[Sequence[float]], Sequence[str], Sequence[Sequence[float]], Sequence[str]]
+    ],
+    *,
+    iou_thresh: float = 0.4,
+) -> dict[str, float]:
+    """Corpus-level predicted-box OCR over ``(pred_boxes, pred_texts, gt_boxes, gt_texts)`` tiles (U-25)."""
+    all_preds: list[str] = []
+    all_gts: list[str] = []
+    matched = n_pred = n_gt = 0
+    for pred_boxes, pred_texts, gt_boxes, gt_texts in tiles:
+        preds, gts, hits = _align_predicted_boxes(pred_boxes, pred_texts, gt_boxes, gt_texts, iou_thresh)
+        all_preds.extend(preds)
+        all_gts.extend(gts)
+        matched += hits
+        n_pred += len(pred_boxes)
+        n_gt += len(gt_boxes)
+
+    ocr = compute_cer_wer(all_preds, all_gts)
+    recall = float(matched / n_gt) if n_gt else 1.0
+    precision = float(matched / n_pred) if n_pred else (1.0 if not n_gt else 0.0)
     f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
     return {
         "pred_box_cer": ocr["cer"],

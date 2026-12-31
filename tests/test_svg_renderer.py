@@ -872,3 +872,32 @@ def test_mixed_words_and_dynamics_isolated_bboxes_and_classes(font: str):
     )
     assert int(dia_mask.sum()) > 0
     assert int((dia_mask & ~txt_union).sum()) == 0
+
+
+def test_header_title_and_composer_are_labelled_and_boxed():
+    """U-28: header ink is Text, every line gets its own non-overlapping box, page 1 only."""
+    from dieza_unet_v7.data.svg_renderer import rasterize_svg_to_multilabel, render_musicxml_to_svgs
+
+    xml = _build_rich_choral_musicxml().decode("utf-8")
+    credit = '<credit page="1"><credit-words justify="{}" valign="top">{}</credit-words></credit>'
+    credits = credit.format("center", "Ныне отпущаеши") + credit.format("right", "Й. Композитор")
+    head, sep, tail = xml.partition("<part-list>")
+    svgs = render_musicxml_to_svgs((head + credits + sep + tail).encode("utf-8"), header=True)
+    out = rasterize_svg_to_multilabel(svgs[0])
+    titles = {tb["text"]: tb["bbox"] for tb in out["text_boxes"] if tb["kind"] == "title"}
+    assert set(titles) == {"Ныне отпущаеши", "Й. Композитор"}
+    text = (out["mask_u32"] >> np.uint32(CLASS_TO_ID["Text"])) & 1
+    for x1, y1, x2, y2 in titles.values():
+        assert text[int(y1) : int(y2), int(x1) : int(x2)].mean() > 0.1
+        assert y2 - y1 < 3.0 * out["interline_px"]
+    ink = out["image"] < 128
+    assert not np.any(ink & ((out["mask_u32"] & ~np.uint32(1)) == 0))
+
+
+def test_fonts_are_inside_the_package():
+    """U-01 (L4): fonts ship with a normal (non-editable) install."""
+    import dieza_unet_v7
+    from dieza_unet_v7.data.svg_renderer import DEFAULT_FONT_DIR
+
+    assert DEFAULT_FONT_DIR.parent == pathlib.Path(dieza_unet_v7.__file__).resolve().parent
+    assert len(list(DEFAULT_FONT_DIR.glob("*.ttf"))) >= 17

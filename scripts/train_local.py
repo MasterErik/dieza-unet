@@ -199,6 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
 
+    if result.get("stopped"):
+        print("[local] training was stopped; run the same command again to continue from last.pt")
+        return 143
+
     if args.export:
         ckpt = run_dir / "best.pt"
         if not ckpt.exists():

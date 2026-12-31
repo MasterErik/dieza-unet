@@ -7,6 +7,7 @@ import pathlib
 import sys
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -834,9 +835,14 @@ def test_dieza_trainer_grad_accum_and_phase1_softmax_score(tmp_path: pathlib.Pat
     assert rec["score"] == pytest.approx(rec["miou_rare"])
 
 
-def test_pretrained_transfer_xpu_precision_and_extra_metrics(tmp_path: pathlib.Path):
+def test_pretrained_transfer_xpu_precision_and_extra_metrics(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
     # U-31: Intel XPU BF16 precision resolution
+    monkeypatch.setattr(torch.xpu, "is_bf16_supported", lambda *_: True, raising=False)
     assert _resolve_precision(torch.device("xpu"), "bf16") == (torch.bfloat16, True, False)
+    monkeypatch.setattr(torch.xpu, "is_bf16_supported", lambda *_: False, raising=False)
+    assert _resolve_precision(torch.device("xpu"), "bf16") == (torch.float16, True, True)
     assert _resolve_precision(torch.device("cpu"), "bf16") == (torch.float32, False, False)
 
     # U-18: v7.0_base -> v7.5_base warm-start via load_pretrained_weights
@@ -1026,3 +1032,107 @@ def test_colab_notebook_is_valid_json_with_expected_cells():
 
     for idx, src in enumerate(sources):
         ast.parse(src, filename=f"train_colab.ipynb#cell_{idx + 1}")
+
+
+def test_pair_f1_ignores_correct_endpoint_with_masked_target():
+    """U-25 (M7): a found endpoint whose target note is unknown is not a false positive pair."""
+    gt = torch.zeros(1, 8, 64, 64)
+    pred = torch.full((1, 8, 64, 64), -6.0)
+    pred[:, 2:6] = 0.0
+    mask = torch.zeros(1, 2, 64, 64)
+    for x, known in ((10, True), (40, False)):
+        gt[0, 0, 20, x] = 1.0
+        pred[0, 0, 20, x] = 6.0
+        mask[0, 0, 20, x] = float(known)
+    assert evaluate_geometry_predictions(pred, gt, mask)["geom_pair_f1"] == pytest.approx(1.0)
+    # An invented endpoint far from any GT still counts against the model
+    pred[0, 0, 55, 55] = 6.0
+    assert evaluate_geometry_predictions(pred, gt, mask)["geom_pair_f1"] == pytest.approx(2 / 3)
+
+
+def test_text_roi_cut_keeps_tensor_only_targets_aligned():
+    """U-17 (M9): boxes and tensor-only targets are cut to the same rows."""
+    from types import SimpleNamespace
+
+    boxes = torch.stack([torch.tensor([0.0, i, 0.0, i + 1.0, 5.0]) for i in range(6)])
+    lengths = torch.tensor([1, 2, 3, 1, 2, 3])
+    flat = torch.cat([torch.full((int(n),), i + 2) for i, n in enumerate(lengths)])
+    stub = SimpleNamespace(max_text_rois_per_batch=4, _roi_rng=np.random.default_rng(0))
+    out = DiezaTrainer._prepare_train_text_batch(
+        stub, {"text_boxes": boxes, "text_targets": flat, "text_target_lengths": lengths}
+    )
+    kept = out["text_boxes"][:, 1].long()
+    assert len(kept) == 4
+    assert torch.equal(out["text_target_lengths"], lengths[kept])
+    assert torch.equal(out["text_targets"], torch.cat([flat[flat == int(i) + 2] for i in kept]))
+    with pytest.raises(ValueError, match="text_target_lengths"):
+        DiezaTrainer._prepare_train_text_batch(stub, {"text_boxes": boxes, "text_targets": flat})
+
+
+def test_softmax_heads_become_log_odds_for_sigmoid():
+    """U-18: after the shift a class passes sigmoid 0.5 exactly where it beat background."""
+    from dieza_unet_v7.training.trainer import _softmax_heads_to_log_odds
+
+    torch.manual_seed(0)
+    head = torch.nn.Conv2d(8, 24, 1)
+    with torch.no_grad():
+        head.bias += 7.0  # softmax is blind to a common offset, sigmoid is not
+    x = torch.randn(1, 8, 16, 16)
+    old = head(x)
+    state = {f"omr_head.classifier.{k}": v for k, v in head.state_dict().items()}
+    new = _softmax_heads_to_log_odds(state)
+    head.load_state_dict({k.rsplit(".", 1)[1]: v for k, v in new.items()})
+    shifted = head(x)
+    assert torch.allclose(shifted[:, 1:], old[:, 1:] - old[:, :1], atol=1e-4)
+    assert torch.equal(shifted[:, 1:] > 1e-3, (old[:, 1:] - old[:, :1]) > 1e-3)
+
+
+def test_bias_not_copied_without_its_weight(tmp_path: pathlib.Path):
+    """U-18 (L1): a head bias from a model of another width is dropped together with its weight."""
+    def _cfg(width: list[int], classes: int) -> dict:
+        return {
+            "model": {
+                "in_channels": 1, "num_classes": classes, "activation": "sigmoid",
+                "encoder_channels": width, "stage_depths": [1, 1, 1], "strip_kernel": 7,
+                "bottleneck_attention_layers": 1, "deep_supervision": True, "geom_head": False, "text_head": False,
+            },
+            "train": {"precision": "fp32", "epochs": 1},
+        }
+
+    src = build_model_from_config(_cfg([16, 32, 48, 64], 24))
+    torch.save({"model": src.state_dict()}, tmp_path / "src.pt")
+    ds = _TinySynthDataset(n=2, num_classes=32, multilabel=True)
+    loader = DataLoader(ds, batch_size=2, collate_fn=_tiny_collate)
+    cfg = _cfg([24, 40, 56, 72], 32)
+    trainer = DiezaTrainer(build_model_from_config(cfg), cfg, loader, loader, out_dir=tmp_path / "r", device="cpu")
+    rep = trainer.load_pretrained_weights(tmp_path / "src.pt")
+    assert rep["expanded_keys"] == []
+
+
+def test_validation_reads_text_from_predicted_boxes(tmp_path: pathlib.Path):
+    """U-25 (L3): reading quality is also measured on boxes found by the model itself."""
+    from types import SimpleNamespace
+
+    from dieza_unet_v7.constants import CHAR_TO_ID
+
+    word = "мир"
+
+    class _Head:
+        def forward_with_lengths(self, f4: torch.Tensor, rois: torch.Tensor):
+            logits = torch.full((len(rois), 5, len(CHORAL_ALPHABET)), -5.0)
+            for t, ch in enumerate(word):
+                logits[:, t, CHAR_TO_ID[ch]] = 5.0
+            logits[:, 3:, 0] = 5.0
+            return logits, torch.full((len(rois),), 5), None
+
+    logits = torch.zeros(1, 32, 128, 128) - 5.0
+    logits[0, 22, 60:80, 20:70] = 5.0
+    stub = SimpleNamespace(multilabel=True, cfg={}, max_text_rois_per_batch=16)
+    tiles = DiezaTrainer._read_predicted_text(
+        stub, SimpleNamespace(text_head=_Head()), {"logits": logits, "f4": torch.zeros(1, 4, 32, 32)},
+        torch.tensor([[0.0, 20.0, 51.0, 70.0, 80.0]]), [word],
+    )
+    from dieza_unet_v7.training.metrics import evaluate_predicted_box_ocr_tiles
+
+    res = evaluate_predicted_box_ocr_tiles(tiles)
+    assert res["pred_box_cer"] == 0.0 and res["box_f1"] == 1.0

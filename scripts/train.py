@@ -275,7 +275,7 @@ def _build_dataloaders(
         raise ValueError("--train-dir and --val-dir are required unless --smoke-synthetic is passed")
 
     # Fail-fast: TarShardOMRDataset fallback was removed (U-05) because it ignored V6_PRIORITY_ORDER/V7_TO_V6_FOLD
-    from dieza_unet_v7.data import ChoralOmrDataset, choral_collate_fn
+    from dieza_unet_v7.data import ChoralOmrDataset, PageGroupedSampler, choral_collate_fn
 
     train_tars = sorted(Path(train_dir).glob("*.tar"))
     val_tars = sorted(Path(val_dir).glob("*.tar"))
@@ -330,12 +330,18 @@ def _build_dataloaders(
         overlap_weight=overlap_pixel_weight,
         text_top_pad_il=text_top_pad_il,
     )
+    sampler = (
+        PageGroupedSampler(train_ds)
+        if isinstance(train_ds, ChoralOmrDataset) and train_ds.crops_per_page > 1
+        else None
+    )
     pin = torch.cuda.is_available()
     return (
         DataLoader(
             train_ds,
             batch_size=batch_size,
-            shuffle=True,
+            shuffle=sampler is None,
+            sampler=sampler,
             num_workers=num_workers,
             pin_memory=pin,
             collate_fn=choral_collate_fn,
@@ -539,124 +545,31 @@ def export_best_checkpoint_to_onnx(
     vision_onnx = out_dir / "dieza-v7-vision.onnx"
     in_channels = int(cfg.get("model", {}).get("in_channels", 1))
 
-    try:
-        from dieza_unet_v7.export import export_text_onnx, export_vision_onnx
+    from dieza_unet_v7.export import export_text_onnx, export_vision_onnx
 
-        v_res = export_vision_onnx(
-            model=model,
-            output_path=vision_onnx,
+    v_res = export_vision_onnx(
+        model=model,
+        output_path=vision_onnx,
+        opset=opset,
+        fuse=fuse,
+        verify_shapes=((1, in_channels, 64, 64), (1, in_channels, 128, 160)),
+        atol=tol,
+    )
+    result: dict[str, Any] = {
+        "vision_onnx": str(vision_onnx),
+        "vision_max_abs_diff": float(v_res["max_abs_diff"]),
+    }
+    if model.text_head is not None:
+        text_onnx = out_dir / "dieza-v7-text.onnx"
+        t_res = export_text_onnx(
+            text_head=model.text_head,
+            output_path=text_onnx,
+            f4_channels=model.vision.f4_channels,
             opset=opset,
-            fuse=fuse,
-            verify_shapes=((1, in_channels, 64, 64), (1, in_channels, 128, 160)),
             atol=tol,
         )
-        result: dict[str, Any] = {
-            "vision_onnx": str(vision_onnx),
-            "vision_max_abs_diff": float(v_res["max_abs_diff"]),
-        }
-        if model.text_head is not None:
-            text_onnx = out_dir / "dieza-v7-text.onnx"
-            t_res = export_text_onnx(
-                text_head=model.text_head,
-                output_path=text_onnx,
-                f4_channels=model.vision.f4_channels,
-                opset=opset,
-                atol=tol,
-            )
-            result["text_onnx"] = str(text_onnx)
-            result["text_max_abs_diff"] = float(t_res["max_abs_diff"])
-        return result
-    except ImportError:
-        pass
-
-    import onnxruntime as ort
-
-    if fuse:
-        model.fuse_for_export()
-
-    vision_wrapper = model.vision.export_wrapper().eval()
-    has_geom = model.vision.geom_head is not None
-    has_text = model.text_head is not None
-
-    output_names = ["logits"]
-    if has_geom:
-        output_names.append("geom")
-    if has_text:
-        output_names.append("f4")
-
-    dynamic_axes: dict[str, dict[int, str]] = {"input": {0: "batch", 2: "height", 3: "width"}}
-    for name in output_names:
-        if name == "f4":
-            dynamic_axes[name] = {0: "batch", 2: "h4", 3: "w4"}
-        else:
-            dynamic_axes[name] = {0: "batch", 2: "height", 3: "width"}
-
-    dummy_x = torch.randn(1, in_channels, 128, 128, dtype=torch.float32)
-
-    torch.onnx.export(
-        vision_wrapper,
-        (dummy_x,),
-        str(vision_onnx),
-        opset_version=opset,
-        dynamo=False,
-        input_names=["input"],
-        output_names=output_names,
-        dynamic_axes=dynamic_axes,
-        do_constant_folding=True,
-    )
-
-    sess = ort.InferenceSession(str(vision_onnx), providers=["CPUExecutionProvider"])
-    with torch.no_grad():
-        pt_out = vision_wrapper(dummy_x)
-    pt_list = [pt_out] if isinstance(pt_out, torch.Tensor) else list(pt_out)
-    ort_list = sess.run(None, {"input": dummy_x.numpy()})
-
-    max_diff_vision = 0.0
-    for pt_t, ort_arr in zip(pt_list, ort_list):
-        diff = float(np.max(np.abs(pt_t.numpy() - ort_arr)))
-        max_diff_vision = max(max_diff_vision, diff)
-    if max_diff_vision >= tol:
-        raise RuntimeError(
-            f"ONNX vision parity check FAILED: max_abs_diff={max_diff_vision:.2e} >= tol={tol:.2e}"
-        )
-
-    result = {
-        "vision_onnx": str(vision_onnx),
-        "vision_max_abs_diff": max_diff_vision,
-    }
-
-    if has_text and model.text_head is not None:
-        text_onnx = out_dir / "dieza-v7-text.onnx"
-        with torch.no_grad():
-            f4_sample = pt_list[-1]
-        dummy_boxes = torch.tensor([[0.0, 8.0, 16.0, 96.0, 48.0]], dtype=torch.float32)
-        torch.onnx.export(
-            model.text_head.eval(),
-            (f4_sample, dummy_boxes),
-            str(text_onnx),
-            opset_version=opset,
-            dynamo=False,
-            input_names=["f4", "boxes"],
-            output_names=["char_logits"],
-            dynamic_axes={
-                "f4": {0: "batch", 2: "h4", 3: "w4"},
-                "boxes": {0: "num_boxes"},
-                "char_logits": {0: "num_boxes"},
-            },
-            do_constant_folding=True,
-        )
-        text_sess = ort.InferenceSession(str(text_onnx), providers=["CPUExecutionProvider"])
-        with torch.no_grad():
-            pt_text = model.text_head(f4_sample, dummy_boxes).numpy()
-        ort_text = text_sess.run(None, {"f4": f4_sample.numpy(), "boxes": dummy_boxes.numpy()})[0]
-        max_diff_text = float(np.max(np.abs(pt_text - ort_text)))
-        if max_diff_text >= tol:
-            raise RuntimeError(
-                f"ONNX text parity check FAILED: max_abs_diff={max_diff_text:.2e} >= tol={tol:.2e}"
-            )
         result["text_onnx"] = str(text_onnx)
-        result["text_max_abs_diff"] = max_diff_text
-
+        result["text_max_abs_diff"] = float(t_res["max_abs_diff"])
     return result
 
 

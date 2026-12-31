@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,8 +92,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    """Outside of training (staging, export upload) unwind normally so final telemetry is still synced."""
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # While training/export runs, stream_command() swaps these for handlers that forward to the child
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, _exit_on_signal)
     shards_src = Path(gcs_to_fuse(args.shards))
     config = Path(args.config)
     if not config.is_absolute() and not config.exists():
@@ -100,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("DIEZA_ENV", "vertex")
     use_gcs_sync = args.run_dir.startswith("gs://")
     syncer: GCSCheckpointSyncer | None = None
+    resuming = False
     if use_gcs_sync:
         local_run_dir = Path(args.local_run_dir)
         local_run_dir.mkdir(parents=True, exist_ok=True)
@@ -108,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             restored = syncer.download_if_exists("last.pt", local_run_dir / "last.pt")
             for log_name in SPOT_RESTORE_TELEMETRY_FILES:
                 syncer.download_if_exists(log_name, local_run_dir / log_name)
+            resuming = restored is not None
             if restored is not None:
                 print(f"[vertex] restored resume checkpoint from {args.run_dir}/last.pt -> {restored}", flush=True)
         run_dir = local_run_dir
@@ -115,9 +128,9 @@ def main(argv: list[str] | None = None) -> int:
         run_dir = Path(args.run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve optional warm-start checkpoint (copy from GCS to SSD if gs://)
+    # Resolve optional warm-start checkpoint (copy from GCS to SSD if gs://); useless when resuming
     init_from_local: Path | None = None
-    if args.init_from:
+    if args.init_from and not resuming:
         if args.init_from.startswith("gs://"):
             init_parent, init_name = args.init_from.rsplit("/", 1)
             init_syncer = GCSCheckpointSyncer(init_parent)
@@ -188,6 +201,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if syncer is not None:
             syncer.upload_file(launch_info_path, rel_name="launch_info.json")
+        if result.get("stopped"):
+            return 143
 
         if args.export:
             ckpt = run_dir / "best.pt"

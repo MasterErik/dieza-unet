@@ -28,6 +28,7 @@ import resvg_py
 import verovio
 from lxml import etree
 from PIL import Image
+from scipy import ndimage
 
 from dieza_unet_v7.constants import TARGET_INTERLINE, V7_CLASSES
 from dieza_unet_v7.data.xml_cyrillic import (
@@ -42,7 +43,7 @@ verovio.enableLog(verovio.LOG_OFF)
 CLASS_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
 
 # Vendored open-license TTF/OTF directory (Tinos, PT Serif, DejaVu Serif, Charis SIL, Leipzig, Bravura)
-DEFAULT_FONT_DIR: pathlib.Path = pathlib.Path(__file__).resolve().parents[3] / "assets" / "fonts"
+DEFAULT_FONT_DIR: pathlib.Path = pathlib.Path(__file__).resolve().parents[1] / "fonts"
 
 # Supported SMuFL engraving fonts in Verovio
 MUSIC_FONTS: tuple[str, ...] = ("Leipzig", "Bravura", "Leland", "Gootville", "Petaluma")
@@ -432,12 +433,15 @@ def render_musicxml_to_svgs(
     text_font: str | None = None,
     svg_additional_attributes: Sequence[str] | None = None,
     resource_path: str | None = None,
+    header: bool = False,
 ) -> list[bytes]:
     """Render MusicXML (.xml or .mxl) bytes to per-page Verovio SVG bytes.
 
     Validates ``font`` against installed Verovio SMuFL fonts (no silent fallback under LOG_OFF)
     and requests ``slur@startid``, ``slur@endid``, ``tie@startid``, ``tie@endid``, ``staff@n``
     so Head 2 slur endpoints bind to exact note/chord IDs and staff numbers.
+    ``header=True`` prints title/composer above the first page. The footer stays off: Verovio only draws
+    its own logo there (U-28).
     """
     if max_pages <= 0:
         return []
@@ -471,8 +475,7 @@ def render_musicxml_to_svgs(
         "spacingStaff": max(1, int(spacing_staff)),
         "pageWidth": max(400, int(page_width)),
         "pageHeight": max(400, int(page_height)),
-        # Keep header/footer disabled until pgHead/pgFoot parser is implemented (U-28)
-        "header": "none",
+        "header": "auto" if header else "none",
         "footer": "none",
         "smuflTextFont": "none",
         "adjustPageHeight": True,
@@ -1161,6 +1164,69 @@ def _split_text_and_smufl_segments(text_elem: etree._Element) -> list[tuple[bool
     return raw_parts
 
 
+def _extract_header_items(
+    group_elem: etree._Element,
+    group_t: tuple[float, float, float, float],
+    vb_x: float,
+    vb_y: float,
+    vb_to_px_x: float,
+    vb_to_px_y: float,
+) -> list[dict[str, Any]]:
+    """Text items of ``<g class="pgHead">``: position and anchor sit on nested ``<tspan class="rend">`` (U-28).
+
+    Every positioned tspan starts a new line; text without its own position continues the current line.
+    """
+    items: list[dict[str, Any]] = []
+    for te in group_elem:
+        if _local_name(te.tag) != "text":
+            continue
+        te_t = _compose_transform(group_t, _parse_transform(te.get("transform")))
+        lines: list[dict[str, Any]] = []
+
+        def _collect(
+            el: etree._Element,
+            anchor: str,
+            fs_vb: float,
+            lines: list[dict[str, Any]] = lines,
+        ) -> None:
+            if _local_name(el.tag) not in ("text", "tspan"):  # e.g. <title class="labelAttr">
+                return
+            anchor = (el.get("text-anchor") or anchor).strip().lower()
+            fs_vb = _parse_length(el.get("font-size")) or fs_vb
+            if el.get("y") is not None or el.get("dy") is not None:
+                known = el.get("x") is not None and el.get("y") is not None and el.get("dy") is None
+                lines.append({"x": el.get("x"), "y": el.get("y"), "anchor": anchor, "parts": [], "known": known})
+            if el.text and el.text.strip() and lines:
+                lines[-1]["parts"].append((el.text, fs_vb))
+            for child in el:
+                _collect(child, anchor, fs_vb)
+                if child.tail and child.tail.strip() and lines:
+                    lines[-1]["parts"].append((child.tail, fs_vb))
+
+        _collect(te, "start", 0.0)
+        for line in lines:
+            text = _normalize_text_for_choral("".join(part for part, _ in line["parts"]))
+            fs_vb = max((fs for _, fs in line["parts"]), default=0.0)
+            if not line["known"] or not text or fs_vb <= 0.0:
+                continue
+            ax, ay = _apply_transform(te_t, _parse_length(line["x"]), _parse_length(line["y"]))
+            width = _estimate_text_width_vb(text, fs_vb)
+            shift = {"middle": 0.5, "end": 1.0}.get(line["anchor"], 0.0)
+            x1 = (ax - shift * width - vb_x) * vb_to_px_x
+            y1 = (ay - 0.95 * fs_vb - vb_y) * vb_to_px_y
+            items.append(
+                {
+                    "text": text,
+                    "kind": "title",
+                    "est_bbox": [x1, y1, x1 + width * vb_to_px_x, y1 + 1.25 * fs_vb * vb_to_px_y],
+                    "font_size_px": fs_vb * vb_to_px_y,
+                    "baseline_px": (ay - vb_y) * vb_to_px_y,
+                    "source_cid": CLASS_TO_ID["Text"],
+                }
+            )
+    return items
+
+
 def _extract_text_group_info(
     group_elem: etree._Element,
     group_classes: frozenset[str],
@@ -1172,6 +1238,8 @@ def _extract_text_group_info(
     vb_to_px_y: float,
 ) -> list[dict[str, Any]]:
     """Extract raw text items (text, kind, est_bbox_px, source_class_id) from a Verovio text group."""
+    if "pgHead" in group_classes:
+        return _extract_header_items(group_elem, group_t, vb_x, vb_y, vb_to_px_x, vb_to_px_y)
     if "syl" in group_classes:
         kind = "lyric"
         source_cid = CLASS_TO_ID["Text"]
@@ -1375,6 +1443,42 @@ def _snap_bbox_to_mask(
     return [tx1, ty1, tx2, ty2]
 
 
+def _snap_line_to_mask(
+    est_bbox: list[float],
+    mask_bool: np.ndarray | None,
+    baseline_px: float,
+    font_size_px: float,
+    width: int,
+    height: int,
+) -> list[float]:
+    """Tight box of one header line, ignoring glyphs of the lines right above and below.
+
+    Header lines are only 0.88 em apart, so their glyph boxes overlap and a plain window would swallow
+    neighbours. A glyph belongs to the line whose baseline its vertical centre is near.
+    """
+    pad = 0.45 * font_size_px
+    x1 = max(0, math.floor(est_bbox[0] - pad))
+    x2 = min(width, math.ceil(est_bbox[2] + pad))
+    y1 = max(0, math.floor(baseline_px - font_size_px))
+    y2 = min(height, math.ceil(baseline_px + 0.35 * font_size_px))
+    if mask_bool is not None and x2 > x1 and y2 > y1:
+        labels, _ = ndimage.label(mask_bool[y1:y2, x1:x2], structure=np.ones((3, 3), dtype=bool))
+        own = []
+        for ys, xs in ndimage.find_objects(labels):
+            centre = (y1 + 0.5 * (ys.start + ys.stop) - baseline_px) / font_size_px
+            if -0.82 <= centre <= 0.08:
+                own.append((xs.start, ys.start, xs.stop, ys.stop))
+        if own:
+            bx = np.asarray(own)
+            return [
+                float(max(0, x1 + bx[:, 0].min() - 1)),
+                float(max(0, y1 + bx[:, 1].min() - 1)),
+                float(min(width, x1 + bx[:, 2].max() + 1)),
+                float(min(height, y1 + bx[:, 3].max() + 1)),
+            ]
+    return _snap_bbox_to_mask(est_bbox, None, font_size_px, width, height)
+
+
 def _render_svg_rgba(
     svg_str: str,
     zoom: float,
@@ -1525,7 +1629,7 @@ def rasterize_svg_to_multilabel(
     raw_text_items: list[dict[str, Any]] = []
     visible_text_cids: set[int] = set()
 
-    text_group_classes = frozenset({"syl", "dir", "tempo", "dynam", "mNum", "reh", "label", "labelAbbr"})
+    text_group_classes = frozenset({"syl", "dir", "tempo", "dynam", "mNum", "reh", "label", "labelAbbr", "pgHead"})
 
     def _vb_to_px(x: float, y: float) -> tuple[float, float]:
         return (x - vb_x) * vb_to_px_x, (y - vb_y) * vb_to_px_y
@@ -1900,6 +2004,15 @@ def rasterize_svg_to_multilabel(
         mk = item.get("mixed_key")
         if mk is not None and mk in mixed_exact_bboxes:
             snapped = mixed_exact_bboxes[mk]
+        elif "baseline_px" in item:
+            snapped = _snap_line_to_mask(
+                est_bbox=item["est_bbox"],
+                mask_bool=layer_masks_for_text.get(item["source_cid"]),
+                baseline_px=float(item["baseline_px"]),
+                font_size_px=float(item["font_size_px"]),
+                width=out_w,
+                height=out_h,
+            )
         else:
             snapped = _snap_bbox_to_mask(
                 est_bbox=item["est_bbox"],
@@ -2062,12 +2175,14 @@ def render_mxl_bytes_to_samples(
     verovio_fonts: Sequence[str] | None = None,
     font_dirs: Sequence[str | pathlib.Path] | None = None,
     skip_system_fonts: bool | None = None,
+    header_prob: float = 0.7,
 ) -> list[dict[str, Any]]:
     """Render an .mxl or .xml score into WebDataset-ready sample dicts for ``write_webdataset_shard``.
 
     Randomly varies Verovio engraving parameters (font, scale 75..125, staff & system spacing,
     vendored text typography) and injects Russian/Church Slavonic/European choral lyrics with
-    probability ``inject_cyrillic_prob``.
+    probability ``inject_cyrillic_prob``. With probability ``header_prob`` the first page carries its
+    printed title and composer, as real scores do.
     """
     gen = _coerce_rng(rng)
     work_bytes = mxl_bytes
@@ -2099,6 +2214,9 @@ def render_mxl_bytes_to_samples(
     spacing_system = int(gen.integers(6, 15))
     text_font = TEXT_FONT_PRESETS[int(gen.integers(0, len(TEXT_FONT_PRESETS)))]
 
+    # Drawn last, so scores without a header keep the look they had for the same seed
+    header = bool(gen.random() < header_prob)
+
     svgs = render_musicxml_to_svgs(
         work_bytes,
         font=font,
@@ -2107,6 +2225,7 @@ def render_mxl_bytes_to_samples(
         spacing_system=spacing_system,
         max_pages=max_pages,
         text_font=text_font,
+        header=header,
     )
 
     safe_id = _sanitize_key(score_id)
@@ -2155,6 +2274,7 @@ def render_mxl_bytes_to_samples(
                     "spacing_staff": spacing_staff,
                     "spacing_system": spacing_system,
                     "text_font": text_font,
+                    "header": header,
                     "injected_cyrillic": injected_cyrillic,
                     "text_kinds": wds_kinds,
                 },

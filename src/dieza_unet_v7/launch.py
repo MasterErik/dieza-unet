@@ -12,6 +12,7 @@ can reuse presets and helpers on a machine without PyTorch.
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shutil
 import signal
@@ -201,6 +202,41 @@ def _sanitize_sync_error(error: BaseException | str | None, *, max_len: int = 16
     return text
 
 
+class _DaemonWorker:
+    """One background thread running jobs in order.
+
+    Unlike ``ThreadPoolExecutor`` its thread is a daemon: a stalled upload cannot keep the process alive
+    after the Spot grace period.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._jobs: queue.SimpleQueue[tuple[Future[None], Callable[[], None]] | None] = queue.SimpleQueue()
+        threading.Thread(target=self._run, name=name, daemon=True).start()
+
+    def _run(self) -> None:
+        while (job := self._jobs.get()) is not None:
+            future, fn = job
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001 - handed to whoever waits on the future
+                future.set_exception(exc)
+            else:
+                future.set_result(None)
+
+    def submit(self, fn: Callable[[], None]) -> Future[None]:
+        future: Future[None] = Future()
+        self._jobs.put((future, fn))
+        return future
+
+    def stop(self) -> None:
+        """Finish queued jobs, then end the thread; does not wait."""
+        self._jobs.put(None)
+
+
+# Per-request timeout, so a stalled connection cannot hold the VM past the Spot grace period
+GCS_UPLOAD_TIMEOUT_SEC = 120.0
+
+
 class GCSCheckpointSyncer:
     """Async checkpoint & artifact syncer between local SSD and GCS (U-19 / U-26).
 
@@ -224,7 +260,7 @@ class GCSCheckpointSyncer:
     ) -> None:
         self.remote_uri = str(remote_uri)
         self.is_gcs = self.remote_uri.startswith("gs://")
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcs-sync")
+        self._executor = _DaemonWorker("gcs-sync")
         self._pending: Future[None] | None = None
         self._last_error: Exception | None = None
         self._stage_seq = 0
@@ -296,7 +332,7 @@ class GCSCheckpointSyncer:
         rel = rel_name or src.name
         if self.is_gcs:
             blob = self._bucket.blob(self._blob_name(rel))
-            blob.upload_from_filename(str(src))
+            blob.upload_from_filename(str(src), timeout=GCS_UPLOAD_TIMEOUT_SEC)
             return
 
         assert self._local_mirror is not None
@@ -485,7 +521,7 @@ class GCSCheckpointSyncer:
 
     def close(self, timeout_sec: float = 25.0) -> bool:
         ok = self.flush(timeout_sec=timeout_sec)
-        self._executor.shutdown(wait=False)
+        self._executor.stop()
         return ok
 
 
@@ -685,6 +721,10 @@ def stream_command(cmd: Sequence[str], tail_lines: int = 200) -> tuple[int, str]
                     pass
 
 
+# 128+N as reported by shells/train.py, -N as reported by subprocess when the child died from the signal
+STOP_SIGNAL_RETURNCODES: frozenset[int] = frozenset({130, 143, -2, -15})
+
+
 def is_oom(output: str) -> bool:
     return any(marker in output for marker in OOM_MARKERS)
 
@@ -744,5 +784,11 @@ def run_training(
             bs, ga = max(1, bs // 2), ga * 2
             print(f"[launch] out of memory -> retrying with batch_size={bs} grad_accum={ga}", flush=True)
             continue
+        if code in STOP_SIGNAL_RETURNCODES:
+            # Preempted / stopped on request: train.py already flushed last.pt, this is not a failure
+            print(f"[launch] training stopped by signal (exit code {code})", flush=True)
+            return {
+                "returncode": code, "batch_size": bs, "grad_accum": ga, "attempts": attempts, "stopped": True,
+            }
         raise RuntimeError(f"Training failed with exit code {code} (attempts={attempts})")
     raise RuntimeError(f"Training still out of memory after {max_oom_retries} retries (attempts={attempts})")

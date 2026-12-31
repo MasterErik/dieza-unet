@@ -596,6 +596,9 @@ def _sanitize_score_id(raw_sid: object, row_idx: int) -> str:
     return f"{cleaned}_{row_idx}"
 
 
+MIN_EVAL_SCORES = 25
+
+
 def _compute_split_quotas(avail: dict[str, int], max_scores: int | None) -> dict[str, int]:
     """Allocate per-split score quotas proportionally when --max-scores caps the manifest.
 
@@ -625,11 +628,11 @@ def _compute_split_quotas(avail: dict[str, int], max_scores: int | None) -> dict
         for s in sorted(present, key=lambda k: raw[k] - quotas[k], reverse=True)[:rem]:
             quotas[s] += 1
 
-    # Ensure small trial/smoke caps (<= 200) don't starve val/test splits,
-    # while large builds (--max-scores 8000) preserve exact proportional manifest fractions (~85/8/7) (U-06).
+    # Keep a floor for val/test: 12.5% of the cap, at most MIN_EVAL_SCORES. Small builds don't starve them,
+    # large builds (--max-scores 8000) stay proportional (~85/8/7), and nothing jumps in between (U-06).
     eval_splits = [s for s in ("val", "test") if s in present]
-    if eval_splits and cap >= len(present) and cap <= 200:
-        min_eval_target = max(1, round(cap * 0.125))
+    if eval_splits and cap >= len(present):
+        min_eval_target = min(MIN_EVAL_SCORES, max(1, round(cap * 0.125)))
         for s in eval_splits:
             desired = min(clean_avail[s], min_eval_target)
             if quotas[s] < desired:
@@ -1018,6 +1021,14 @@ def build_pdmx_shards(
     unique_basename_lookup = {
         base: entry for base, entry in basename_lookup.items() if basename_counts.get(base, 0) == 1
     }
+
+    # Score keys include the manifest row, so resuming with another manifest would render the same works twice
+    foreign_ids = done_score_ids - stratum_by_score_id.keys()
+    if foreign_ids:
+        raise ValueError(
+            f"{len(foreign_ids)} finished score(s) in {out_root} are not in {manifest_path} "
+            f"(e.g. {min(foreign_ids)!r}): resume with the original manifest or use a new --out-dir."
+        )
 
     split_limits = _compute_split_quotas(avail_by_split, max_scores=max_scores)
     succeeded_by_split: dict[str, int] = dict(resumed_succeeded)

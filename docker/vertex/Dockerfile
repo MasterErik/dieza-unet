@@ -10,7 +10,6 @@ WORKDIR /workspace/dieza-unet
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-COPY assets ./assets
 
 # Pin the preinstalled CUDA torch/torchvision so pip never swaps them for other builds.
 RUN python -c "import torch, torchvision; print(f'torch=={torch.__version__}'); print(f'torchvision=={torchvision.__version__}')" > /tmp/constraints.txt \

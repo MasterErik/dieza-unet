@@ -59,6 +59,7 @@ from dieza_unet_v7.training.metrics import (
     edit_distance,
     evaluate_geometry_predictions,
     evaluate_predicted_box_ocr,
+    evaluate_predicted_box_ocr_tiles,
     measure_system_tile_coverage,
     project_multilabel_to_v6_indices,
 )
@@ -140,6 +141,7 @@ __all__ = [
     "eval_weibull",
     "evaluate_geometry_predictions",
     "evaluate_predicted_box_ocr",
+    "evaluate_predicted_box_ocr_tiles",
     "evaluate_run_forecast",
     "extract_metric_value",
     "fit_forecast_ensemble",

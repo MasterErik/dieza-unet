@@ -130,7 +130,10 @@ class ScanAugmentor:
         text_boxes: np.ndarray,
         slurs: list[dict],
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, np.ndarray | None, list[np.ndarray | None], np.ndarray, list[int], list[dict]]:
+        confidence: np.ndarray | None = None,
+    ) -> tuple[
+        np.ndarray, np.ndarray | None, list[np.ndarray | None], np.ndarray, list[int], list[dict], np.ndarray | None
+    ]:
         h, w = img.shape
         cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
 
@@ -140,7 +143,7 @@ class ScanAugmentor:
 
         if not (do_rot or do_persp or do_wave):
             kept_idx = list(range(len(text_boxes)))
-            return img, mask_u32, list(aux_masks), text_boxes.copy(), kept_idx, copy.deepcopy(slurs)
+            return img, mask_u32, list(aux_masks), text_boxes.copy(), kept_idx, copy.deepcopy(slurs), confidence
 
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
         src_x = xx.copy()
@@ -205,6 +208,9 @@ class ScanAugmentor:
             _warp_mask_nearest_exact(m, src_y, src_x, fill=0) if m is not None else None
             for m in aux_masks
         ]
+        warped_conf = (
+            _warp_mask_nearest_exact(confidence, src_y, src_x, fill=1) if confidence is not None else None
+        )
 
         def _map_forward_points(pts: np.ndarray) -> np.ndarray:
             p = pts.astype(np.float64, copy=True)
@@ -263,7 +269,7 @@ class ScanAugmentor:
                     sc[key] = [float(mp[0]), float(mp[1])]
             new_slurs.append(sc)
 
-        return warped_img, warped_mask, warped_aux, boxes_arr, kept_indices, new_slurs
+        return warped_img, warped_mask, warped_aux, boxes_arr, kept_indices, new_slurs, warped_conf
 
     def _apply_photometric(self, img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         out = img.astype(np.float32, copy=True)
@@ -328,13 +334,15 @@ class ScanAugmentor:
         stem_up_mask: np.ndarray | None = None,
         stem_down_mask: np.ndarray | None = None,
         rng: np.random.Generator | None = None,
+        confidence: np.ndarray | None = None,
     ) -> dict:
         """Apply synchronized geometric + scan degradations.
 
         Returns a dict with keys:
             image (uint8 [H, W]), mask_u32 (uint32 [H, W] or None),
             text_boxes (float32 [K, 4]), kept_box_indices (list[int]),
-            slurs (list[dict]), stem_up_mask, stem_down_mask.
+            slurs (list[dict]), stem_up_mask, stem_down_mask,
+            confidence (float32 [H, W] or None; synthetic white margins count as confident 1.0).
         """
         gen = rng if rng is not None else self._rng
 
@@ -355,10 +363,11 @@ class ScanAugmentor:
 
         slur_list = [dict(s) for s in slurs] if slurs else []
 
-        w_img, w_mask, w_aux, w_boxes, kept_idx, w_slurs = self._apply_geometric(
+        w_img, w_mask, w_aux, w_boxes, kept_idx, w_slurs, w_conf = self._apply_geometric(
             img=img_arr.astype(np.float32),
             mask_u32=mask_arr,
             aux_masks=[stem_up_mask, stem_down_mask],
+            confidence=None if confidence is None else np.asarray(confidence, dtype=np.float32),
             text_boxes=boxes_arr,
             slurs=slur_list,
             rng=gen,
@@ -373,4 +382,5 @@ class ScanAugmentor:
             "slurs": w_slurs,
             "stem_up_mask": w_aux[0],
             "stem_down_mask": w_aux[1],
+            "confidence": w_conf,
         }

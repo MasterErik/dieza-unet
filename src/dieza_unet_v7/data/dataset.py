@@ -7,12 +7,12 @@ import json
 import pathlib
 import tarfile
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from dieza_unet_v7.constants import (
     CHAR_TO_ID,
@@ -60,7 +60,7 @@ def decode_text_ctc(token_ids: Sequence[int]) -> str:
             if t == unk_id:
                 out.append("\ufffd")
             else:
-                ch = ID_TO_CHAR.get(t, "")
+                ch = ID_TO_CHAR.get(t, "\ufffd")
                 if ch != CTC_BLANK:
                     out.append(ch)
         prev = t
@@ -257,7 +257,7 @@ class ChoralOmrDataset(Dataset):
         geom_sigma: float = 3.0,
         augmentor: ScanAugmentor | None = None,
         crops_per_page: int = 1,
-        page_cache_size: int = 4,
+        page_cache_size: int | None = None,
     ) -> None:
         super().__init__()
         if isinstance(tar_paths, (str, pathlib.Path)):
@@ -276,6 +276,10 @@ class ChoralOmrDataset(Dataset):
         self.geom_sigma = float(geom_sigma)
         self.augmentor = augmentor if augmentor is not None else ScanAugmentor()
         self.crops_per_page = max(1, int(crops_per_page))
+        # With one crop per page a shuffled loader never revisits a page soon enough to hit the cache,
+        # so by default pages are only cached when several crops are drawn from each of them.
+        if page_cache_size is None:
+            page_cache_size = 4 if self.crops_per_page > 1 else 0
         self.page_cache_size = max(0, int(page_cache_size))
         self._page_cache: OrderedDict[int, dict] = OrderedDict()
 
@@ -302,6 +306,12 @@ class ChoralOmrDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self._index) * self.crops_per_page
+
+    def __getstate__(self) -> dict:
+        """Never ship cached pages to DataLoader workers; each worker process fills its own cache."""
+        state = self.__dict__.copy()
+        state["_page_cache"] = OrderedDict()
+        return state
 
     def _load_raw_sample(self, page_idx: int) -> dict:
         if self.page_cache_size > 0 and page_idx in self._page_cache:
@@ -553,6 +563,7 @@ class ChoralOmrDataset(Dataset):
                 stem_up_mask=tile_su,
                 stem_down_mask=tile_sd,
                 rng=rng,
+                confidence=tile_conf,
             )
             tile_img = aug["image"]
             tile_mask = aug["mask_u32"]
@@ -561,6 +572,7 @@ class ChoralOmrDataset(Dataset):
             slurs = aug["slurs"]
             tile_su = aug["stem_up_mask"]
             tile_sd = aug["stem_down_mask"]
+            tile_conf = aug["confidence"]
 
         image_t = torch.from_numpy(tile_img.astype(np.float32) / 255.0).unsqueeze(0)
 
@@ -595,6 +607,22 @@ class ChoralOmrDataset(Dataset):
         if tile_conf is not None:
             item["confidence_weight"] = torch.from_numpy(tile_conf)
         return item
+
+
+class PageGroupedSampler(Sampler[int]):
+    """Shuffle pages, but keep all crops of a page next to each other so the page cache is hit."""
+
+    def __init__(self, dataset: ChoralOmrDataset) -> None:
+        self.crops_per_page = int(dataset.crops_per_page)
+        self.num_pages = len(dataset) // self.crops_per_page
+
+    def __len__(self) -> int:
+        return self.num_pages * self.crops_per_page
+
+    def __iter__(self) -> Iterator[int]:
+        for page in torch.randperm(self.num_pages).tolist():
+            for slot in range(self.crops_per_page):
+                yield page * self.crops_per_page + slot
 
 
 def choral_collate_fn(batch: Sequence[Mapping]) -> dict:

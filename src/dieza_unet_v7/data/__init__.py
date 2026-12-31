@@ -4,6 +4,7 @@ from dieza_unet_v7.data.augmentations import ScanAugmentor
 from dieza_unet_v7.data.dataset import (
     RARE_CLASS_BITMASK,
     ChoralOmrDataset,
+    PageGroupedSampler,
     choral_collate_fn,
     decode_text_ctc,
     encode_text_ctc,
@@ -79,6 +80,7 @@ __all__ = [
     "V7_TO_V6_FOLD",
     "WORD_BANKS",
     "ChoralOmrDataset",
+    "PageGroupedSampler",
     # augmentations
     "ScanAugmentor",
     "assert_valid_choral_text",

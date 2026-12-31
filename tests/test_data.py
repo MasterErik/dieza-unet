@@ -1320,3 +1320,77 @@ def test_pdmx_split_not_flooded_by_misc_buckets_or_holdout_chains():
         linked = sp[(sp["artist_name"] == "Big Artist") & (sp["song_id"] != "closed")]
         assert set(linked["split"]) == {"train"}
         assert set(sp.loc[sp["artist_name"] == "Huge Free Artist", "split"]) == {"train"}
+
+
+def test_confidence_mask_warps_together_with_labels():
+    """U-04 / U-20 (H1): unsure pixels stay unsure after rotation, perspective and wave."""
+    rng = np.random.default_rng(3)
+    mask = np.ones((160, 160), dtype=np.uint32)  # BG bit everywhere, as in real shards
+    mask[50:100, 40:120] = np.uint32(1 << 22)
+    conf = np.where(mask == 1, 1.0, 0.0).astype(np.float32)
+    img = np.full((160, 160), 255, dtype=np.uint8)
+    slur = {"start_xy": [40.0, 50.0], "end_xy": [119.0, 99.0]}
+    aug = ScanAugmentor(p_rotate=1.0, p_wave=1.0, p_perspective=1.0)
+    for _ in range(6):
+        out = aug(image=img, mask_u32=mask, slurs=[slur], confidence=conf, rng=rng)
+        assert out["confidence"].dtype == np.float32
+        assert np.array_equal(out["confidence"] == 0.0, out["mask_u32"] == np.uint32(1 << 22))
+        # BG bit is restored on empty paper, and *_xy aliases follow the drawing
+        assert set(np.unique(out["mask_u32"])) == {1, 1 << 22}
+        ys, xs = np.nonzero(out["mask_u32"] == np.uint32(1 << 22))
+        for key in ("start_xy", "end_xy"):
+            x, y = out["slurs"][0][key]
+            assert np.hypot(xs - x, ys - y).min() < 2.0
+    plain = ScanAugmentor(p_rotate=0.0, p_wave=0.0, p_perspective=0.0)
+    assert np.array_equal(plain(image=img, mask_u32=mask, confidence=conf, rng=rng)["confidence"], conf)
+    assert plain(image=img, mask_u32=mask, rng=rng)["confidence"] is None
+
+
+def test_split_quotas_have_no_jump():
+    """U-06 (L4): one more score in the cap never moves a split by more than a couple of scores."""
+    from scripts.prepare_pdmx import _compute_split_quotas
+
+    avail = {"train": 6800, "val": 640, "test": 560}
+    prev = _compute_split_quotas(avail, 20)
+    for cap in range(21, 1200):
+        cur = _compute_split_quotas(avail, cap)
+        assert sum(cur.values()) == cap
+        assert all(abs(cur[k] - prev[k]) <= 3 for k in cur), (cap, prev, cur)
+        prev = cur
+    assert _compute_split_quotas(avail, 4000) == {"train": 3400, "val": 320, "test": 280}
+
+
+def test_page_cache_and_grouped_sampler(tmp_path: pathlib.Path):
+    """U-06 (M3): no useless cache for one crop per page; crops of one page come together otherwise."""
+    import pickle
+
+    from dieza_unet_v7.data import PageGroupedSampler
+
+    samples = [
+        {
+            "key": f"p{i}",
+            "image": np.full((64, 64), 255, dtype=np.uint8),
+            "mask_u32": np.ones((64, 64), dtype=np.uint32),
+            "interline": 20.0,
+            "text_boxes": [],
+            "text_strings": [],
+            "slurs": [],
+        }
+        for i in range(5)
+    ]
+    tar = write_webdataset_shard(tmp_path / "a.tar", samples)
+    assert ChoralOmrDataset(tar, tile_size=64).page_cache_size == 0
+    ds = ChoralOmrDataset(tar, tile_size=64, crops_per_page=3)
+    order = list(PageGroupedSampler(ds))
+    assert sorted(order) == list(range(15))
+    assert all(len({i // 3 for i in order[k : k + 3]}) == 1 for k in range(0, 15, 3))
+    _ = ds[0]
+    assert len(ds._page_cache) == 1
+    assert len(pickle.loads(pickle.dumps(ds))._page_cache) == 0
+
+
+def test_out_of_alphabet_id_decodes_to_replacement_char():
+    """U-17 (L3): both decoders agree on ids outside the alphabet."""
+    from dieza_unet_v7.data.dataset import decode_text_ctc
+
+    assert decode_text_ctc([9999]) == "\ufffd"

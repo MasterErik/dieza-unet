@@ -51,6 +51,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+dieza_unet_v7 = ["fonts/*"]
+
 [tool.ruff]
 line-length = 110
 target-version = "py311"

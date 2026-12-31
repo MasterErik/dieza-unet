@@ -195,7 +195,7 @@ def test_gcs_checkpoint_syncer_async_and_server_side_best_copy(tmp_path):
         def exists(self) -> bool:
             return self.name in stored
 
-        def upload_from_filename(self, filename: str) -> None:
+        def upload_from_filename(self, filename: str, timeout: float | None = None) -> None:
             stored[self.name] = Path(filename).read_bytes()
 
         def download_to_filename(self, filename: str) -> None:
@@ -342,3 +342,50 @@ def test_vertex_entry_spot_resume_restores_alerts_jsonl(tmp_path, monkeypatch):
     assert rc2 == 0
     assert downloaded == []
     assert not (fresh_dir / "alerts.jsonl").exists()
+
+
+def test_stopped_training_is_not_a_failure(tmp_path):
+    """U-19 (M10): exit code 143 after a clean checkpoint flush is reported as a stop, without retries."""
+    calls = []
+
+    def _runner(cmd):
+        calls.append(cmd)
+        return 143, ""
+
+    res = launch.run_training(
+        config="c.yaml", train_dir="t", val_dir="v", out_dir=tmp_path, batch_size=4, grad_accum=1,
+        num_workers=0, runner=_runner,
+    )
+    assert res["stopped"] is True and res["returncode"] == 143 and len(calls) == 1
+
+
+def test_stalled_upload_does_not_block_exit(tmp_path):
+    """U-19 (M10): the process ends on time even if an upload hangs."""
+    import subprocess
+    import time
+
+    code = (
+        "import sys, time; sys.path.insert(0, sys.argv[1])\n"
+        "from dieza_unet_v7.launch import GCSCheckpointSyncer as S\n"
+        "s = S(sys.argv[2]); s.upload_file = lambda *a, **k: time.sleep(60)\n"
+        "s.sync_checkpoint_async(sys.argv[3]); print(s.close(timeout_sec=0.3))\n"
+    )
+    ckpt = tmp_path / "last.pt"
+    ckpt.write_bytes(b"x")
+    t0 = time.monotonic()
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(_REPO_ROOT / "src"), str(tmp_path / "m"), str(ckpt)],
+        capture_output=True, text=True, timeout=40, check=True,
+    )
+    assert out.stdout.strip().endswith("False")
+    assert time.monotonic() - t0 < 30
+
+
+def test_vertex_entry_unwinds_on_signal():
+    """U-19 (M10): SIGTERM outside of training raises SystemExit(143), so ``finally`` blocks run."""
+    import signal
+
+    ve = _load_script("vertex_entry")
+    with pytest.raises(SystemExit) as exc:
+        ve._exit_on_signal(signal.SIGTERM, None)
+    assert exc.value.code == 143

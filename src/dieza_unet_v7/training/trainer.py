@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 
 logger = logging.getLogger(__name__)
 
-from dieza_unet_v7.constants import CHORAL_ALPHABET
+from dieza_unet_v7.constants import CHORAL_ALPHABET, TARGET_INTERLINE, V7_CLASSES
 from dieza_unet_v7.training.ema import ModelEMA
 from dieza_unet_v7.training.forecast import (
     DEFAULT_TRAJECTORIES_PATH,
@@ -43,6 +43,7 @@ from dieza_unet_v7.training.metrics import (
     compute_v6_all23_miou,
     compute_v6_core5_miou,
     compute_v7_extra8_miou,
+    evaluate_predicted_box_ocr_tiles,
 )
 from dieza_unet_v7.training.monitoring import (
     LOG_SCHEMA_VERSION,
@@ -63,6 +64,11 @@ _PRIORITY_GLYPHS: frozenset[str] = frozenset(
     if ch in "ёЁйЙ" or (ord(ch) > 127 and ch.isalpha() and not ("а" <= ch.lower() <= "я"))
 )
 _DYNAMIC_TOKENS = frozenset({"p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "sf", "sfz", "fp", "rfz"})
+
+
+TEXT_CLASS_ID = V7_CLASSES.index("Text")
+# Validation tiles used for the predicted-box reading check; enough for a stable number, cheap per epoch
+PREDICTED_BOX_OCR_TILES = 64
 
 
 def _is_priority_text(text: str) -> bool:
@@ -124,14 +130,18 @@ def _resolve_precision(device: torch.device, requested: str) -> tuple[torch.dtyp
     Rules:
         - CUDA + bf16 requested + bf16 supported -> (bfloat16, amp=True, scaler=False) [L4/A100/H100]
         - CUDA + fp16 (or bf16 fallback on T4)   -> (float16,  amp=True, scaler=True)  [T4]
-        - XPU  + bf16 requested                  -> (bfloat16, amp=True, scaler=False) [Intel Arc/Max, U-31]
-        - XPU  + fp16 requested                  -> (float16,  amp=True, scaler=True)
+        - XPU  + bf16 requested + bf16 supported -> (bfloat16, amp=True, scaler=False) [Intel Arc/Max, U-31]
+        - XPU  + fp16 (or bf16 fallback)         -> (float16,  amp=True, scaler=True)
         - fp32 / CPU / MPS                       -> (float32,  amp=False, scaler=False)
     """
     req = str(requested).lower().strip()
     if device.type == "xpu":
         if req == "bf16":
-            return torch.bfloat16, True, False
+            # The query is missing in older PyTorch, where XPU meant bf16-capable Arc/Max only
+            bf16_ok = getattr(torch.xpu, "is_bf16_supported", None)
+            if bf16_ok is None or bf16_ok():
+                return torch.bfloat16, True, False
+            return torch.float16, True, True
         if req == "fp16":
             return torch.float16, True, True
         return torch.float32, False, False
@@ -148,6 +158,27 @@ def _resolve_precision(device: torch.device, requested: str) -> tuple[torch.dtyp
     if req == "fp16":
         return torch.float16, True, True
     return torch.float32, False, False
+
+
+def _is_class_head_param(key: str) -> bool:
+    return key.endswith((".weight", ".bias")) and ("omr_head.classifier" in key or "ds_heads." in key)
+
+
+def _softmax_heads_to_log_odds(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Re-reference linear softmax class heads so their logits are usable with a sigmoid (U-18).
+
+    Softmax logits only matter relative to each other, so their absolute level is arbitrary for a sigmoid.
+    Subtracting the background row turns each class logit into ``log(p_class / p_background)``: positive
+    exactly where the class beats background. Background itself becomes background vs. the mean class.
+    """
+    out = dict(state)
+    for key, t in state.items():
+        if not _is_class_head_param(key) or t.shape[0] < 2:
+            continue
+        shifted = t - t[:1]
+        shifted[0] = t[0] - t[1:].mean(dim=0)
+        out[key] = shifted
+    return out
 
 
 def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -472,7 +503,7 @@ class DiezaTrainer:
             return batch
 
         texts = _extract_texts(batch)
-        sel_boxes, sel_texts, _ = _select_text_rois_with_quota(
+        sel_boxes, sel_texts, sel_idx = _select_text_rois_with_quota(
             boxes,
             texts,
             max_rois=self.max_text_rois_per_batch,
@@ -489,6 +520,22 @@ class DiezaTrainer:
                     out_batch[key] = sel_texts
             out_batch["text_targets"] = sel_texts
             out_batch.pop("text_target_lengths", None)
+        elif isinstance(batch.get("text_targets"), torch.Tensor):
+            # Tensor-only targets: cut the same rows out of the flat [sum(lengths)] or padded [N, L] layout
+            targets = batch["text_targets"]
+            lengths = batch.get("text_target_lengths")
+            n_boxes = int(boxes.shape[0])
+            if not isinstance(lengths, torch.Tensor) or int(lengths.numel()) != n_boxes:
+                raise ValueError(
+                    f"text_target_lengths must hold one length per text box ({n_boxes}) to subsample RoIs"
+                )
+            keep = sel_idx.to(targets.device)
+            if targets.ndim == 1:
+                parts = torch.split(targets, [int(v) for v in lengths.tolist()])
+                out_batch["text_targets"] = torch.cat([parts[int(i)] for i in sel_idx.tolist()])
+            else:
+                out_batch["text_targets"] = targets.index_select(0, keep)
+            out_batch["text_target_lengths"] = lengths.index_select(0, sel_idx.to(lengths.device))
         return out_batch
 
     def _forward_model(self, module: nn.Module, batch: dict[str, Any]) -> dict[str, torch.Tensor]:
@@ -938,6 +985,7 @@ class DiezaTrainer:
 
         pred_texts: list[str] = []
         gt_texts: list[str] = []
+        page_ocr: list[tuple[list[list[float]], list[str], list[list[float]], list[str]]] = []
         ctc_blank_steps = 0
         ctc_total_steps = 0
 
@@ -1062,6 +1110,9 @@ class DiezaTrainer:
                         pred_texts.extend(decoded[:n_cmp])
                         gt_texts.extend(batch_texts[:n_cmp])
 
+                    if batch_texts is not None and len(page_ocr) < PREDICTED_BOX_OCR_TILES:
+                        page_ocr.extend(self._read_predicted_text(eval_model, outputs, boxes, batch_texts))
+
                 self.heartbeat.update(
                     state="validate",
                     epoch=epoch,
@@ -1148,6 +1199,8 @@ class DiezaTrainer:
                 "gt_char_sum": int(empty_stats["gt_char_sum"]),
             }
 
+        pred_box_ocr = evaluate_predicted_box_ocr_tiles(page_ocr) if page_ocr else {}
+
         if ctc_total_steps > 0:
             if ocr_raw is None:
                 ocr_raw = {}
@@ -1189,8 +1242,48 @@ class DiezaTrainer:
             "diacritic_acc": diacritic_acc,
             "ocr_errors_top20": ocr_errors_top20,
             "score": score,
+            "pred_box_cer": pred_box_ocr.get("pred_box_cer"),
+            "pred_box_f1": pred_box_ocr.get("box_f1"),
             **geom_summary,
         }
+
+    @torch.no_grad()
+    def _read_predicted_text(
+        self,
+        eval_model: nn.Module,
+        outputs: dict[str, torch.Tensor],
+        gt_boxes: torch.Tensor | None,
+        gt_texts: list[str],
+    ) -> list[tuple[list[list[float]], list[str], list[list[float]], list[str]]]:
+        """Read text the way production does: boxes come from the predicted Text mask, not from GT (U-25)."""
+        from dieza_unet_v7.training.self_train import extract_candidate_text_boxes
+
+        text_head = getattr(eval_model, "text_head", None)
+        f4 = outputs.get("f4")
+        if text_head is None or f4 is None or gt_boxes is None or not hasattr(text_head, "forward_with_lengths"):
+            return []
+        logits = outputs["logits"].detach().float()
+        is_text = logits[:, TEXT_CLASS_ID] > 0 if self.multilabel else logits.argmax(dim=1) == TEXT_CLASS_ID
+        top_pad = float(self.cfg.get("model", {}).get("text_top_pad_il", 0.45)) * TARGET_INTERLINE
+        max_y, max_x = int(logits.shape[2]), int(logits.shape[3])
+        gt_rows = gt_boxes.detach().float().cpu().tolist()
+
+        tiles = []
+        for b_i, mask in enumerate(is_text.cpu().numpy()):
+            found = extract_candidate_text_boxes(
+                mask.astype(np.uint8), text_class_id=1, include_diacritics=False, is_bitmask=False,
+                max_boxes=self.max_text_rois_per_batch or 250,
+            )
+            boxes = [[x1, max(0.0, y1 - top_pad), min(x2, max_x), min(y2, max_y)]
+                     for x1, y1, x2, y2 in (map(float, item["bbox"]) for item in found)]
+            texts: list[str] = []
+            if boxes:
+                rois = torch.tensor([[float(b_i), *bx] for bx in boxes], dtype=torch.float32, device=f4.device)
+                char_logits, lengths, _ = text_head.forward_with_lengths(f4, rois)
+                texts = ctc_greedy_decode(char_logits, input_lengths=lengths)
+            own = [i for i, row in enumerate(gt_rows) if int(row[0]) == b_i and i < len(gt_texts)]
+            tiles.append((boxes, texts, [gt_rows[i][1:5] for i in own], [gt_texts[i] for i in own]))
+        return tiles
 
     def save_checkpoint(self, path: str | Path, epoch: int, metrics: dict[str, Any] | None = None) -> Path:
         ckpt_path = Path(path)
@@ -1300,6 +1393,11 @@ class DiezaTrainer:
         if src_sd is None:
             raise KeyError(f"Could not extract weights from pretrained checkpoint {p}")
 
+        src_cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
+        src_activation = str(((src_cfg or {}).get("model") or {}).get("activation", "")).lower()
+        if self.multilabel and src_activation == "softmax":
+            src_sd = _softmax_heads_to_log_odds(src_sd)
+
         tgt_sd = self.model.state_dict()
         updated_sd = dict(tgt_sd)
 
@@ -1309,12 +1407,20 @@ class DiezaTrainer:
         loaded_params = 0
         total_params = sum(int(t.numel()) for t in tgt_sd.values())
 
+        def _weight_transfers(bias_key: str) -> bool:
+            """A classifier bias is only meaningful together with its weight rows."""
+            weight_key = bias_key[: -len("bias")] + "weight"
+            if weight_key not in tgt_sd or weight_key not in src_sd:
+                return True
+            return src_sd[weight_key].shape[1:] == tgt_sd[weight_key].shape[1:]
+
         for key, tgt_t in tgt_sd.items():
             if key not in src_sd:
                 skipped_keys.append(key)
                 continue
             src_t = src_sd[key].to(device=tgt_t.device, dtype=tgt_t.dtype)
-            if src_t.shape == tgt_t.shape:
+            is_head_bias = key.endswith(".bias") and ("omr_head.classifier" in key or "ds_heads." in key)
+            if src_t.shape == tgt_t.shape and (not is_head_bias or _weight_transfers(key)):
                 updated_sd[key] = src_t.clone()
                 loaded_keys.append(key)
                 loaded_params += int(tgt_t.numel())
@@ -1327,6 +1433,7 @@ class DiezaTrainer:
                     "omr_head.classifier" in key
                     or "ds_heads." in key
                 )
+                and (not key.endswith(".bias") or _weight_transfers(key))
             ):
                 # 24 -> 32 class head expansion: copy [0:24] and init extra class bias to prior log-odds
                 merged = tgt_t.clone()
@@ -1712,6 +1819,8 @@ class DiezaTrainer:
                     "per_stratum_miou_rare": val_metrics["per_stratum_miou_rare"],
                     "per_stratum_counts": val_metrics["per_stratum_counts"],
                     "oracle_cer": val_metrics["cer"],
+                    "pred_box_cer": val_metrics["pred_box_cer"],
+                    "pred_box_f1": val_metrics["pred_box_f1"],
                     "oracle_wer": val_metrics["wer"],
                     "diacritic_acc": val_metrics["diacritic_acc"],
                     "ctc_blank_ratio": val_metrics["ctc_blank_ratio"],
