@@ -94,6 +94,8 @@ class AnisotropicEncoder(nn.Module):
         use_coord_att: bool = True,
         bottleneck_attention_layers: int = 2,
         mlp_ratio: float = 4.0,
+        strip_rep_refine: bool = True,
+        use_grn: bool = True,
     ) -> None:
         super().__init__()
         if len(encoder_channels) != 4:
@@ -123,6 +125,8 @@ class AnisotropicEncoder(nn.Module):
                     use_coord_att=use_coord_att,
                     use_rep_blocks=use_rep_blocks,
                     mlp_ratio=mlp_ratio,
+                    use_rep_refine=strip_rep_refine,
+                    use_grn=use_grn,
                 )
                 for _ in range(stage_depths[0])
             ],
@@ -140,6 +144,8 @@ class AnisotropicEncoder(nn.Module):
                     use_coord_att=use_coord_att,
                     use_rep_blocks=use_rep_blocks,
                     mlp_ratio=mlp_ratio,
+                    use_rep_refine=strip_rep_refine,
+                    use_grn=use_grn,
                 )
                 for _ in range(stage_depths[1])
             ],
@@ -157,6 +163,8 @@ class AnisotropicEncoder(nn.Module):
                     use_coord_att=use_coord_att,
                     use_rep_blocks=use_rep_blocks,
                     mlp_ratio=mlp_ratio,
+                    use_rep_refine=strip_rep_refine,
+                    use_grn=use_grn,
                 )
                 for _ in range(stage_depths[2])
             ],
@@ -232,15 +240,17 @@ class FPNUNetDecoder(nn.Module):
         encoder_out_channels: Sequence[int],
         use_rep_blocks: bool = True,
         use_coord_att: bool = True,
+        narrow_d1: bool = False,
     ) -> None:
         super().__init__()
         c1, c2, c4, c8, c16 = (int(c) for c in encoder_out_channels)
-        self.out_channels: tuple[int, int, int, int] = (c2, c2, c4, c8)  # (d1, d2, d4, d8)
+        c_d1 = c1 if narrow_d1 else c2
+        self.out_channels: tuple[int, int, int, int] = (c_d1, c2, c4, c8)  # (d1, d2, d4, d8)
 
         self.up_f8 = DecoderStage(c16, c8, c8, use_rep_blocks=use_rep_blocks, use_coord_att=use_coord_att)
         self.up_f4 = DecoderStage(c8, c4, c4, use_rep_blocks=use_rep_blocks, use_coord_att=use_coord_att)
         self.up_f2 = DecoderStage(c4, c2, c2, use_rep_blocks=use_rep_blocks, use_coord_att=use_coord_att)
-        self.up_f1 = DecoderStage(c2, c1, c2, use_rep_blocks=use_rep_blocks, use_coord_att=False)
+        self.up_f1 = DecoderStage(c2, c1, c_d1, use_rep_blocks=use_rep_blocks, use_coord_att=False)
 
     def forward(
         self,

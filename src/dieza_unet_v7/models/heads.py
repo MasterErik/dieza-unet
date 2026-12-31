@@ -17,6 +17,17 @@ from dieza_unet_v7.models.blocks import LayerNorm2d, RepConvBlock
 DEFAULT_TEXT_ROI_BUCKETS: tuple[int, ...] = (48, 96, 192, 384)
 
 
+def _make_head_refine(channels: int, use_rep_blocks: bool) -> nn.Module:
+    """Full-resolution 3x3 refinement in front of a head projection."""
+    if use_rep_blocks:
+        return RepConvBlock(channels, channels, kernel_size=3, stride=1, activation=True)
+    return nn.Sequential(
+        nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+        nn.BatchNorm2d(channels),
+        nn.SiLU(inplace=False),
+    )
+
+
 class OMRSegmentationHead(nn.Module):
     """OMR pixel-level segmentation head (24-class softmax-ready or 32-class sigmoid-ready)."""
 
@@ -26,19 +37,12 @@ class OMRSegmentationHead(nn.Module):
         num_classes: int,
         activation: str = "softmax",
         use_rep_blocks: bool = True,
+        use_refine: bool = True,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.activation = activation
-        self.refine: nn.Module = (
-            RepConvBlock(in_channels, in_channels, kernel_size=3, stride=1, activation=True)
-            if use_rep_blocks
-            else nn.Sequential(
-                nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(in_channels),
-                nn.SiLU(inplace=False),
-            )
-        )
+        self.refine = _make_head_refine(in_channels, use_rep_blocks) if use_refine else nn.Identity()
         self.classifier = nn.Conv2d(in_channels, num_classes, kernel_size=1)
 
     def forward(self, x: Tensor) -> Tensor:
@@ -54,18 +58,11 @@ class GeometryHead(nn.Module):
         out_channels: int = len(GEOM_CHANNELS),
         use_rep_blocks: bool = True,
         heatmap_prior_bias: float = -4.6,
+        use_refine: bool = True,
     ) -> None:
         super().__init__()
         self.out_channels = out_channels
-        self.refine: nn.Module = (
-            RepConvBlock(in_channels, in_channels, kernel_size=3, stride=1, activation=True)
-            if use_rep_blocks
-            else nn.Sequential(
-                nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(in_channels),
-                nn.SiLU(inplace=False),
-            )
-        )
+        self.refine = _make_head_refine(in_channels, use_rep_blocks) if use_refine else nn.Identity()
         self.proj = nn.Conv2d(in_channels, out_channels, kernel_size=1)
         # Initialize CenterNet heatmap prior log-odds (-4.6 => p ~= 0.01) atomically with neg_loss.sum() (U-13)
         if self.proj.bias is not None and out_channels >= 2:

@@ -1413,3 +1413,21 @@ def test_validation_crops_cover_page_margins(tmp_path: pathlib.Path):
     assert {x for _, x in pos} == {0, 222, 444}
     assert min(y for y, _ in pos) == 84 and max(y for y, _ in pos) == 160
     assert all(torch.equal(ds[i]["mask"], ds[i]["mask"]) for i in range(5))
+
+
+def test_lowres_augmentation_softens_ink_but_keeps_labels() -> None:
+    from dieza_unet_v7.data.augmentations import ScanAugmentor
+
+    off = dict.fromkeys(("p_rotate", "p_wave", "p_perspective", "p_morph", "p_blur", "p_jpeg", "p_vignette", "p_bleed"), 0.0)
+    img = np.full((97, 131), 255, dtype=np.uint8)
+    img[40:44, 60:64] = 0  # augmentation dot
+    mask = np.where(img == 0, np.uint32(1 << 18), np.uint32(1)).astype(np.uint32)
+
+    out = ScanAugmentor(**off, p_lowres=1.0, lowres_scale_range=(0.4, 0.4), seed=1)(img, mask_u32=mask)
+    assert out["image"].shape == img.shape
+    assert np.array_equal(out["mask_u32"], mask)
+    assert ((out["image"] > 30) & (out["image"] < 225)).sum() > 0
+    assert out["image"][40:44, 60:64].mean() < 160
+
+    same = ScanAugmentor(**off, p_lowres=0.0, seed=1)(img, mask_u32=mask)
+    assert np.array_equal(same["image"], img)

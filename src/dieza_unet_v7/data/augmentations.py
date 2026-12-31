@@ -105,6 +105,8 @@ class ScanAugmentor:
         jpeg_quality_range: tuple[int, int] = (38, 85),
         p_vignette: float = 0.6,
         p_bleed: float = 0.4,
+        p_lowres: float = 0.35,
+        lowres_scale_range: tuple[float, float] = (0.4, 0.8),
         seed: int | None = None,
     ) -> None:
         self.max_rotate_deg = float(max_rotate_deg)
@@ -120,6 +122,8 @@ class ScanAugmentor:
         self.jpeg_quality_range = jpeg_quality_range
         self.p_vignette = float(p_vignette)
         self.p_bleed = float(p_bleed)
+        self.p_lowres = float(p_lowres)
+        self.lowres_scale_range = lowres_scale_range
         self._rng = np.random.default_rng(seed)
 
     def _apply_geometric(
@@ -301,6 +305,13 @@ class ScanAugmentor:
         if rng.random() < self.p_blur:
             sigma = float(rng.uniform(*self.blur_sigma_range))
             out = ndimage.gaussian_filter(out, sigma=sigma)
+
+        # 3b. Low-resolution scan enlarged to the working interline (dots and thin lines lose sharp edges)
+        if rng.random() < self.p_lowres:
+            scale = float(rng.uniform(*self.lowres_scale_range))
+            small = (max(1, round(w * scale)), max(1, round(h * scale)))
+            pil_f = Image.fromarray(out, mode="F").resize(small, Image.Resampling.BOX)
+            out = np.clip(np.asarray(pil_f.resize((w, h), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 255.0)
 
         # 4. Uneven illumination vignette / paper shading
         if rng.random() < self.p_vignette:

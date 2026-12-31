@@ -314,6 +314,8 @@ class StripConvNeXtBlock(nn.Module):
         use_rep_blocks: bool = True,
         mlp_ratio: float = 4.0,
         layer_scale_init: float = 0.1,
+        use_rep_refine: bool = True,
+        use_grn: bool = True,
     ) -> None:
         super().__init__()
         self.use_strip_conv = use_strip_conv
@@ -335,12 +337,12 @@ class StripConvNeXtBlock(nn.Module):
         hidden_dim = int(dim * mlp_ratio)
         self.pw1 = nn.Conv2d(dim, hidden_dim, kernel_size=1)
         self.act = nn.GELU()
-        self.grn = GRN(hidden_dim)
+        self.grn: nn.Module = GRN(hidden_dim) if use_grn else nn.Identity()
         self.pw2 = nn.Conv2d(hidden_dim, dim, kernel_size=1)
 
         self.rep_refine: nn.Module = (
             RepConvBlock(dim, dim, kernel_size=3, stride=1, groups=dim, use_strip=False, activation=False)
-            if use_rep_blocks
+            if use_rep_blocks and use_rep_refine
             else nn.Identity()
         )
         self.coord_att: nn.Module = CoordAtt(dim) if use_coord_att else nn.Identity()

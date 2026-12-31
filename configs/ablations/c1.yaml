@@ -1,0 +1,18 @@
+# Stage C1 candidates (docs/CLEANUP.md §4): one change at a time, overrides for the `model:` section.
+# Used by scripts/profile_c1.py; nothing here is applied unless a variant is chosen explicitly.
+variants:
+  baseline: {}
+  # C1a (v7.0): full-resolution tail
+  d1_narrow: {narrow_d1: true}
+  omr_head_1x1: {omr_head_refine: false}
+  tail_both: {narrow_d1: true, omr_head_refine: false}
+  # C1b (v7.0): blocks and bottleneck
+  no_strip_refine: {strip_rep_refine: false}
+  no_decoder_coordatt: {decoder_coord_att: false}
+  no_grn: {use_grn: false}
+  bottleneck_attn_half: {bottleneck_attention_layers: 1} # 2 -> 1 Base; for Large use 4 -> 2
+  mlp_ratio_2: {mlp_ratio: 2.0}
+  c1b_all: {strip_rep_refine: false, decoder_coord_att: false, use_grn: false, bottleneck_attention_layers: 1, mlp_ratio: 2.0}
+  c1_all: {narrow_d1: true, omr_head_refine: false, strip_rep_refine: false, decoder_coord_att: false, use_grn: false, bottleneck_attention_layers: 1, mlp_ratio: 2.0}
+  # C1c (short v7.5 only, needs geom_head)
+  # geom_head_1x1: {geom_head_refine: false}

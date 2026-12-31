@@ -62,6 +62,12 @@ class DiezaUNetV7Vision(nn.Module):
         geom_channels: int = len(GEOM_CHANNELS),
         text_head: bool = False,
         mlp_ratio: float = 4.0,
+        narrow_d1: bool = False,
+        omr_head_refine: bool = True,
+        geom_head_refine: bool = True,
+        strip_rep_refine: bool = True,
+        decoder_coord_att: bool = True,
+        use_grn: bool = True,
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
@@ -81,11 +87,14 @@ class DiezaUNetV7Vision(nn.Module):
             use_coord_att=use_coord_att,
             bottleneck_attention_layers=bottleneck_attention_layers,
             mlp_ratio=mlp_ratio,
+            strip_rep_refine=strip_rep_refine,
+            use_grn=use_grn,
         )
         self.decoder = FPNUNetDecoder(
             encoder_out_channels=self.encoder.out_channels,
             use_rep_blocks=use_rep_blocks,
-            use_coord_att=use_coord_att,
+            use_coord_att=use_coord_att and decoder_coord_att,
+            narrow_d1=narrow_d1,
         )
 
         c_d1, c_d2, c_d4, c_d8 = self.decoder.out_channels
@@ -96,6 +105,7 @@ class DiezaUNetV7Vision(nn.Module):
             num_classes=self.num_classes,
             activation=self.activation,
             use_rep_blocks=use_rep_blocks,
+            use_refine=omr_head_refine,
         )
 
         self.geom_head: GeometryHead | None = (
@@ -103,6 +113,7 @@ class DiezaUNetV7Vision(nn.Module):
                 in_channels=c_d1,
                 out_channels=int(geom_channels),
                 use_rep_blocks=use_rep_blocks,
+                use_refine=geom_head_refine,
             )
             if geom_head
             else None
@@ -231,6 +242,13 @@ def build_model_from_config(cfg: dict[str, Any] | str | Path) -> DiezaUNetV7:
         geom_channels=int(model_cfg.get("geom_channels", len(GEOM_CHANNELS))),
         text_head=use_text_head,
         mlp_ratio=float(model_cfg.get("mlp_ratio", 4.0)),
+        # Stage C1 ablation switches (docs/CLEANUP.md §4); defaults keep the v7.0 topology.
+        narrow_d1=bool(model_cfg.get("narrow_d1", False)),
+        omr_head_refine=bool(model_cfg.get("omr_head_refine", True)),
+        geom_head_refine=bool(model_cfg.get("geom_head_refine", True)),
+        strip_rep_refine=bool(model_cfg.get("strip_rep_refine", True)),
+        decoder_coord_att=bool(model_cfg.get("decoder_coord_att", True)),
+        use_grn=bool(model_cfg.get("use_grn", True)),
     )
 
     text_head: DiezaUNetV7TextHead | None = None

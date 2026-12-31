@@ -13,7 +13,6 @@ model:
   use_rep_blocks: true
   use_coord_att: true
   bottleneck_attention_layers: 4
-  upsample: bilinear
   deep_supervision: true
   geom_head: true
   geom_channels: 8
@@ -21,7 +20,6 @@ model:
   text_feature_stride: 4
   text_roi_size: [16, 160]
   text_roi_buckets: [48, 96, 192, 384]
-  text_decoder: transformer_ctc # upgradeable to parseq
   text_decoder_layers: 3
   text_top_pad_il: 0.45
 

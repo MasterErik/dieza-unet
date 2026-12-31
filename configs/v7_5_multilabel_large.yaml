@@ -15,7 +15,6 @@ model:
   use_rep_blocks: true
   use_coord_att: true
   bottleneck_attention_layers: 4
-  upsample: bilinear
   deep_supervision: true
   geom_head: true
   geom_channels: 8
