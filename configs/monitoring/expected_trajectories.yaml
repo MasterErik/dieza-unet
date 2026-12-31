@@ -151,7 +151,7 @@ readiness_radar:
     - id: v6_core
       label: "Базовый OMR (v6-core)"
       weight: 0.25
-      baseline: 0.68
+      baseline: 0.4425 # dieza-unet-v6.onnx frozen val (36 pages, 20 stratified scores, blend=mean, fp=shards:1:813d58b193aca8e4)
       target: 0.85
       formula: "miou_v6_core5"
     - id: overlap_extra
