@@ -4,6 +4,7 @@
 
 - **Базовая рабочая модель для сравнения:** `dieza-unet-v6.onnx` (`~7.76M` пар., 24 класса, softmax, внешний Tesseract).
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
+- **Пошаговая дорожная карта с чекбоксами по фазам:** [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md).
 - **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP.md](docs/CLEANUP.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
