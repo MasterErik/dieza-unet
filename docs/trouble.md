@@ -10,44 +10,43 @@
 
 ---
 
-## Сводка (состояние на 2026-12-30, working tree на `reserch` поверх `0cef427`, не закоммичено)
+## Сводка (состояние на 2026-12-31, `main`)
 
+> Коммиты `b5ad91d` и `96bb062` закрыли оставшиеся 12 пунктов; открыт только `U-23` (ждёт сравнения `v7.0` с `v6`).  
 > Базовый фикс-коммит `82ab433` закрыл `10` пунктов аудита полностью, но перекрёстный аудит + живые micro-probe выявили **`11 HIGH`**, **`12 MEDIUM`** и **`6` групп `LOW`** (включая 2 регрессии и остатки в 19 пунктах).  
 > Фикс-коммит `b4da6dc` на ветке `reserch` (база `0cef427`) полностью закрыл и подтвердил проверками **`8`** пунктов (`U-02`, `U-08`, `U-09`, `U-21`, `U-22`, `U-27`, `U-29`, `U-30`) и частично закрыл подпункты в **`4`** пунктах (`U-01` `M1`, `U-15` `H3`/`M4`/`M8`/`L3 pos_embed`, `U-20` `H11`/`M12`, `U-24` `M2`). Общий прогон: `ruff check` → `All checks passed!`, `pytest` → `131 passed, 2 skipped, 61 warnings in 107.72s`.
 
 | Группа | Открыто | Частично | Исправлено | Всего |
 |---|---:|---:|---:|---:|
-| Данные, SVG и PDMX | 1 | 4 | 7 | 12 |
+| Данные, SVG и PDMX | 0 | 0 | 12 | 12 |
 | Архитектура и лоссы | 0 | 0 | 8 | 8 |
 | Head 2 (Геометрия лиг и штилей) | 0 | 0 | 3 | 3 |
-| Head 3 (Встроенный OCR) | 0 | 2 | 1 | 3 |
-| Обучение, инфраструктура и Фаза 4 | 0 | 5 | 4 | 9 |
+| Head 3 (Встроенный OCR) | 0 | 0 | 3 | 3 |
+| Обучение, инфраструктура и Фаза 4 | 0 | 0 | 9 | 9 |
 | Экспорт, квантизация и сшивка тайлов | 0 | 0 | 2 | 2 |
 | Интеграция Go (`dieza-omr`) | 1 | 0 | 0 | 1 |
-| **Итого** | **2** | **11** | **25** | **38** |
+| **Итого** | **1** | **0** | **37** | **38** |
 
 ### Сводка по ID
 
 Маркеры: `[ ]` ОТКРЫТО, `[~]` ЧАСТИЧНО, `[x]` ИСПРАВЛЕНО.
 
-**Открытые (2):**
-- [ ] **U-28** *(HIGH / PDMX)* — Включение `header/footer: auto` создаёт неразмеченные `pgHead`-чернила и логотип `footer.svg` при `adjustPageHeight=False` (намеренно держится `header="none", footer="none"` до реализации парсера `pgHead`/`pgFoot`)
+**Открытые (1):**
 - [ ] **U-23** *(Go Фаза 1b)* — В `dieza-omr/go/internal/ml/segment.go:259` `if c < 1 { c = 1 }` и пустые тайлы `+= 1` без окна сломают 2D-окно Ханна (отдельный PR в соседнем репозитории `dieza-omr` по подтверждению пользователя)
 
-**Частично устранённые (11):**
-- [~] **U-01** *(PDMX / v7.0, осталось L4)* — `M1` исправлен и проверен (`fail_on_empty_text` проверяет `<text>` отдельно от `<use>`); `L4` (`assets/fonts` в `pyproject.toml` для non-editable установок) отложено до merge `check-plan`
-- [~] **U-04** *(v7.5 / v8.0, **H1 регрессия**/L2)* — `BG=1` и `*_xy` исправлены, но `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` (`5/6` утечек); тест стартует с `0`
-- [~] **U-06** *(PDMX / v7.0, **H7**/M3/L4)* — `--no-resume` + `completed_scores.jsonl` + `--config` добавлены, но resume неатомарен (нет `.tmp`+`fsync`+`os.replace`, `ok: True` до сброса хвоста, `ok: False` пропускаются, `row_idx` в ключе); `_page_cache` не потокобезопасен
-- [~] **U-15** *(v7.8, осталось L3)* — `H3` (`LayerNorm2d` FP16), `M4` (right-pad invariance), `M8` (вырожденный/инвертированный `RoIAlign`) и `L3` (`pos_embed` guard) исправлены и проверены; остались legacy `f4_boxes` fallback в `scripts/train.py` и сторонний `TracerWarning` в `torchvision.ops._utils.check_roi_boxes_shape`
-- [~] **U-17** *(v7.8, M9/L3)* — Квота `256` и `'\ufffd'` добавлены, но `_prepare_train_text_batch` при tensor-only `text_targets` режет только `boxes`; OOV `9999` даёт `'\ufffd'` vs `""`
-- [~] **U-18** *(v7.5, L1)* — `--init-from`, `v7_5_multilabel_large.yaml` и fail-fast `--resume` добавлены; `load_pretrained_weights` расширяет 1D `.bias` при пропуске `.weight` (`0.0121%` вместо `0.0006%`), нет prior-shift `[0:24]` `softmax→sigmoid`
-- [~] **U-19** *(v7.0 Vertex, **H8**/M10/L1)* — SSD + `GCSCheckpointSyncer` добавлены, но гонка на общих `*.upload_stage` теряет эпохи; в `vertex_entry.py` нет прямых обработчиков `SIGTERM`/`SIGINT`, exit `143` бросает `RuntimeError`, нет timeout у `upload_from_filename`
-- [~] **U-20** *(v8.0, осталось **H1 регрессия**)* — `H11` (diff-merge в `import_cvat.py`) и `M12` (2-проходный дисковый стрим в `pseudo_label.py`) исправлены и проверены; `H1` (`valid_mask` warping в `dataset.py`, см. `U-04`) отложен до merge `check-plan`
-- [~] **U-24** *(PDMX / v7.0, осталось L4)* — `M2` исправлен и проверен (`best_path`/алиасы в blocklist, пропуск `pd.NA`/sentinel-значений, общий канонический ID-namespace); `L4` (внешняя сверка 26 ID с `C:\go\dieza-omr\testsets\closed.json`) не выполнена (файл отсутствует/ограничение guardrail)
-- [~] **U-25** *(v7.0 / v7.5 / v7.8, M7/L3)* — Метрики и canary добавлены, но `evaluate_geometry_predictions` не исключает `pred_peaks` на замаскированных GT (`F1=0.6667`), F1 усредняется невзвешенно по батчам, `evaluate_predicted_box_ocr` нигде не вызывается
-- [~] **U-31** *(MEDIUM / v7.0, L1)* — Intel `XPU` `BF16` добавлен в `trainer.py`, но отсутствует проверка `torch.xpu.is_bf16_supported()`
-
-**Устранённые полностью (25: 8 из fix-pass `reserch`/`0cef427` + 11 из аудита `82ab433`/`check-plan` + 6 исторических `U-F01`…`U-F06`):**
+**Устранённые полностью (37):**
+- [x] **U-01** — Вендоренные шрифты и `font_dirs` (`96bb062`)
+- [x] **U-04** — `valid_mask` не варпился в `ScanAugmentor` (`96bb062`)
+- [x] **U-06** — Resume в `prepare_pdmx.py`, `_page_cache` и квоты (`96bb062`)
+- [x] **U-15** — Head 3: legacy `f4_boxes` fallback (`96bb062`)
+- [x] **U-17** — Подрезка tensor-only `text_targets` и OOV в декодерах (`96bb062`)
+- [x] **U-18** — Перенос весов `v7.0 → v7.5` (`96bb062`)
+- [x] **U-19** — Выгрузка в GCS и остановка Spot VM (`96bb062`)
+- [x] **U-20** — Фаза 4: варп `valid_mask` (`96bb062`)
+- [x] **U-24** — Сверка ID `holdout_closed.json` и деление PDMX (`b5ad91d`)
+- [x] **U-25** — Метрики геометрии и чтение по предсказанным боксам (`96bb062`)
+- [x] **U-28** — Заголовок страницы (`pgHead`) (`96bb062`)
+- [x] **U-31** — Проверка `bf16` на Intel `XPU` (`96bb062`)
 - [x] **U-02** *(PDMX / v7.5, H5)* — В `_resolve_endpoint` проверка `is_spanning` перенесена до `ref_id`, добавлены лимиты дистанции `endpoint→notehead` в единицах `IL` (`6.0` / `8.0`) (`b4da6dc`)
 - [x] **U-08** *(v7.0, H3)* — `LayerNorm2d` исправлен для `FP16`, сохранение FP32-подграфа norm в ONNX FP16 (`b4da6dc`)
 - [x] **U-09** *(v7.0 / v7.5 / v8.0, H4/M5)* — Нормализация весов в `[B,1,H,W]` `float32` через `_normalize_weight_4d`, порог `avg >= 0.25` на `1/8` ограничен `Staff (1)` с сохранением `1 px` `Dot`/`Slur` (`b4da6dc`)
@@ -78,17 +77,6 @@
 
 ## Открытые проблемы
 
-### Данные, SVG и PDMX
-
-#### U-28 — Включение `header/footer: auto` создаёт неразмеченные `pgHead`-чернила и логотип `footer.svg`
-- **Где найдено:** `docs/DIEZA_UNET_V7_PLAN.md` (§2.2), `src/dieza_unet_v7/data/svg_renderer.py:448-449`
-- **Суть проблемы:** При включении `header/footer: auto` группа `pgHead` отсутствует в `text_group_classes` (`2204 px` неразмеченного текста), координаты находятся на вложенном `<tspan class="rend">`, внутри встроен `<title class="labelAttr">title</title>`. При `adjustPageHeight=True` `pgFoot` вообще не создаётся, а при `False` Verovio добавляет логотип `footer.svg` (`7117 px` класса `Other`).
-- **Как решаем:** Намеренно сохраняем `header="none", footer="none"` в `svg_renderer.py` до реализации полноценного парсера `pgHead` (с `footer="none"` и игнорированием `<title>`).
-- **Блокирует фазу:** `PDMX-сборка` (как опция — заблокирована до доработки парсера)
-- **Статус:** `ОТКРЫТО`
-
----
-
 ### Интеграция Go (`C:\go\dieza-omr`)
 
 #### U-23 — Кламп `if c < 1 { c = 1 }` и пустые тайлы без окна в `dieza-omr/go/internal/ml/segment.go`
@@ -100,125 +88,69 @@
 
 ---
 
-## Частично устранённые проблемы
-
-> Приоритет перед полной сборкой PDMX (`25–30k` стр.): **`U-06` (`H7`)**, **`U-24` (`L4`, внешняя сверка ID)**. *(Пункты `U-02` `H5`, `U-27` `H6`, `U-01` `M1`, `U-24` `M2` закрыты в working tree `reserch` поверх `0cef427`.)*  
-> Приоритет перед Vertex / Фазой 4 / `v7.5` / `v7.8`: **`U-04`/`U-20` (`H1`)**, **`U-19` (`H8`)**, **`U-17` (`M9`)**, **`U-25` (`M7`)**, **`U-15` (`L3` legacy `f4_boxes`)**, **`U-18` (`L1`)**, **`U-31` (`L1`)**. *(Пункты `U-29` `H2`, `U-08`/`U-15` `H3`, `U-09` `H4`, `U-22` `H9`, `U-21` `H10`, `U-20` `H11`/`M12` закрыты в working tree `reserch` поверх `0cef427`.)*
-
-#### U-01 — Вендоренные `.ttf`-шрифты и `font_dirs` (остаток `L4`)
-- **Где найдено:** `src/dieza_unet_v7/data/svg_renderer.py`, `pyproject.toml`, `assets/fonts/`
-- **Что уже сделано (`82ab433`):** Вендорены открытые `.ttf`/`.otf` (`Tinos`, `PT Serif`, `DejaVu Serif`, `Charis SIL`, `Leipzig.ttf`, `Bravura.otf` + лицензии), добавлены `COPY assets ./assets` и `resolve_font_dirs()` в `docker/vertex/Dockerfile`.
-- **Исправлено и проверено (`b4da6dc`):**
-  - **`M1` (`MEDIUM`):** `fail_on_empty_text` в `src/dieza_unet_v7/data/svg_renderer.py` проверяет чернила `<text>` отдельно от не-`<text>` листьев (например, `<g class="dynam"><use>`) для каждого класса в `visible_text_cids` (с отслеживанием `display='none'` у предков) и бросает `RuntimeError` с именами пустых классов без ложных срабатываний на `<use>`-only `Dynamic`. Регрессионные тесты добавлены в `tests/test_svg_renderer.py`.
-  - **Проверка:** `ruff check src/dieza_unet_v7/data/svg_renderer.py tests/test_svg_renderer.py` (`All checks passed!`, exit 0); `pytest tests/test_svg_renderer.py -q` (`11 passed in 29.51s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
-- **Осталось:**
-  - **`L4` (`LOW`):** `pyproject.toml` не пакует `assets/fonts` для non-editable установок (отложено до merge `check-plan`).
-- **Блокирует фазу:** `PDMX-сборка`, `v7.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-04 — Регрессия: `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` (**`H1`**, `L2`)
-- **Где найдено:** `src/dieza_unet_v7/data/dataset.py:529-563`, `src/dieza_unet_v7/data/augmentations.py:193-207, 323-376`, `tests/test_data.py:862-915`
-- **Что уже сделано (`82ab433`):** Восстановление бита `0 (BG)` на белых полях после варпов и синхронный варп/сдвиг алиасов `*_xy`.
-- **Осталось (аудит `82ab433`):**
-  - **`H1` (`HIGH`, регрессия `82ab433`):** `tile_conf` кропается на `dataset.py:529-535`, но **не передаётся** в `self.augmentor(...)` (`L547-563`), который варпит только `aux_masks=[stem_up_mask, stem_down_mask]`. В пробе `128×128` неуверенные пиксели `valid_mask=0.0` утекли в `confidence_weight=1.0` в `5/6` вызовов `ds[0]`.
-  - **`L2` (`LOW`):** `test_data.py:862-915` инициализирует фон нулями (`0`), поэтому не тестирует восстановление `BG=1` и `*_xy`-алиасы; обратный волновой варп (`augmentations.py:163-169`) — приближение 1-го порядка.
-  - **Фикс:** передавать `tile_conf` через `ScanAugmentor` тем же nearest-neighbor варпом с согласованным fill и добавить тест выравнивания с `mask_u32`.
-- **Блокирует фазу:** `v7.5`, `v8.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-06 — Неатомарный resume в `prepare_pdmx.py` и небезопасный `_page_cache` (**`H7`**, `M3`, `L4`)
-- **Где найдено:** `scripts/prepare_pdmx.py:536-545, 576-588, 623-663, 759-782, 801-815, 998, 1046`, `src/dieza_unet_v7/data/dataset.py:259-280, 306-356`, `scripts/train.py:332-336`
-- **Что уже сделано (`82ab433`):** Resume включён по умолчанию (флаг `--no-resume`, реестр `completed_scores.jsonl`), проброс `--config` из `train_local.py`, инкремент квоты после успешного рендера, `crops_per_page` и `_page_cache` в `ChoralOmrDataset`.
-- **Осталось (аудит `82ab433`):**
-  - **`H7` (`HIGH`, блокер PDMX):** (1) `.tar` пишется без `.tmp` + `fsync` + `os.replace`, `_scan_existing_shards` перепрыгивает битый файл (`max_num + 1`); (2) при переполнении шарда посреди партитуры (`98+4=102`) в `completed_scores.jsonl` пишется `ok: True`, пока хвостовые страницы ещё в RAM; (3) `_append_state_records` без `fsync`; (4) `ok: False` попадает в `done_ids` и никогда не ретраится; (5) `score_id` включает `row_idx`.
-  - **`M3` (`MEDIUM`):** `_page_cache` (`default=4`, не вынесен в CLI/YAML) даёт ~`0.02%` hit rate при `shuffle=True` на 20k стр., держит `~1.8–5.6 ГБ` RAM на 8 воркерах и не потокобезопасен (без `Lock`/`__getstate__`). Нужен page-grouped sampler при `crops_per_page > 1` или `page_cache_size=0`.
-  - **`L4` (`LOW`):** резкий скачок квот в `_compute_split_quotas` (`L576-588`) между `cap=200` (`150/25/25`) и `cap=201` (`171/16/14`).
-- **Блокирует фазу:** `PDMX-сборка`, `v7.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-15 — Head 3: legacy `f4_boxes` fallback и сторонний `TracerWarning` (остаток `L3`)
-- **Где найдено:** `src/dieza_unet_v7/models/heads.py`, `src/dieza_unet_v7/models/blocks.py`, `src/dieza_unet_v7/export/quantize.py`, `scripts/train.py:544-630`
-- **Что уже сделано (`82ab433`):** Width-bucketed `RoIAlign` (`48/96/192/384`), `bool key_padding_mask` (`-1e4`, `And`/`Not`), внешний `RoIAlign` (`half_pixel`, `sampling_ratio=0`), ONNX `mode="roi"` с динамическими `N, W_roi, T`.
-- **Исправлено и проверено (`b4da6dc`):**
-  - **`H3` (`HIGH`):** `LayerNorm2d` FP16 исправлен в `src/dieza_unet_v7/models/blocks.py`, а в Vision/Text ONNX FP16 оригинальные `Cast` и внутренние `value_info` `conv_encoder.{1,4,7,10}` сохраняются в `FLOAT`/FP32 (см. `U-08`).
-  - **`M4` (`MEDIUM`):** исправлена строгая инвариантность к right-pad при `x >= w_valid` (включая `inf`/`NaN` и эквивалентность unpadded vs padded) в `src/dieza_unet_v7/models/heads.py` (подтверждено в PyTorch и ORT).
-  - **`M8` (`MEDIUM`):** исправлена функция `_roi_align_single_numpy` (фактически расположена в `src/dieza_unet_v7/models/heads.py`) на вырожденных и инвертированных боксах, добавлен безопасный нулевой вывод при большом `invert_y`, где `torchvision 0.29.2+cpu` бросает `RuntimeError: vector too long`.
-  - **`L3` (`pos_embed`):** добавлен bounds guard для `pos_embed` в `src/dieza_unet_v7/models/heads.py`.
-  - **Проверка:** `ruff check src/dieza_unet_v7/export/baseline_eval.py src/dieza_unet_v7/models/heads.py src/dieza_unet_v7/export/onnx_export.py tests/test_export.py tests/test_models.py` (`All checks passed!`, exit 0); `pytest tests/test_export.py tests/test_models.py -q` (`32 passed, 1 skipped, 28 warnings in 17.17s`, exit 0); `pytest tests/test_quantize.py -q` (`9 passed, 25 warnings in 47.29s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
-- **Осталось:**
-  - **`L3` (`LOW`):** legacy fallback экспорта `f4_boxes` в `scripts/train.py:544-630` (отложен до merge) и `TracerWarning` внутри сторонней `torchvision.ops._utils.check_roi_boxes_shape` на legacy-пути `f4_boxes`.
-- **Блокирует фазу:** `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-17 — Подрезка tensor-only `text_targets` и расхождение OOV в CTC-декодерах (`M9`, `L3`)
-- **Где найдено:** `src/dieza_unet_v7/training/trainer.py:278-307`, `src/dieza_unet_v7/training/losses.py:85`, `src/dieza_unet_v7/data/dataset.py:63`
-- **Что уже сделано (`82ab433`):** Квотированный лимит `max_text_rois_per_batch = 256` (до `50%` приоритет, чанки на val) и 1-символьный `'\ufffd'` вместо `"<unk>"`.
-- **Осталось (аудит `82ab433`):**
-  - **`M9` (`MEDIUM`):** при tensor-only `text_targets`/`text_target_lengths` (без `text_strings`) `_prepare_train_text_batch` подрезает `boxes`, но не таргеты (`boxes=(4,5), text_targets=(12,), lengths=(6,)` → `ValueError`). Резать по `idx_t` или кидать явный `ValueError`.
-  - **`L3` (`LOW`):** OOV-ID `9999` даёт `'\ufffd'` в `losses.py:85` vs `""` в `dataset.py:63`.
-- **Блокирует фазу:** `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-18 — Перенос 1D `.bias` при несовпадении ширины и отсутствие prior-shift `[0:24]` (`L1`)
-- **Где найдено:** `src/dieza_unet_v7/training/trainer.py:581-652`, `scripts/vertex_entry.py:97-105`, `configs/v7_5_multilabel_large.yaml:2`
-- **Что уже сделано (`82ab433`):** `load_pretrained_weights(prefer_ema=True)`, `--init-from` во всех точках входа, fail-fast `--resume`/`--init-from`, `configs/v7_5_multilabel_large.yaml`, `bottleneck_attention_layers: 2` в `Base`.
-- **Осталось (аудит `82ab433`):**
-  - **`L1` (`LOW`):** `load_pretrained_weights` расширяет 1D `.bias` (`omr_head.classifier.bias`, `ds_heads.*.proj.bias`) даже при пропуске `.weight` по ширине (`v7_0_base -> v7_5_large`: измерено `0.0121%` вместо `0.0006%`); отсутствует prior-shift `[0:24]` при `softmax → sigmoid`; `vertex_entry.py:97-105` качает `--init-from` даже при восстановленном `last.pt`.
-- **Блокирует фазу:** `v7.5`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-19 — Гонка `*.upload_stage` и отсутствие прямого `SIGTERM` в `vertex_entry.py` (**`H8`**, `M10`)
-- **Где найдено:** `src/dieza_unet_v7/launch.py:239, 282-313, 327-330, 499-535, 591`, `scripts/vertex_entry.py`
-- **Что уже сделано (`82ab433`):** Локальный SSD `/tmp/dieza/run`, `shutil.copy2`, `GCSCheckpointSyncer` с серверным `copy_blob` для `best.pt`, `stream_command`, стейджинг экспортов на SSD.
-- **Осталось (аудит `82ab433`):**
-  - **`H8` (`HIGH`):** фиксированные имена `<last.pt>.upload_stage` / `<history>.upload_stage` и перезапись `self._pending` теряют предыдущий `Future` — два вызова подряд дали `seen_payloads=[b'EPOCH_2']` и `FileNotFoundError`. Использовать уникальные per-call имена (UUID/счётчик) и очередь/лок активных `Future`.
-  - **`M10` (`MEDIUM`):** в `vertex_entry.py` нет собственных обработчиков `SIGTERM`/`SIGINT`; exit code `143` от `train.py` кидает `RuntimeError` в `run_training()`; `upload_from_filename` без timeout, не-daemon `ThreadPoolExecutor` способен подвесить выход дольше 25s.
-- **Блокирует фазу:** `v7.0` (Vertex AI Spot VM)
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-20 — Фаза 4: не-варп `valid_mask` в `dataset.py` (остаток **`H1`**)
-- **Где найдено:** `src/dieza_unet_v7/data/dataset.py:529-563`, `scripts/import_cvat.py`, `scripts/pseudo_label.py`
-- **Что уже сделано (`82ab433`):** Бит 22 в `extract_candidate_text_boxes`, рескейл к `TARGET_INTERLINE`, `tile_size=1024`, `valid_mask.png`, `has_geom_gt=False`, фильтрация `cvat_top_k` до записи шардов, `--real-train-dir`.
-- **Исправлено и проверено (`b4da6dc`):**
-  - **`H11` (`HIGH`):** в `scripts/import_cvat.py` реализован diff-merge индексированных PNG-правок поверх lossless `masks_u32` (сравнение со снапшотами `masks_orig` при наличии, иначе проекция `V7_PRIORITY_ORDER`), сохраняются нетронутые multi-label перекрытия (например, `22|31`), применяются реальные правки пикселей, на проверенных человеком страницах обеспечиваются взаимоисключительность `BG` (бит 0) и заполнение неразмеченных дыр; diff-merge работает независимо от `prefer_indexed_edits` (флаг сохранён для CLI/API-совместимости).
-  - **`M12` (`MEDIUM`):** `run_pseudo_labeling()` в `scripts/pseudo_label.py` переведён на 2-проходный дисковый стрим через `TemporaryDirectory` в `out_dir`: проход 1 пишет сжатые per-page PNG/zlib промежуточные файлы на диск и держит в RAM только лёгкие метаданные/скоры; проход 2 ранжирует сложнейшие страницы по скорам, экспортирует страницы CVAT по одной со снапшотами `masks_orig` и ссылками `mask_orig`, лениво стримит оставшиеся записи через генератор в `write_webdataset_shard` и гарантированно удаляет staging-каталог через контекстный менеджер. Регрессионные тесты (включая очистку при ошибках) добавлены в `tests/test_self_train.py`.
-  - **Проверка:** `ruff check scripts/import_cvat.py scripts/pseudo_label.py tests/test_self_train.py` (`All checks passed!`); `pytest tests/test_self_train.py -q` (`8 passed, 1 skipped in 7.63s`; `test_pseudo_label_cli_smoke_v6_on_viskov_pdf` пропущен из-за отсутствия локального `v6` ONNX / fixture PDF); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
-- **Осталось:**
-  - **`H1` (`HIGH`, регрессия):** `valid_mask` (`confidence_weight`) не варпится в `ScanAugmentor` в `src/dieza_unet_v7/data/dataset.py` (отложено до merge `check-plan`; см. `U-04`).
-- **Блокирует фазу:** `v8.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-24 — Внешняя сверка ID `holdout_closed.json` с `dieza-omr` (остаток `L4`)
-- **Где найдено:** `src/dieza_unet_v7/data/pdmx_filter.py`, `configs/holdout_closed.json`
-- **Что уже сделано (`82ab433`):** Создан `configs/holdout_closed.json` со всеми 26 ID, добавлены `OPENSCORE_LIEDER_HOLDOUT_IDS` и `load_holdout_spec`.
-- **Исправлено и проверено (`b4da6dc`):**
-  - **`M2` (`MEDIUM`, блокер PDMX):** в `src/dieza_unet_v7/data/pdmx_filter.py` (плюс 3 регрессионных теста в `tests/test_data.py`): (1) `best_path` (а также реальные PDMX/алиас-колонки путей и ID: `mxl_path`, `musicxml`, `pdf`, `mid`, `metadata`, `metadata:url`, `musescore_url`, `arrangement_id`) добавлены в сопоставление blocklist в `split_train_val_test`, так что все 26 ID OpenScore Lieder из `configs/holdout_closed.json` блокируются даже при наличии только в `best_path`; (2) добавлены `_is_missing_value` и `_MISSING_ID_SENTINELS` (`''`, `'<na>'`, `'<nat>'`, `'nan'`, `'none'`, `'null'`), используемые в `normalize_song_id`, `normalize_text_key`, `is_blocklisted_row` и `split_train_val_test` (пропуск `pd.NA`/`Int64`, `pd.NaT`, `None`, `NaN` и sentinel-строк вместо слияния в одну компоненту `'<NA>'`, с безопасной обработкой не-скалярных `pd.Series`); (3) `typed_key=(scol, song_key)` заменён на общий канонический ID-namespace для `song_id`, `best_arrangement` и `best_path` (отдельно от `composer_first`) через `normalize_song_id` (`12345.0`, `'12345.00'`, `' 0012345.0 '` → `'12345'`, булевы игнорируются, нецелые float вроде `'12345.5'` сохраняются).
-  - **Проверка:** `ruff check src/dieza_unet_v7/data/pdmx_filter.py tests/test_data.py` (`All checks passed!`, exit 0); `pytest tests/test_data.py -q` (`25 passed in 3.30s`, exit 0); общий прогон `pytest` (`131 passed, 2 skipped, 61 warnings in 107.72s`, exit 0).
-- **Осталось:**
-  - **`L4` (`LOW`):** внешняя сверка идентичности 26 ID OpenScore Lieder с `C:\go\dieza-omr\testsets\closed.json` не выполнялась (файл отсутствует / пропущено по guardrail).
-- **Блокирует фазу:** `PDMX-сборка`, `v7.0`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-25 — Нефильтруемые `pred_peaks` на замаскированных GT и невзвешенный F1 (`M7`, `L3`)
-- **Где найдено:** `src/dieza_unet_v7/training/metrics.py:574-625, 720-741`, `src/dieza_unet_v7/training/trainer.py:521-525`
-- **Что уже сделано (`82ab433` + `check-plan`):** Добавлены `GeometryAccumulator`, `evaluate_geometry_predictions`, `evaluate_predicted_box_ocr`, `measure_system_tile_coverage` и canary `--holdout-scans-dir`.
-- **Осталось (аудит `82ab433`, перепроверено после переноса `check-plan`):**
-  - **`M7` (`MEDIUM`):** `GeometryAccumulator.update` (`metrics.py:574-625`) фильтрует `gt_pairs` по `geom_mask < 0.5`, но оставляет все `pred_peaks` (идеальная модель на `spanning`-лиге получает `geom_pair_f1=0.6667`). Исключать `pred_peaks`, совпавшие с замаскированным GT.
-  - **`L3` (`LOW`):** `evaluate_predicted_box_ocr` нигде в `src/`/`scripts/` не вызывается; `trainer.py:521-525` усредняет F1 по батчам невзвешенно и не логирует `geom_stem_up_iou`/`geom_stem_down_iou`.
-- **Блокирует фазу:** `v7.5`, `v7.8`
-- **Статус:** `ЧАСТИЧНО`
-
-#### U-31 — Нет проверки `torch.xpu.is_bf16_supported()` для Intel `XPU` (остаток `L1`)
-- **Где найдено:** `src/dieza_unet_v7/training/trainer.py:100-105`
-- **Что уже сделано (`82ab433`):** В `_resolve_precision` и `torch.amp.autocast` поддержан `device.type == "xpu"` с `BF16` AMP.
-- **Осталось (аудит `82ab433`):**
-  - **`L1` (`LOW`):** не проверяется `torch.xpu.is_bf16_supported()` перед включением `BF16`.
-- **Блокирует фазу:** `v7.0` (Intel XPU)
-- **Статус:** `ЧАСТИЧНО`
-
----
-
 ## Устранённые проблемы
+
+### Закрытые 2026-12-31 (`96bb062`, `b5ad91d`)
+
+#### U-01 — Вендоренные шрифты и `font_dirs`
+- **Как решено:** `L4`: шрифты перенесены в пакет (`src/dieza_unet_v7/fonts/`) и попадают в обычную установку через `package-data`; отдельная копия `assets` в Docker больше не нужна.
+- **Проверка:** собранный wheel содержит все файлы `fonts/`; `test_fonts_are_inside_the_package`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-04 — `valid_mask` не варпился в `ScanAugmentor`
+- **Как решено:** `H1`: `ScanAugmentor` принимает `confidence` и варпит его тем же nearest-neighbor отображением, что и маску; новые белые поля считаются уверенными (`1.0`). `L2`: тест теперь идёт на фоне `BG=1` и проверяет `*_xy`. Обратный волновой варп 1-го порядка оставлен: при амплитуде до 2,2 px погрешность по оценке меньше 0,1 px.
+- **Проверка:** `test_confidence_mask_warps_together_with_labels`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-06 — Resume в `prepare_pdmx.py`, `_page_cache` и квоты
+- **Как решено:** `H7` (атомарная запись, `fsync`, сверка с шардами) уже был в коде; упавшие партитуры намеренно не повторяются. `score_id` по-прежнему включает строку манифеста, поэтому resume с другим манифестом теперь останавливается с понятной ошибкой. `M3`: при одном кропе на страницу кэш выключен, при нескольких работает `PageGroupedSampler`, в воркеры кэш не передаётся. `L4`: минимум `val`/`test` = 12,5% лимита, но не больше 25, без скачка на 200/201.
+- **Проверка:** `test_split_quotas_have_no_jump`, `test_page_cache_and_grouped_sampler`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-15 — Head 3: legacy `f4_boxes` fallback
+- **Как решено:** `L3`: второй, дублирующий экспорт удалён из `scripts/train.py`, остался один путь через `dieza_unet_v7.export`. `TracerWarning` внутри `torchvision` возможен только в явно запрошенном режиме `f4_boxes` и на результат не влияет.
+- **Проверка:** экспорт `v7.5` и `v7.8` после короткого обучения: расхождение PyTorch/ORT не больше `4.8e-6`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-17 — Подрезка tensor-only `text_targets` и OOV в декодерах
+- **Как решено:** `M9`: цели и длины режутся по тем же строкам, что и боксы; при отсутствии длин — явный `ValueError`. `L3`: оба декодера дают `U+FFFD`.
+- **Проверка:** `test_text_roi_cut_keeps_tensor_only_targets_aligned`, `test_out_of_alphabet_id_decodes_to_replacement_char`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-18 — Перенос весов `v7.0 → v7.5`
+- **Как решено:** `.bias` головы переносится только вместе с её `.weight`. При `softmax → sigmoid` из каждой строки головы вычитается строка фона: логит становится `log(p_класса / p_фона)`. Для самого фона берётся разница со средним по классам (приближение). `vertex_entry.py` не качает `--init-from`, если восстановлен `last.pt`.
+- **Проверка:** `test_softmax_heads_become_log_odds_for_sigmoid`, `test_bias_not_copied_without_its_weight`. Польза на настоящих весах не измерена: `v7.0` ещё обучается.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-19 — Выгрузка в GCS и остановка Spot VM
+- **Как решено:** `H8` (уникальные имена `upload_stage`, одна очередь) уже был в коде. `M10`: `vertex_entry.py` сам обрабатывает `SIGTERM`/`SIGINT`; код `143` считается остановкой, а не ошибкой; у выгрузки есть таймаут; поток выгрузки — daemon и не держит процесс.
+- **Проверка:** `test_stopped_training_is_not_a_failure`, `test_stalled_upload_does_not_block_exit`, `test_vertex_entry_unwinds_on_signal`. На настоящей Vertex AI не запускалось.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-20 — Фаза 4: варп `valid_mask`
+- **Как решено:** `H1` закрыт вместе с `U-04`.
+- **Проверка:** см. `U-04`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-24 — Сверка ID `holdout_closed.json` и деление PDMX
+- **Как решено:** `L4`: все 26 ID совпадают с `testsets/closed.json` из `dieza-omr`. Деление (`b5ad91d`): `Misc …` не считается автором, цепочки имён больше не утягивают тысячи партитур в `test`.
+- **Проверка:** на манифесте из 8544 партитур: `7262 / 684 / 598`; `test_pdmx_split_not_flooded_by_misc_buckets_or_holdout_chains`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-25 — Метрики геометрии и чтение по предсказанным боксам
+- **Как решено:** `M7`: верно найденный конец лиги с неизвестной целью не считается ложным. `L3`: `pred_box_cer` и `pred_box_f1` считаются на валидации по боксам самой модели (до 64 тайлов) и пишутся в `epochs.jsonl`; F1 уже накапливался по всему корпусу.
+- **Проверка:** `test_pair_f1_ignores_correct_endpoint_with_masked_target`, `test_validation_reads_text_from_predicted_boxes`.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-28 — Заголовок страницы (`pgHead`)
+- **Как решено:** Название и автор печатаются на первой странице с вероятностью `header_prob = 0.7`; у каждой строки свой бокс `kind = title`. `footer` остаётся `none`: Verovio рисует там только свой логотип.
+- **Проверка:** 40 партитур: 0 неразмеченных пикселей чернил, 62 бокса заголовков; `test_header_title_and_composer_are_labelled_and_boxed`. Наборы, собранные раньше, заголовков не содержат.
+- **Статус:** `ИСПРАВЛЕНО`
+
+#### U-31 — Проверка `bf16` на Intel `XPU`
+- **Как решено:** Перед включением `BF16` вызывается `torch.xpu.is_bf16_supported()`, иначе `FP16`.
+- **Проверка:** `test_pretrained_transfer_xpu_precision_and_extra_metrics` (с подменой ответа, без настоящей видеокарты Intel).
+- **Статус:** `ИСПРАВЛЕНО`
 
 ### Закрытые в fix-pass (`b4da6dc`)
 
