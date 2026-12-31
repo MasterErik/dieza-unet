@@ -3,7 +3,7 @@
 #
 # Placed under configs/monitoring/ (not directly in configs/*.yaml) so training
 # preset discovery in src/dieza_unet_v7/launch.py remains strictly training configs.
-# See docs/MONITORING.md §5 and docs/MONITORING_THEORY.md for full mathematical definitions.
+# See docs/MONITORING.md §4 for full mathematical definitions and worked examples.
 
 schema_version: 1
 calibrated_from_runs: []

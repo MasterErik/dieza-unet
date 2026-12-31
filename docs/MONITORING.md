@@ -1,36 +1,29 @@
 # Система мониторинга, оценки и прогнозирования развития `dieza-unet-v7+`
 
-**Статус:** спецификация и реализация (`v1.2`, 2026-12-31, актуализировано по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md) + перенос эволюции и телеметрии между машинами)  
-**Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн Go E2E замеров `v6`)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [README.md](../README.md) · [trouble.md](trouble.md)
+**Статус:** единая спецификация, справочник формул и реализация (`v2.0`, 2026-12-31; объединяет исходную спецификацию, справочник формул и итоги ревью + перенос эволюции и телеметрии между машинами).  
+**Связанные документы:** [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн `v6`: Model-level ONNX + Go E2E)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [CLEANUP.md](CLEANUP.md) · [README.md](../README.md) · [trouble.md](trouble.md)
 
 ---
 
-## Зачем нужна эта система
+## Зачем нужна система и быстрая навигация
 
-Разработка `dieza-unet-v7+` идёт поэтапно (`v6 → v7.0 → v7.5a → v7.5b → v7.8 → v8.0`) в трёх средах (локальная рабочая станция 64 ГБ, Vertex AI `A100`/`H100` Spot, Colab smoke) силами двух разработчиков (`MasterErik` и `ddkolja`). На каждом шаге меняются архитектура, число классов (`24 → 32`), активация (`softmax → sigmoid`), состав голов (OMR / Geometry / OCR), аугментации и сами формулы оценки.
+Разработка `dieza-unet-v7+` идёт поэтапно (`v6 → v7.0 → v7.5a → v7.5b → v7.8 → v8.0`) в трёх средах (локальная GPU 64 ГБ, Vertex AI `A100`/`H100` Spot, Colab smoke) силами двух разработчиков (`MasterErik` и `ddkolja`). Система решает четыре задачи: **живая диагностика обучения**, **сквозная сопоставимость при смене архитектуры и формул**, **математический прогноз траектории** и **приватность без vendor lock-in** (защищённые авторским правом партитуры никогда не покидают локальную машину).
 
-Система мониторинга решает **четыре задачи**:
-1. **Живая диагностика обучения:** видеть не только общий `loss`, но и «здоровье двигателя» — конфликт голов, насыщение градиентов, простой GPU на DataLoader, коллапс CTC, отставание EMA и переобучение под синтетику Verovio.
-2. **Сквозная сопоставимость при смене модели и формул:** не терять историю и не принимать изменение формулы скора или набора классов за реальный прирост/деградацию модели.
-3. **Математическая модель развития (прогноз и сверка):** оценивать ожидаемую кривую обучения внутри прогона и ожидаемый вклад каждой правки между релизами, вовремя останавливая неудачные запуски (экономия кредитов Vertex AI).
-4. **Приватность и отсутствие vendor lock-in:** единый канонический журнал на диске / в GCS / на Google Drive; защищённые авторским правом реальные партитуры никогда не отправляются во внешние облачные SaaS-трекеры.
-
----
-
-## 1. Текущее состояние и пробелы (Gap Analysis)
-
-| Компонент | Что уже есть в коде (`trainer.py`, `metrics.py`, `train.py`) | Чего не хватает |
-|---|---|---|
-| Лог эпох | `history.jsonl`: `train_loss*`, `val_loss*`, `miou_rare`, `cer`, `wer`, `score`, `geom_*`, `canary` | `class_ious` считается, но **не пишется** в `history.jsonl`; нет сырых `(TP, FP, FN)` для ретроспективного пересчёта |
-| Лог шагов | Только `print()` в stdout каждые `log_every` батчей | Нет `steps.jsonl`: норм градиентов по головам, `% clipping`, `data_wait_ratio`, `vram_peak_gb`, `ema_param_delta`, `ctc_blank_ratio` |
-| Сопоставимость | `composite_checkpoint_score` и `mIoU_rare` меняют смысл между `v7.0`, `v7.5` и `v7.8` | Нет `run_manifest.json` (`git_sha`, `metric_schema_ver`, `change_tag`), сквозного якоря `mIoU_v6_core5` и протокола смены формул |
-| Прогноз и визуализация | Статические PNG раз в 5 эпох (`visuals/`, `canary/`) | Нет живого дашборда (TensorBoard / HTML), математической модели ожидаемой кривой, коридора нормы и реестра версий `v6 → v8.0` |
+| Вопрос | Раздел |
+|---|---|
+| Какие файлы и приёмники работают во время обучения? | [§1. Трёхслойная архитектура](#1-трёхслойная-архитектура-мониторинга) |
+| Как пересчитывать старые прогоны и разделять ONNX vs Go E2E? | [§2. Сопоставимость, сырые счётчики и схемы файлов](#2-сопоставимость-сырые-счётчики-и-схемы-файлов) |
+| Что означает симптом на графике (`NaN`, CTC, EMA, I/O)? | [§3. Каталог метрик и диагностическая матрица](#3-каталог-метрик-и-диагностическая-матрица) |
+| Как прогнозируется кривая обучения и когда останавливать прогон? | [§4.1. Микро-модель: кривая внутри прогона](#41-микро-модель-кривая-обучения-внутри-прогона-эпоха-t) |
+| Как сравнивать вклад правок между версиями (`ERR`, `N×D`, `Radar`)? | [§4.2. Макро-модель: эволюция между версиями](#42-макро-модель-развитие-между-изменениями-и-фазами-v6--v80) |
+| Как переносить историю эволюции и TensorBoard между машинами? | [§5. Хранение, перенос между машинами и приватность](#5-хранение-перенос-между-машинами-и-приватность) |
+| Какие инварианты ревью и этапы M1–M3 закрыты? | [§6. Статус внедрения и критерии готовности (M1–M3)](#6-статус-внедрения-и-критерии-готовности-m1m3) |
 
 ---
 
-## 2. Трёхслойная архитектура мониторинга
+## 1. Трёхслойная архитектура мониторинга
 
-Ядро не привязано ни к одному конкретному UI или SaaS: источником правды всегда служат локальные структурированные файлы запуска, которые синхронизируются вместе с чекпоинтами.
+Ядро не привязано ни к одному облачному SaaS: источником правды всегда служат локальные структурированные файлы запуска, которые синхронизируются вместе с чекпоинтами и частично фиксируются в Git-реестре `registry/`.
 
 ```text
 DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
@@ -39,11 +32,11 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Слой 1 — Канонический журнал запуска (runs/<run_id>/)                │
 │   • run_manifest.json  — паспорт прогона, git_sha, attempt_id, схема │
-│   • heartbeat.json     — живой пульс: операция, прогресс, синк (M1)  │
+│   • heartbeat.json     — живой пульс: state, прогресс, синк (M1)     │
 │   • steps.jsonl        — телеметрия оптимизации/железа каждые N шагов │
 │   • epochs.jsonl       — сырые TP/FP/FN, якорные + фазовые метрики   │
 │   • alerts.jsonl       — журнал аварийных/диагностических алертов M1 │
-│   • visuals/, canary/  — PNG-оверлеи и разбор ошибок OCR             │
+│   • visuals/, canary/  — локальные PNG-оверлеи и разбор ошибок OCR   │
 │   (синк в gs://<bucket>/runs/<run_id>/ и/или зеркало Google Drive)   │
 └──────────────────┬───────────────────────────────────┬───────────────┘
                    │                                   │
@@ -59,7 +52,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 │   останавливает обучение)          │  │ • синкает лёгкую телеметрию tb/ и   │
 │ • DVCLiveSink (опц., лёгкие логи   │  │   *.jsonl (--push/--pull-telemetry) │
 │   в Git / DVC experiments)         │  │ • пересчитывает из raw_stats в      │
-│ • Aim/MLflow/W&B Sink (опц., без   │  │   границах матрицы §3.1             │
+│ • Aim/MLflow/W&B Sink (опц., без   │  │   границах матрицы §2.1             │
 │   защищённых авторским правом PNG) │  │ • внешний watchdog (--check-watchdog│
 │                                    │  │   по heartbeat.json)                │
 │                                    │  │ • бэктестинг прогноза (--backtest)  │
@@ -70,554 +63,295 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 
 ---
 
-## 3. Сопоставимость сквозь изменения модели и формул оценки
+## 2. Сопоставимость, сырые счётчики и схемы файлов
 
-### 3.1. Принцип достаточных статистик (Raw Sufficient Statistics), границы пересчёта и единица анализа
+### 2.1. Сырые достаточные статистики (`raw_stats`), формулы и границы пересчёта
+
 Агрегаты (`mIoU_rare`, `score`, `CER`) — производные величины. При изменении весов в `composite_checkpoint_score` или списка `RARE_TRACKED_CLASSES` старые агрегаты обесцениваются. Поэтому на каждой валидации в `epochs.jsonl` сохраняются **целочисленные сырые счётчики**:
-- **OMR (на каждый класс `0..C-1`):** `tp`, `fp`, `fn` *(из них точно восстанавливаются `intersection = tp`, `union = tp + fp + fn`, `IoU`, `Precision`, `Recall`, `F1`)* + аналогичные `tp, fp, fn` для **24-классовой проекции `V7_TO_V6_FOLD`**, по 4 стратам PDMX (`per_stratum`) и отдельно для зоны перекрытий (`active_fg_classes >= 2`).
+- **OMR (на каждый класс `0..C-1`):** `tp`, `fp`, `fn` + аналогичные счётчики для **24-классовой проекции `V7_TO_V6_FOLD`**, по 4 стратам PDMX (`per_stratum`) и для зоны перекрытий (`active_fg_classes >= 2`):
+  $$\text{IoU} = \frac{\text{TP}}{\text{TP} + \text{FP} + \text{FN}}, \quad \text{Precision} = \frac{\text{TP}}{\text{TP} + \text{FP}}, \quad \text{Recall} = \frac{\text{TP}}{\text{TP} + \text{FN}}, \quad \text{F1} = \frac{2\,\text{TP}}{2\,\text{TP} + \text{FP} + \text{FN}}$$
 - **Geometry (Head 2):** `ep_tp, ep_fp, ep_fn`, `pair_tp, pair_fp, pair_fn`, `offset_abs_sum_px, offset_count`, `stem_up_{tp,fp,fn}`, `stem_down_{tp,fp,fn}`.
-- **OCR (Head 3):** `oracle_{char_edits, total_chars, word_edits, total_words}`, `pred_box_{char_edits, total_chars, matched, pred_boxes, gt_boxes}`, `diacritic_{hits, total}`, `ctc_{blank_steps, total_steps}` *(без padding-кадров, по `input_lengths`)*, `ctc_{empty_preds, non_empty_targets}`.
+- **OCR (Head 3):** `oracle_{char_edits, total_chars, word_edits, total_words}`, `pred_box_{char_edits, total_chars, matched, pred_boxes, gt_boxes}`, `diacritic_{hits, total}`, `ctc_{blank_steps, total_steps}` *(строго без padding-кадров, по `input_lengths`)*, `ctc_{empty_preds, non_empty_targets}`:
+  $$\text{CER} = \frac{\text{char\_edits}}{\text{total\_chars}}, \quad \text{WER} = \frac{\text{word\_edits}}{\text{total\_words}}, \quad \text{score} = \begin{cases} \text{mIoU}_{\text{rare}}, & \text{Head 3 выкл.} \\ 0.6 \cdot \text{mIoU}_{\text{rare}} + 0.4 \cdot (1 - \text{CER}), & \text{Head 3 вкл.} \end{cases}$$
 
-#### Матрица возможностей ретроспективного пересчёта (что пересчитывается точно, а что требует §3.3)
-Сырые счётчики не обещают «универсальный пересчёт любой будущей формулы»: точный ретроспективный пересчёт из `raw_stats` возможен **только при неизменных правилах бинаризации и сопоставления**. Границы применимости зафиксированы в таблице ниже:
+#### Матрица возможностей ретроспективного пересчёта
+Точный пересчёт из `raw_stats` возможен **только при неизменных правилах бинаризации и сопоставления**:
 
-| Семейство метрик | Точный пересчёт из `raw_stats` | Требуется сетка порогов / сохранённые предсказания / Bridge Rule (§3.3) |
+| Семейство метрик | Точный пересчёт из `raw_stats` | Требуется сетка порогов / сохранённые предсказания / Bridge Rule (§2.3) |
 |---|---|---|
-| **`OMR pixel IoU/F1`** | **Да (точно):** `IoU`, `Precision`, `Recall`, `F1` по классам `0..C-1`, `V7_TO_V6_FOLD`, `overlap`, `per_stratum`; смена подмножества `RARE_TRACKED_CLASSES`; смена весов в `composite_checkpoint_score` при прежнем пороге. | Смена состава `val`-шардов, разметки классов или способа сшивки тайлов — требует bridge-прогона (§3.3). |
-| **`Sigmoid threshold change`** | **Нет** (для произвольного нового порога $\tau$ или per-class $\tau_c$ из одиночного набора `tp/fp/fn`). | Требуется сохранение `tp/fp/fn` по **сетке порогов** (threshold grid, например $\tau \in \{0.3, 0.4, 0.5, 0.6, 0.7\}$) либо сохранённые предсказания / повторный прогон по §3.3. |
-| **`Geometry endpoint/pair F1`** | **Да (точно):** `endpoint F1/P/R`, `pair F1/P/R`, `offset_mae_px = offset_abs_sum_px / offset_count`, `stem_mIoU` и перевзвешивание композитных метрик Head 2 при прежнем радиусе и правилах матчинга. | Изменение радиуса допуска, порога пиков, правил маскирования GT или критерия пары — требует bridge-прогона (§3.3). |
-| **`Slur matching rule change`** | **Нет** — смена правил матчинга меняет само определение `TP/FP/FN`. | Новый алгоритм сопоставления лиг (например, переход к проверке **обеих нот/головок связи**) требует сохранённых координат и идентификаторов событий либо повторного прогона опорных чекпоинтов по §3.3. |
-| **`OCR oracle CER/WER/diacritics`** | **Да (точно):** `oracle_cer`, `oracle_wer`, `diacritic_acc`, `ctc_blank_ratio`, `ctc_empty_pred_ratio`, смена веса OCR (`text_weight`) в `score` при фиксированных GT-боксах и неизменном декодере. | Смена алфавита/нормализации строк, декодера CTC или списка `DIACRITIC_CHARS` — требует сохранённых пар `(GT, Pred)` или прогона по §3.3. |
-| **`OCR pred-box detector change`** | **Нет** (при изменении детектора меняются сами кандидаты боксов и сопоставления; точно пересчитываются только `box_f1` и `pred_box_cer` при прежнем детекторе). | Смена `extract_candidate_text_boxes`, порога IoU матчинга боксов или правил объединения слогов — требует сохранённых боксов/предсказаний либо повторного прогона опорных чекпоинтов по §3.3. |
+| **`OMR pixel IoU/F1`** | **Да (точно):** `IoU/P/R/F1` по классам `0..C-1`, `V7_TO_V6_FOLD`, `overlap`, `per_stratum`; смена подмножества `RARE_TRACKED_CLASSES`; смена весов `score` при прежнем пороге. | Смена состава `val`-шардов, разметки классов или способа сшивки тайлов — bridge-прогон (§2.3). |
+| **`Sigmoid threshold change`** | **Нет** (для нового порога $\tau$ или per-class $\tau_c$ из одиночного набора `tp/fp/fn`). | Сетка порогов (например, $\tau \in \{0.3, 0.4, 0.5, 0.6, 0.7\}$) либо сохранённые предсказания / повторный прогон по §2.3. |
+| **`Geometry endpoint/pair F1`** | **Да (точно):** `endpoint F1/P/R`, `pair F1/P/R`, `offset_mae_px = offset_abs_sum_px / offset_count`, `stem_mIoU` при прежнем радиусе и правилах матчинга. | Изменение радиуса допуска, порога пиков, правил маскирования GT или критерия пары — bridge-прогон (§2.3). |
+| **`Slur matching rule change`** | **Нет** — смена правил матчинга меняет определение `TP/FP/FN`. | Проверка обеих головок связи требует координат и ID событий либо повторного прогона по §2.3. |
+| **`OCR oracle CER/WER/diacritics`** | **Да (точно):** `oracle_cer`, `oracle_wer`, `diacritic_acc`, `ctc_blank_ratio`, `ctc_empty_pred_ratio`, смена `text_weight` при фиксированных GT-боксах и декодере. | Смена алфавита/нормализации строк, декодера CTC или `DIACRITIC_CHARS` — сохранённые пары `(GT, Pred)` или §2.3. |
+| **`OCR pred-box detector change`** | **Нет** (меняются кандидаты боксов и сопоставления; точно пересчитываются только `box_f1` и `pred_box_cer` при прежнем детекторе). | Смена `extract_candidate_text_boxes`, порога IoU матчинга или объединения слогов — сохранённые боксы или §2.3. |
 
-#### Единица анализа: корпусный micro-агрегат vs per-score macro-агрегат
-Чтобы исключить искажения от разбиения на батчи (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 5), для всех валидационных метрик жёстко фиксируется единица анализа:
-- **Корпусный micro-агрегат (основной для валидации эпохи):** сначала суммируются целочисленные сырые счётчики `TP`, `FP`, `FN` (аналогично `char_edits/total_chars`, `offset_abs_sum_px/offset_count`) по **всем страницам/тайлам** валидации, и только затем один раз вычисляется `IoU` / `F1` / `CER` / `MAE`. **Запрещено усреднять готовые батчевые `F1`:** если один батч дал `1` верную пару из `1` (`F1 = 1.0`), а второй пропустил все `99` пар (`F1 = 0.0`), среднее батчевых `F1` равно `50%`, тогда как истинный корпусный `F1 = 2 / (2·1 + 0 + 99) = 1.98%`.
-- **Per-score macro-агрегат (среднее по произведениям):** когда нужен равный вес каждого произведения независимо от числа страниц или нот, сырые счётчики `(TP, FP, FN)` аккумулируются **отдельно по каждому `score_id`**, затем считается `F1_s` на произведение и только потом усредняется по произведениям (в логе и отчёте единица анализа указывается явно, например `macro_score_f1`, и не смешивается с корпусным `micro`).
-- **Инвариант корректности:** перестановка порядка страниц и изменение `batch_size` **не меняют** ни корпусный micro-агрегат, ни per-score macro-агрегат.
-
-### 3.2. Два контура метрик (Anchor vs Work) и разделение Model-level ONNX и Go E2E оценки
-- **Якорный контур (`Anchor Suite` — инвариантен от `v6` до `v8.0`):**
-  1. `mIoU_v6_core5`: среднее IoU по 5 базовым редким классам (`Sharp, Flat, Natural, Dot, Flag`) после проекции `V7_TO_V6_FOLD` на **замороженном** `val`-наборе.
-  2. `mIoU_v6_all23`: среднее IoU по всем 23 foreground-классам `v6` (без `BG`).
-  3. `canary`: фиксированные 3–5 реальных хоровых сканов (`--holdout-scans-dir`).
-  4. **Внешний бизнес-якорь (Go E2E):** `sosna_eval`, `probev36`, `omr-bench` на эталонных партитурах (Висков, «Сосна» Танеева, Архангельский, Сисаск) — фиксируются в Git-реестре `registry/<run_id>.json` после экспорта ONNX.
-- **Фазовый контур (`Work Suite` — специфичен для текущей фазы):**
-  - `v7.0`: `mIoU_v6_core5`, per-stratum IoU (`choral/keyboard/complex/other`).
-  - `v7.5a`: `mIoU_v7_extra8` (8 новых классов), `overlap_pixel_f1`, калибровка порогов Sigmoid.
-  - `v7.5b`: `geom_endpoint_f1`, `geom_pair_f1`, `geom_offset_mae_px`, `geom_stem_miou`.
-  - `v7.8`: `oracle_cer`, `pred_box_cer`, `box_f1`, `diacritic_acc`, `ctc_blank_ratio`, `ctc_empty_pred_ratio`.
-  - `v8.0`: метрики на отложенных реальных сканах и CVAT-валидации + `domain_gap`.
-
-#### Разделение оценки модели (Model-level ONNX) и конечного MusicXML (Go E2E)
-Релизная оценка состоит из **двух строго разделённых уровней**, чтобы ошибки Go-сборщика или вопросы к эталонам не смешивались с качеством самой нейросети (см. [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) и [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 6):
-
-1. **Уровень 1 — Model-level ONNX evaluation (`scripts/monitor_report.py --eval-onnx-baseline`, Python + `onnxruntime`):**
-   - Оценка экспортированного `.onnx` на **замороженных `val`-шардах** PDMX (`mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, `overlap_pixel_f1`, метрики Head 2 / Head 3).
-   - Проверка числового паритета **`PyTorch EMA vs onnxruntime`** (`ort_max_abs_diff < 1e-4`), деградация квантизации `int8_miou_delta`.
-   - Замер чистой задержки инференса `latency_ms` на страницу/тайл и шовности сшивки (`seam_diff_pct`).
-2. **Уровень 2 — End-to-End Go MusicXML assembly evaluation (внешний Go-движок: `probev36`, `omr-bench`, `sosna_eval`):**
-   - Полный прогон неизменённых исходников через Go-воркер до конечного MusicXML и сверка с проверенными эталонами.
-   - **`sosna_score` (сырая дробь + обязательный разбор):** основным числом остаётся **сырая дробь** (для `v6`: `334/449` = `0.7439`) без скрытых поправок; отдельно рядом фиксируются:
-     - счёт по партиям **`P1–P3`** (на `v6`: сопрано `116/116`, альт `107/107`, тенор `111/111`);
-     - совпадение **ритма** (включая `P4` бас во всех `25/25` тактах);
-     - систематическое **смещение `P4`** (все `115` нот баса смещены на 2 полутона — открытый вопрос транспонирующего инструмента `brass.tuba` в эталоне; хранится явно до проверки эталона).
-   - **`exact_measures` (полностью верные такты по всем станам):** фиксируется отдельно от нотного `F1` — на Вискове `F1 нот = 0.992` при `42/48` точных тактов, а на «Сосне» `0/25` из-за сдвига `P4`. Раздельный учёт не позволяет высокому `F1` нот маскировать ошибки тактовой сборки.
-   - **Двухточечная верификация лиг (dual-notehead slur verification):** проверять **обе ноты (начальную и конечную головки) связи**, а не только метки `start/stop` на аккорде/такте — перенос начала лиги между головками одного аккорда (например, с `C` на `G`) при неизменном конце давал старой метрике ложный `F1 = 1.0`, пропуская дефект `T-1`.
-   - **Обязательные provenance-метаданные** для каждого Go E2E замера в `registry/<run_id>.json`:
-     - `weights_sha256` — SHA-256 файла весов `.onnx`;
-     - `reference_sha256` — SHA-256 эталонного MusicXML (или манифеста набора эталонов);
-     - `go_builder_version` — коммит/версия внешнего Go-сборщика (и версия `onnxruntime`);
-     - `tiling_params` — параметры тайлинга и склейки (`tile_size`, `overlap`, `blend`, DPI) + время обработки страницы (`latency_ms` / `page_time_sec`).
-
-### 3.3. Протокол смены формулы оценки (Shadow / Bridge Rule)
-Когда меняется код расчёта метрик, порог матчинга или состав валидационного датасета:
-1. Инкрементируется `metric_schema_version` (например, `1 → 2`) и в Git-реестре `registry/<run_id>.json` записывается `changepoint` с описанием правки.
-2. Если новую формулу можно точно вычислить из сохранённых `raw_stats` (см. матрицу возможностей в §3.1), `monitor_report.py` пересчитывает всю прошлую серию автоматически.
-3. Если формула не выводится из старых счётчиков (смена порога Sigmoid без сетки, новый алгоритм сопоставления лиг, смена детектора текстовых боксов или пересборка `val`-шардов), **1–2 опорных чекпоинта** (например, последний `best.pt`) прогоняются в **bridge-режиме** по обеим версиям формулы. Фиксируется систематический сдвиг:
-   $$\Delta_{\text{formula}} = M_{\text{new}}(\theta_{\text{ref}}) - M_{\text{old}}(\theta_{\text{ref}})$$
-   На макро-графике в точке смены формулы рисуется разрыв / вертикальная веха с подписью `Δ_formula`, что исключает ложную интерпретацию скачка.
-
-### 3.4. Схемы канонических файлов и семантика счётчиков
-
-Для однозначного восстановления после Spot-вытеснения, OOM и досрочного выхода все журналы используют единую строгую семантику счётчиков (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 2):
-- **`run_id`** — стабильный идентификатор логического запуска (не меняется при resume / перезапуске VM).
-- **`attempt_id`** — порядковый номер попытки выполнения внутри `run_id` (`1, 2, ...`, увеличивается при каждом resume/перезапуске).
-- **`timestamp_utc`** — точная UTC-метка записи в формате ISO-8601 (в `steps.jsonl`, `epochs.jsonl`, `heartbeat.json`, `alerts.jsonl`).
-- **`microbatch_step`** — монотонный счётчик обработанных микробатчей DataLoader (включая шаги накопления градиента и пропущенные шаги).
-- **`global_step`** — счётчик **только реально применённых шагов оптимизатора** (`optimizer.step()` успешно обновил веса). При пропуске обновления из-за `NaN`/`Inf` или переполнения градиентов **`global_step` и шаг EMA не инкрементируются**.
-- **`epochs_planned` vs `epochs_completed`** — явное разделение планового горизонта обучения (`config.epochs`) и числа **фактически завершённых** эпох. При досрочном выходе (SIGTERM, early stop, авария) `Trainer.fit` и канонические логи фиксируют реальное `epochs_completed`, а не `epochs_planned`.
-- **`last_synced_ckpt_step`** — `global_step` последнего чекпоинта, чья загрузка в удалённое хранилище (GCS / Drive) подтверждена; позволяет сразу видеть отставание резервной копии до потери машины.
-
-#### `run_manifest.json` (создаётся при старте запуска, обновляется при новой попытке `attempt_id`)
-```json
-{
-  "schema_version": 1,
-  "metric_schema_version": 1,
-  "run_id": "2026-12-30_v7_5a_base_local",
-  "attempt_id": 1,
-  "created_at_utc": "2026-12-30T12:00:00Z",
-  "phase": "v7.5a",
-  "profile": "base",
-  "environment": "local_64gb",
-  "epochs_planned": 50,
-  "git_sha": "abc1234",
-  "git_dirty": false,
-  "config_path": "configs/v7_5_multilabel_base.yaml",
-  "config_hash": "sha256:...",
-  "dataset_fingerprint": "pdmx_8000_v1_sha256:...",
-  "val_fingerprint": "pdmx_val_det_v1_sha256:...",
-  "parent_run_id": "2026-12-25_v7_0_base_local",
-  "init_mode": "init_from",
-  "transfer_ratio": 0.9977,
-  "change_tag": "switch-sigmoid-32-overlap-x3",
-  "change_category": "architecture",
-  "notes": "Переход на 32 класса Sigmoid без Head 2 (проверка разделения перекрытий)"
-}
-```
-Допустимые значения `change_category`: `baseline`, `data`, `architecture`, `loss`, `head`, `hyperparams`, `metric_formula`, `postprocess`.
-
-#### `heartbeat.json` (атомарно перезаписывается при прогрессе и смене операции, синкается в GCS)
-Используется внешним наблюдателем (`scripts/monitor_report.py --check-watchdog`) для обнаружения зависаний и погибших процессов, а также для видимости отставания удалённой синхронизации до потери Spot VM. Хранит **строго скалярные метаданные** (без изображений, пикселей и путей к защищённым файлам):
-```json
-{
-  "schema_version": 1,
-  "run_id": "2026-12-30_v7_5a_base_local",
-  "attempt_id": 2,
-  "pid": 14820,
-  "state": "train",
-  "started_utc": "2026-12-30T13:10:00+00:00",
-  "state_started_utc": "2026-12-30T14:20:00+00:00",
-  "last_progress_utc": "2026-12-30T14:22:10+00:00",
-  "epoch": 9,
-  "global_step": 1800,
-  "microbatch_step": 3600,
-  "last_synced_ckpt_utc": "2026-12-30T14:15:02+00:00",
-  "last_synced_ckpt_epoch": 8,
-  "last_synced_ckpt_step": 1600,
-  "last_sync_error": null,
-  "sync_consecutive_failures": 0,
-  "sync_ok_count": 9
-}
-```
-Поле `state` (`init`, `train`, `validate`, `canary`, `sync_checkpoint`, `finished`, `interrupted`, `aborted`) позволяет внешнему watchdog отличать штатную медленную валидацию/canary (`WARN_SLOW_VALIDATE`) от реального зависания (`ALERT_STALLED`), гибели процесса (`ALERT_PROCESS_DEAD`) или устаревшей/падающей синхронизации (`WARN_SYNC_FAILING` / `ALERT_SYNC_STALE`).
-
-#### `steps.jsonl` (пишется каждые `N` применённых шагов оптимизатора, например `N = 25`)
-```json
-{
-  "run_id": "2026-12-30_v7_5a_base_local",
-  "attempt_id": 1,
-  "timestamp_utc": "2026-12-30T12:48:15Z",
-  "epoch": 3,
-  "microbatch_step": 900,
-  "global_step": 450,
-  "last_synced_ckpt_step": 400,
-  "lr": 0.000285,
-  "loss": 0.412,
-  "loss_share": {"omr": 0.58, "ds": 0.14, "geom": 0.28, "text": 0.0},
-  "grad_norm": {"total": 0.84, "encoder": 0.51, "omr": 0.42, "geom": 0.39, "text": 0.0},
-  "grad_clip_rate": 0.12,
-  "nan_skipped": 0,
-  "ema_param_delta": 0.018,
-  "step_time_ms": 142.5,
-  "data_wait_ratio": 0.08,
-  "vram_peak_gb": 19.4
-}
-```
-
-#### `epochs.jsonl` (1 строка на завершённую эпоху — обратная совместимость с `history.jsonl`)
-```json
-{
-  "schema_version": 1,
-  "metric_schema_version": 1,
-  "run_id": "2026-12-30_v7_5a_base_local",
-  "attempt_id": 1,
-  "timestamp_utc": "2026-12-30T14:25:00Z",
-  "epoch": 9,
-  "epochs_planned": 50,
-  "epochs_completed": 10,
-  "microbatch_step": 3600,
-  "global_step": 1800,
-  "last_synced_ckpt_step": 1800,
-  "lr": 0.000264,
-  "elapsed_sec": 312.4,
-  "gpu_hours_cum": 0.87,
-  "train": {"loss": 0.341, "loss_omr": 0.210, "loss_ds": 0.052, "loss_geom": 0.079, "loss_text": 0.0},
-  "val": {
-    "loss": 0.368, "loss_omr": 0.228, "loss_ds": 0.055, "loss_geom": 0.085, "loss_text": 0.0,
-    "score": 0.7142,
-    "raw_score": 0.7088
-  },
-  "anchor": {
-    "miou_v6_core5": 0.7681,
-    "miou_v6_all23": 0.8412
-  },
-  "phase_metrics": {
-    "miou_rare": 0.7142,
-    "miou_v7_extra8": 0.6805,
-    "overlap_pixel_f1": 0.6320,
-    "per_stratum_miou_rare": {"choral": 0.721, "keyboard": 0.709, "complex": 0.695, "other": 0.731},
-    "geom_endpoint_f1": 0.742,
-    "geom_pair_f1": 0.661,
-    "geom_offset_mae_px": 2.34,
-    "geom_stem_miou": 0.812,
-    "oracle_cer": null,
-    "pred_box_cer": null,
-    "diacritic_acc": null,
-    "ctc_blank_ratio": null,
-    "ctc_empty_pred_ratio": null
-  },
-  "raw_stats": {
-    "per_class": {"Sharp": {"tp": 18420, "fp": 2910, "fn": 2415}},
-    "v6_fold_per_class": {"Sharp": {"tp": 18420, "fp": 2910, "fn": 2415}},
-    "overlap": {"tp": 41200, "fp": 21800, "fn": 26100},
-    "geom": {"ep_tp": 612, "ep_fp": 198, "ep_fn": 227, "pair_tp": 511, "pair_fp": 245, "pair_fn": 280, "offset_abs_sum_px": 2418.2, "offset_count": 1033},
-    "ocr": null
-  },
-  "canary": {
-    "num_scans": 4,
-    "mean_entropy": 0.0642,
-    "uncertain_frac": 0.0184,
-    "epoch_stability_iou": 0.941,
-    "mean_fg_fraction": 0.118
-  },
-  "forecast": {
-    "target_metric": "miou_rare",
-    "expected_now": 0.702,
-    "pred_final": 0.796,
-    "pred_final_std": 0.018,
-    "z_score": 0.68,
-    "gate_reach_prob": 0.89,
-    "status": "GREEN"
-  }
-}
-```
-
-#### `registry/<run_id>.json` (Git-реестр эволюции обучения, ONNX-бейзлайнов и Go E2E проверок)
-Вместо единого файла `runs/registry.jsonl` (который конфликтовал с правилом `/runs/` в `.gitignore` и приводил к merge-конфликтам при параллельной работе двух разработчиков) каждый значимый прогон обучения, ONNX-бейзлайн или замер Go-приёмки хранится в отдельном версионируемом в Git файле **`registry/<run_id>.json`**. `scripts/monitor_report.py` автоматически читает и агрегирует все `registry/*.json` в сводную таблицу (при этом legacy-формат `.jsonl` по-прежнему поддерживается при явной передаче файла через `--registry`).
-
-В `registry/<run_id>.json` поддерживаются и объединяются по `run_id` три вида записей (`entries`):
-1. **`kind: "training_run"` (сводка прогона обучения, `--record-run` / `--register-run`):** сохраняет строго скалярные метрики (`anchor`, `miou_rare`, `miou_v7_extra8`, `overlap_pixel_f1`, `per_stratum_miou_rare`, Head 2/3, `score`, `gpu_hours_cum`), метаданные масштабирования (`num_params`, `num_train_samples`), provenance (`git_sha`, `config_hash`, портативный `config_path`, `dataset_fingerprint`, `val_fingerprint`, `change_tag`, `change_category`), сводку `forecast_summary` и компактную скалярную кривую по эпохам **`epoch_curve`** (~3–6 КБ для 50 эпох). На чистой машине при пустой папке `runs/` скрипт `monitor_report.py` автоматически восстанавливает из `epoch_curve` траектории обучения, прогнозы ансамбля, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой `Readiness Radar`.
-2. **`kind: "onnx_baseline"` (Model-level ONNX evaluation, `--eval-onnx-baseline`):** `anchor`, `per_stratum_miou_rare`, `latency_ms`, `val_fingerprint`, параметры тайлинга/блендинга.
-3. **`kind: "go_eval"` (Go E2E MusicXML evaluation, `--record-go-eval`):** сырая дробь `sosna_score` + разбор `P1–P3` / ритм / смещение `P4`, `exact_measures`, двухточечная верификация лиг, `ort_max_abs_diff`, `int8_miou_delta`, закрытые тикеты `T-*` и обязательные provenance-поля: `weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`.
-
-> **Инвариант приватности `registry/`:** в `registry/<run_id>.json` **никогда** не попадают веса, изображения, `raw_stats` по пикселям, текстовые фрагменты `ocr_errors_top20`, защищённые авторским правом сканы и локальные пути файловой системы (включая `init_source_path` и пути из `--holdout-scans-dir`).
+#### Единица анализа: корпусный `micro` vs per-score `macro`
+- **Корпусный `micro`-агрегат (основной для валидации эпохи):** сначала суммируются целочисленные `TP, FP, FN` (и `char_edits/total_chars`, `offset_abs_sum_px/offset_count`) по **всем страницам/тайлам** валидации, и только затем один раз вычисляется `IoU`/`F1`/`CER`/`MAE`. **Запрещено усреднять готовые батчевые `F1`:** если один батч дал `1/1` (`F1 = 1.0`), а второй пропустил `99` пар (`F1 = 0.0`), среднее батчевых `F1` равно `50%`, тогда как истинный корпусный `F1 = 2 / 101 = 1.98%`.
+- **Per-score `macro`-агрегат:** когда нужен равный вес каждого произведения, `(TP, FP, FN)` аккумулируются отдельно по каждому `score_id`, затем считается `F1_s` на произведение и усредняется (не смешивается с `micro`).
+- **Инвариант корректности:** перестановка порядка страниц и изменение `batch_size` не меняют ни `micro`, ни `macro` агрегат.
 
 ---
 
-## 4. Каталог метрик состояния модели и диагностическая матрица
+### 2.2. Два контура метрик и разделение Model-level ONNX vs Go E2E
 
-### 4.1. Четыре слоя наблюдаемости
+- **Якорный контур (`Anchor Suite` — инвариантен от `v6` до `v8.0`):** `mIoU_v6_core5` (`Sharp, Flat, Natural, Dot, Flag` после проекции `V7_TO_V6_FOLD`), `mIoU_v6_all23`, `canary` (3–5 реальных хоровых сканов), внешний бизнес-якорь Go E2E.
+- **Фазовый контур (`Work Suite`):**
+  - `v7.0`: `mIoU_v6_core5`, per-stratum IoU (`choral/keyboard/complex/other`);
+  - `v7.5a`: `mIoU_v7_extra8`, `overlap_pixel_f1`, пороги Sigmoid;
+  - `v7.5b`: `geom_endpoint_f1`, `geom_pair_f1`, `geom_offset_mae_px`, `geom_stem_miou`;
+  - `v7.8`: `oracle_cer`, `pred_box_cer`, `box_f1`, `diacritic_acc`, `ctc_blank_ratio`, `ctc_empty_pred_ratio`;
+  - `v8.0`: реальные отложенные сканы, CVAT-валидация и `domain_gap`.
+
+#### Строгое разделение двух уровней релизной оценки
+1. **Уровень 1 — Model-level ONNX evaluation (`--eval-onnx-baseline`, Python + `onnxruntime`):**
+   оценка `.onnx` на замороженных `val`-шардах PDMX (`mIoU_v6_core5`, `mIoU_v6_all23`, Head 2/3), числовой паритет `PyTorch EMA vs ORT` (`max_abs_diff < 1e-4`), `int8_miou_delta`, чистая задержка `latency_ms` и `seam_diff_pct`.
+2. **Уровень 2 — End-to-End Go MusicXML evaluation (`probev36`, `omr-bench`, `sosna_eval`):**
+   - **`sosna_score`:** основным числом остаётся **сырая дробь** (для `v6`: `334/449` = `0.7439`); рядом отдельно фиксируются `P1–P3` (`334/334`), ритм (`25/25`) и систематическое смещение `P4` (`115` нот баса смещены на 2 полутона — открытый вопрос `brass.tuba` в эталоне).
+   - **`exact_measures`:** полностью верные такты по всем станам отдельно от нотного `F1` (на Вискове `F1 = 0.992` при `42/48` точных тактов; на «Сосне» `0/25` из-за сдвига `P4`).
+   - **Двухточечная верификация лиг (`slur_both_notes_f1`):** проверять **обе головки связи** (start и stop), иначе перенос начала между головками одного аккорда давал старой метрике ложный `F1 = 1.0`.
+   - **Обязательные provenance-поля:** `weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`, `latency_ms`.
+
+---
+
+### 2.3. Протокол смены формулы оценки (Shadow / Bridge Rule)
+1. Инкрементируется `metric_schema_version` (`1 → 2`), в `registry/<run_id>.json` фиксируется `changepoint`.
+2. Если новая формула выводится из `raw_stats` (см. §2.1), `monitor_report.py` пересчитывает историю автоматически.
+3. Если нет — 1–2 опорных чекпоинта $\theta_{\text{ref}}$ прогоняются по **обеим** версиям формулы и фиксируется сдвиг:
+   $$\Delta_{\text{formula}} = M_{\text{new}}(\theta_{\text{ref}}) - M_{\text{old}}(\theta_{\text{ref}})$$
+   Например, если после правки метрика выросла на `+0.030`, а $\Delta_{\text{formula}} = +0.028$, реальный прирост модели — `+0.002`. На макро-графике в этой точке ставится метка `Δ_formula`.
+
+---
+
+### 2.4. Канонические схемы файлов и строгая семантика счётчиков
+
+Для однозначного восстановления после Spot-вытеснения, OOM и досрочного выхода фиксируется строгая семантика:
+- **`run_id`** — стабильный ID логического запуска (не меняется при resume); **`attempt_id`** — порядковый номер попытки (`1, 2, ...`).
+- **`timestamp_utc`** — UTC ISO-8601 во всех записях (`steps.jsonl`, `epochs.jsonl`, `heartbeat.json`, `alerts.jsonl`).
+- **`microbatch_step`** — монотонный счётчик обработанных микробатчей DataLoader.
+- **`global_step`** — счётчик **только реально применённых шагов оптимизатора**. При пропуске из-за `NaN`/`Inf` **`global_step` и EMA не сдвигаются**, а последний исправный чекпоинт (`last.pt`/`best.pt`) не перезаписывается.
+- **`epochs_planned` vs `epochs_completed`** — при досрочном выходе (SIGTERM, early stop, авария) фиксируется фактическое `epochs_completed`.
+- **`last_synced_ckpt_step`** — `global_step` последнего чекпоинта с подтверждённой выгрузкой в удалённое хранилище.
+
+#### `run_manifest.json`
+Создаётся при старте и обновляется при resume (`attempt_id`): `schema_version`, `metric_schema_version`, `run_id`, `attempt_id`, `created_at_utc`, `phase`, `profile`, `environment`, `epochs_planned`, `git_sha`, `git_dirty`, `config_path`, `config_hash`, `dataset_fingerprint`, `val_fingerprint`, `parent_run_id`, `init_mode`, `transfer_ratio`, `change_tag`, `change_category` (`baseline | data | architecture | loss | head | hyperparams | metric_formula | postprocess`), `notes`.
+
+#### `heartbeat.json` (атомарно обновляется для внешнего `--check-watchdog`, строго скаляры)
+```json
+{
+  "schema_version": 1, "run_id": "2026-12-30_v7_5a_base_local", "attempt_id": 2, "pid": 14820,
+  "state": "train", "started_utc": "2026-12-30T13:10:00+00:00",
+  "state_started_utc": "2026-12-30T14:20:00+00:00", "last_progress_utc": "2026-12-30T14:22:10+00:00",
+  "epoch": 9, "global_step": 1800, "microbatch_step": 3600,
+  "last_synced_ckpt_utc": "2026-12-30T14:15:02+00:00", "last_synced_ckpt_epoch": 8,
+  "last_synced_ckpt_step": 1600, "last_sync_error": null, "sync_consecutive_failures": 0, "sync_ok_count": 9
+}
+```
+Поле `state` (`init | train | validate | canary | sync_checkpoint | finished | interrupted | aborted`) позволяет внешнему watchdog отличать штатную медленную валидацию (`WARN_SLOW_VALIDATE`) от зависания (`ALERT_STALLED`), гибели процесса (`ALERT_PROCESS_DEAD`) и сбоев синхронизации (`WARN_SYNC_FAILING` / `ALERT_SYNC_STALE`).
+
+#### `steps.jsonl` (каждые `--step-log-every` применённых шагов, по умолчанию `25`)
+```json
+{
+  "run_id": "2026-12-30_v7_5a_base_local", "attempt_id": 1, "timestamp_utc": "2026-12-30T12:48:15Z",
+  "epoch": 3, "microbatch_step": 900, "global_step": 450, "last_synced_ckpt_step": 400,
+  "lr": 0.000285, "loss": 0.412, "loss_share": {"omr": 0.58, "ds": 0.14, "geom": 0.28, "text": 0.0},
+  "grad_norm": {"total": 0.84, "encoder": 0.51, "omr": 0.42, "geom": 0.39, "text": 0.0},
+  "grad_clip_rate": 0.12, "nan_skipped": 0, "ema_param_delta": 0.018,
+  "step_time_ms": 142.5, "data_wait_ratio": 0.08, "vram_peak_gb": 19.4
+}
+```
+
+#### `epochs.jsonl` (1 строка на завершённую эпоху; совместима с `history.jsonl`)
+Хранит `run_id`, `attempt_id`, `timestamp_utc`, `epoch`, `epochs_planned`, `epochs_completed`, `microbatch_step`, `global_step`, `last_synced_ckpt_step`, `lr`, `elapsed_sec`, `gpu_hours_cum`, `train`, `val` (`score`, `raw_score`, `ema_vs_raw_gap`), `anchor` (`miou_v6_core5`, `miou_v6_all23`), `phase_metrics`, `raw_stats` (`per_class`, `v6_fold_per_class`, `overlap`, `geom`, `ocr`), `canary` (`mean_entropy`, `uncertain_frac`, `epoch_stability_iou`, `mean_fg_fraction`) и онлайн-поле `forecast`.
+
+#### `registry/<run_id>.json` (Git-реестр эволюции обучения, ONNX-бейзлайнов и Go E2E)
+Вместо единого `runs/registry.jsonl` (конфликтовавшего с `/runs/` в `.gitignore` и вызывавшего merge-конфликты между разработчиками) каждый прогон хранится в отдельном версионируемом файле **`registry/<run_id>.json`**. `monitor_report.py` автоматически агрегирует все `registry/*.json` (legacy `.jsonl` поддерживается при явном указании пути в `--registry`).
+
+В `registry/<run_id>.json` поддерживаются и сливаются по `run_id` три вида записей (`entries`):
+1. **`kind: "training_run"` (`--record-run` / `--register-run`):** скалярные метрики, `(num_params, num_train_samples)`, provenance, `forecast_summary` и компактная скалярная кривая по эпохам **`epoch_curve`** (~3–6 КБ для 50 эпох). На новой машине при пустой папке `runs/` `monitor_report.py` автоматически восстанавливает из `epoch_curve` графики потерь и траекторий, MAP-прогнозы, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой `Readiness Radar`.
+2. **`kind: "onnx_baseline"` (`--eval-onnx-baseline`):** Model-level ONNX оценка на замороженном `val`.
+3. **`kind: "go_eval"` (`--record-go-eval`):** Go E2E MusicXML оценка с разбором `sosna_score`, `exact_measures`, `slur_both_notes_f1` и provenance.
+
+> **Инвариант приватности `registry/`:** веса, изображения, `raw_stats` по пикселям, текстовые фрагменты `ocr_errors_top20`, защищённые сканы и локальные пути файловой системы (включая `init_source_path` и `--holdout-scans-dir`) в `registry/` **никогда** не попадают.
+
+---
+
+## 3. Каталог метрик и диагностическая матрица
+
+### 3.1. Четыре слоя наблюдаемости
 
 | Слой | Периодичность | Метрики | Зачем нужны |
 |---|---|---|---|
-| **1. Оптимизация и железо** | Каждые 25–50 шагов | `lr`, `grad_norm_{total,encoder,omr,geom,text}`, `grad_clip_rate`, `loss_share_*`, `nan_skipped`, `ema_param_delta`, `ema_vs_raw_val_gap`, `data_wait_ratio`, `step_time_ms`, `vram_peak_gb` | Ловит конфликт голов в Multi-Task (`v7.5b`/`v7.8`), перегретый LR, узкое место CPU на распаковке `.tar`/`zlib`, чрезмерный `ema_decay` на коротких фазах (`v8.0`, 10 эпох) |
-| **2. Сегментация OMR** | Каждую эпоху | Per-class `Precision / Recall / IoU` (из сырых `TP/FP/FN`), `mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, **`overlap_pixel_f1`**, разбивка по 4 стратам PDMX, калибровка `ECE` и оптимальные пороги $\tau_c^*$ для Sigmoid | Показывает, не раздувает ли Tversky ($\alpha=0.3, \beta=0.7$) ложноположительные маски; разделяет качество на хоре vs клавире; подбирает per-class пороги для `GridU32` |
-| **3. Геометрия и OCR** | Каждую эпоху | `geom_endpoint_f1`, `geom_pair_f1` (отдельно короткие `tie` vs длинные `slur`, центр vs край тайла), `geom_offset_mae_px`, `geom_stem_miou`; **`oracle_cer`** vs **`pred_box_cer`**, `box_f1`, **`ctc_blank_ratio`** *(без padding)*, **`ctc_empty_pred_ratio`**, **`diacritic_acc`** (`ё/й/ѣ/і/ѳ/ѵ`), топ-20 худших слов (`GT vs Pred`) | `pred_box_cer − oracle_cer` точно разделяет ошибки детектора боксов и ошибки текстовой головы; пара `ctc_blank_ratio` + `ctc_empty_pred_ratio` + `oracle_cer` отличает реальный коллапс CTC от коротких 1-символьных слов; `diacritic_acc` контролирует тикет `T-yo` |
-| **4. Реальные сканы и прод** | Раз в 5 эпох + релиз | `canary.mean_entropy`, `canary.uncertain_frac` ($0.2 < p < 0.8$), **`canary.epoch_stability_iou`** (IoU предсказаний эпохи $t$ vs $t-5$ без разметки), `seam_diff_pct` (Ханн vs Mean), `ort_max_abs_diff`, `latency_ms`, Go `sosna_eval` + `exact_measures` | Измеряет domain shift «синтетика PDMX → реальные сканы» без ручной разметки, стабилизацию весов и финальный эффект во внешнем Go-движке |
+| **1. Оптимизация и железо** | Каждые 25–50 шагов | `lr`, `grad_norm_{total,encoder,omr,geom,text}`, `grad_clip_rate`, `loss_share_*`, `nan_skipped`, `ema_param_delta`, `ema_vs_raw_val_gap`, `data_wait_ratio`, `step_time_ms`, `vram_peak_gb` | Ловит конфликт голов (`v7.5b`/`v7.8`), перегретый LR, узкое место CPU на `.tar`/`zlib`, медленный `ema_decay` на коротких фазах (`v8.0`) |
+| **2. Сегментация OMR** | Каждую эпоху | Per-class `P/R/IoU` (из `raw_stats`), `mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, `overlap_pixel_f1`, разбивка по 4 стратам PDMX, калибровка порогов $\tau_c^*$ | Показывает, не раздувает ли Tversky ($\alpha=0.3, \beta=0.7$) маски; разделяет хор vs клавир; калибрует `GridU32` |
+| **3. Геометрия и OCR** | Каждую эпоху | `geom_endpoint_f1`, `geom_pair_f1`, `geom_offset_mae_px`, `geom_stem_miou`; `oracle_cer` vs `pred_box_cer`, `box_f1`, `ctc_blank_ratio` *(без padding)*, `ctc_empty_pred_ratio`, `diacritic_acc`, `ocr_errors_top20` | `pred_box_cer − oracle_cer` разделяет ошибки детектора боксов и Head 3; пара `ctc_blank_ratio` + `ctc_empty_pred_ratio` + `oracle_cer` отличает реальный коллапс CTC от 1-символьных слов; `diacritic_acc` контролирует `T-yo` |
+| **4. Реальные сканы и прод** | Раз в 5 эпох + релиз | `canary.mean_entropy`, `canary.uncertain_frac` ($0.2 < p < 0.8$), `canary.epoch_stability_iou`, `seam_diff_pct`, `ort_max_abs_diff`, `latency_ms`, Go `sosna_eval` + `exact_measures` | Измеряет domain shift «синтетика PDMX → реальные сканы» без разметки и итоговый эффект в Go-движке |
 
-### 4.2. Диагностическая матрица «симптом → причина → действие»
+### 3.2. Диагностическая матрица «симптом → класс → причина → действие»
 
-При реагировании на сигналы строго разделяются **авария/сбой (`RED_DIVERGENCE`)** и **диагностическое предупреждение (`YELLOW_DIAGNOSTIC`)** (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 7):
+Строго разделяются **авария (`RED_DIVERGENCE`)** и **диагностическое предупреждение (`YELLOW_DIAGNOSTIC`)**:
 
-| Симптом в мониторинге | Класс сигнала | Вероятная причина | Рекомендуемое действие |
+| Симптом | Класс | Вероятная причина | Действие |
 |---|---|---|---|
-| `NaN`/`Inf` в лоссе или весах; повторяющиеся пропуски шагов оптимизатора | **`RED_DIVERGENCE`** *(авария)* | Переполнение градиентов / FP16-андерфлоу (`GRN`, `LayerNorm2d`), битый таргет | Повреждённое обновление **не применяется**, `global_step` и EMA не сдвигаются, последний исправный `last.pt`/`best.pt` **никогда не перезаписывается**. При повторении — немедленный аварийный останов с сохранением диагностики и алертом. |
-| Скачок `val_loss > +25%` за 2 эпохи при конечных весах | **`YELLOW_DIAGNOSTIC`** *(диагностика)* | Всплеск LR/аугментаций, выбросы в батче, временная нестабильность новой головы | Проверить `grad_norm_*`, `loss_share_*` и `anchor`-метрики; не убивать запуск автоматически по одиночному скачку. |
-| Высокий `ctc_blank_ratio` *(без padding)* в сочетании с ростом `ctc_empty_pred_ratio` и `oracle_cer` / сжатием длин строк | **`YELLOW_DIAGNOSTIC`** *(диагностика)* | Реальный коллапс CTC в пустую строку *(одиночный `ctc_blank_ratio > 0.95` не считается коллапсом: 1 верный символ на 32 кадра даёт `31/32 = 96.875%` blank при `CER = 0`)* | Проверить `input_lengths` (исключение padding), `RoIAlign` в `float32`, долю пустых расшифровок на непустых целях (`ctc_empty_pred_ratio`) и длины строк; поднять LR текстовой головы или прогреть её отдельно. |
-| `train_loss ↓`, `val_loss ↓`, но `canary.mean_entropy ↑` и `uncertain_frac ↑` | `YELLOW_DOMAIN_DRIFT` | Переобучение под идеальный рендер Verovio (domain overfitting) | Усилить `ScanAugmentor` (шум/размытие/морфология), проверить ранний чекпоинт, ускорить переход к Фазе 4 |
-| `grad_norm_text` или `grad_norm_geom` в `> 5×` больше `grad_norm_omr`, при этом `mIoU_v6_core5 ↓` | Диагностика шагов | Доминирование новой головы разрушает общие признаки энкодера | Уменьшить `geom_loss_weight`/`text_loss_weight` или включить 2 эпохи прогрева новой головы с замороженным бэкбоном |
-| `grad_clip_rate > 0.30` устойчиво после warmup | Диагностика шагов | Завышенный LR или грязные/взрывные таргеты (например, offset выбросы) | Проверить `smooth_l1_beta`, зажать LR в `0.5×`, проверить выборку батчей с максимальной нормой градиента |
-| `Recall ↑↑`, но `Precision ↓` и `IoU` стоит на месте на редких классах | Диагностика OMR | Слишком агрессивный `Tversky` ($\beta=0.7$) или некалиброванный порог `0.5` | Проверить кривую `IoU(τ)` по порогу `τ ∈ [0.3, 0.8]` (сетка порогов); при необходимости скорректировать `α/β` |
-| `val.score(EMA)` существенно ниже `val.raw_score` к середине фазы | Диагностика EMA | `ema_decay=0.999` слишком медленный для числа шагов фазы (особенно в `v8.0` на 10 эпох) | Снизить `ema_decay` до `0.99`–`0.995` для коротких фаз дообучения |
-| `pred_box_cer − oracle_cer > 0.03` при низком `oracle_cer` | Диагностика OCR | Текстовая голова читает хорошо, проблема в фрагментации/пропусках боксов `Text \| TextDiacritic` | Чинить `extract_candidate_text_boxes` и качество маски `Text`/`TextDiacritic`, а не трансформер Head 3 |
-| `data_wait_ratio > 0.35` на `A100`/`H100` или локальной 64 ГБ GPU | Диагностика I/O | GPU простаивает в ожидании декодирования `.tar`/`zlib`/PNG на CPU | Увеличить `crops_per_page` (`2 → 4`), `num_workers` и размер LRU-кэша страниц |
+| `NaN`/`Inf` в лоссе или весах; повторяющиеся пропуски шагов | **`RED_DIVERGENCE`** *(авария)* | Переполнение градиентов / FP16-андерфлоу (`GRN`, `LayerNorm2d`), битый таргет | Повреждённое обновление **не применяется**, `global_step` и EMA не сдвигаются, исправный `last.pt`/`best.pt` защищён. При повторении — аварийный останов с алертом. |
+| Скачок `val_loss > +25%` за 2 эпохи при конечных весах | **`YELLOW_DIAGNOSTIC`** | Всплеск LR/аугментаций, выбросы, прогрев новой головы | Проверить `grad_norm_*`, `loss_share_*`, `anchor`; не убивать запуск автоматически по одиночному скачку. |
+| Высокий `ctc_blank_ratio` *(без padding)* **+** рост `ctc_empty_pred_ratio` и `oracle_cer` | **`YELLOW_DIAGNOSTIC`** | Коллапс CTC в пустую строку *(одиночный `ctc_blank_ratio > 0.95` не считается коллапсом: 1 верный символ на 32 кадра даёт `31/32 = 96.875%` blank при `CER = 0`)* | Проверить `input_lengths`, `RoIAlign` в `float32`, `ctc_empty_pred_ratio` и длины строк; поднять LR Head 3 или прогреть отдельно. |
+| `train_loss ↓`, `val_loss ↓`, но `canary.mean_entropy ↑` и `uncertain_frac ↑` | `YELLOW_DOMAIN_DRIFT` | Переобучение под идеальный рендер Verovio | Усилить `ScanAugmentor`, проверить ранний чекпоинт, ускорить переход к Фазе 4. |
+| `grad_norm_text`/`geom > 5× grad_norm_omr` при падении `mIoU_v6_core5` | Диагностика шагов | Новая голова разрушает общий энкодер | Снизить `geom/text_loss_weight` или прогреть новую голову 2 эпохи с замороженным бэкбоном. |
+| `grad_clip_rate > 0.30` устойчиво после warmup | Диагностика шагов | Завышенный LR или выбросы в offset-таргетах | Проверить `smooth_l1_beta`, снизить LR в `0.5×`. |
+| `Recall ↑↑`, но `Precision ↓` и `IoU` стоит на редких классах | Диагностика OMR | Агрессивный `Tversky` ($\beta=0.7$) или некалиброванный порог `0.5` | Проверить `IoU(τ)` по сетке $\tau \in [0.3, 0.8]$, скорректировать $\alpha/\beta$. |
+| `val.score(EMA)` ниже `val.raw_score` к середине фазы | Диагностика EMA | `ema_decay=0.999` слишком медленный (особенно в 10-эпоховой `v8.0`) | Снизить `ema_decay` до `0.99`–`0.995` для коротких фаз. |
+| `pred_box_cer − oracle_cer > 0.03` при низком `oracle_cer` | Диагностика OCR | Проблема в детекторе боксов `Text \| TextDiacritic`, а не в Head 3 | Чинить `extract_candidate_text_boxes` и маску текста. |
+| `data_wait_ratio > 0.35` на GPU | Диагностика I/O | GPU ждёт распаковки `.tar`/`zlib`/PNG на CPU | Увеличить `crops_per_page` (`2 → 4`), `num_workers` и LRU-кэш страниц. |
 
 ---
 
-## 5. Математическая модель развития модели и алгоритм сверки
+## 4. Математическая модель развития (формулы и примеры)
 
-> Подробное объяснение каждой формулы с расшифровкой параметров, текстовой записью и живыми числовыми примерами вынесено в отдельный пользовательский справочник: **[MONITORING_THEORY.md](MONITORING_THEORY.md)**.
+### 4.1. Микро-модель: кривая обучения внутри прогона (эпоха $t$)
 
-Оценка траектории ведётся на **двух уровнях**: *(5.1) внутри одного обучения* и *(5.2) между изменениями и фазами релизов*.
+#### 1. Кривая потерь — смещённый степенной закон
+$$\hat{L}(t) = L_\infty + A \cdot (t + t_0)^{-\alpha}, \qquad L_\infty \ge 0,\; A > 0,\; \alpha \in [0.25, 0.90]$$
+- $L_\infty$ — неустранимая асимптота (шум границ пикселей); $A$ — стартовый запас снижения; $t_0$ — «эффективный стартовый опыт» ($\approx 1$ с нуля, $\gg 1$ при `--init-from`).
+- В двойных лог-координатах $\log(L - L_\infty)$ от $\log(t + t_0)$ здоровое обучение выглядит как прямая с наклоном $-\alpha$.
 
-### 5.1. Микро-модель: кривая обучения внутри прогона (эпоха $t$)
-
-#### 1. Кривая потерь (смещённый степенной закон / Scaling Law)
-$$\hat{L}(t) = L_\infty + A \cdot (t + t_0)^{-\alpha}, \qquad L_\infty \ge 0,\; A > 0,\; \alpha \in [0.25, 0.9]$$
-- $L_\infty$ — неустранимая асимптота (шум данных / граничная неоднозначность пикселей);
-- $t_0$ — «эффективный стартовый опыт»: при обучении с нуля $t_0 \approx 1$, при warm-start `--init-from` $t_0 \gg 1$ (кривая сразу пологая, без обвала на 1-й эпохе);
-- В координатах $\log(L - L_\infty)$ от $\log(t + t_0)$ здоровое обучение выглядит как прямая с наклоном $-\alpha$.
-
-#### 2. Кривые роста метрик качества ($M(t) \in [0, 1]$: `mIoU_rare`, `geom_pair_f1`, `1 - CER`)
-По методологии байесовской экстраполяции кривых обучения (**Domhan et al., IJCAI 2015**) вместо одной жёсткой формулы используется **ансамбль из 3 монотонных насыщающихся кривых**:
-
+#### 2. Кривые роста метрик качества ($M(t) \in [0, 1]$ — ансамбль Domhan et al., IJCAI 2015)
 1. **Перевёрнутый степенной закон (Inverse Power-Law):**
    $$\hat{M}_{\text{pow}}(t) = M_{\max} - (M_{\max} - M_0)\left(1 + \frac{t}{\tau}\right)^{-\beta}$$
-2. **Кривая Вейбулла (Weibull — хорошо описывает S-образный старт от `warmup + EMA` при $\gamma > 1$):**
+2. **Кривая Вейбулла (Weibull — при $\gamma > 1$ описывает S-образный старт от `warmup + EMA`):**
    $$\hat{M}_{\text{weib}}(t) = M_{\max} - (M_{\max} - M_0)\exp\!\left(-\left(\frac{t}{\tau}\right)^{\gamma}\right)$$
 3. **Кривая Хилла / Morgan-Mercer-Flodin (MMF):**
    $$\hat{M}_{\text{mmf}}(t) = \frac{M_0 K^\kappa + M_{\max} t^\kappa}{K^\kappa + t^\kappa}$$
 
-Здесь $M_0$ — стартовый уровень, $M_{\max} \in (M_0, 1]$ — асимптотический потолок архитектуры на данном датасете, $\tau$ (или $K$) — характерное время прогресса.
+> **Числовой пример (Weibull для `v7.0`, 40 эпох):** при $M_0 = 0.25$, $M_{\max} = 0.85$, $\tau = 10$, $\gamma = 1.15$:
+> $t=5 \Rightarrow \mathbf{0.467}$; $t=10 \Rightarrow \mathbf{0.629}$ (`63.2%` пути к потолку); $t=20 \Rightarrow \mathbf{0.785}$; $t=40 \Rightarrow \mathbf{0.846}$. Если на 10-й эпохе факт `0.41` вместо `0.63`, проблема видна задолго до конца прогона.
 
 #### 3. Поправка на `--init-from` при подключении новой головы (`v7.0 → v7.5`, `v7.5b → v7.8`)
-На первых 2–4 эпохах после добавления неинициализированной головы градиенты новой задачи часто дают временную просадку базовых метрик с последующим восстановлением:
 $$\hat{M}_{\text{transfer}}(t) = \hat{M}(t) - \Delta_{\text{dip}} \cdot \frac{t}{\tau_d}\exp\!\left(1 - \frac{t}{\tau_d}\right), \qquad \Delta_{\text{dip}} \ge 0,\; \tau_d \in [1, 4]$$
-Учёт этой поправки (для `anchor`-метрик в transfer-запусках) предотвращает ложные красные алерты в начале фазы.
+Учитывает временную просадку базовых метрик в первые 2–4 эпохи из-за шумных градиентов новой головы (пик ровно в $t = \tau_d$, затем быстрое затухание) и предотвращает ложные красные алерты.
 
 #### 4. Трёхстадийный алгоритм онлайн-прогноза (Empirical Bayes / MAP Ensemble)
-1. **Стадия прогрева (`WARMUP`, $t \le t_{\text{warm}}$, где $t_{\text{warm}} = \max(5, \text{warmup\_epochs} + 3)$):**
-   Собственных точек слишком мало для устойчивого нелинейного фита. Ожидаемое значение $\hat{M}_{\text{plan}}(t)$ и ширина коридора $\sigma(t)$ берутся из **априорного паспорта фазы** (`configs/monitoring/expected_trajectories.yaml`), а статус светофора принудительно равен **`WARMUP` («недостаточно данных»)** без выдачи вердикта на остановку.
-   > **Особый случай короткой фазы `v8.0` (10 эпох, `warmup_epochs = 1`):** порог 40% прогресса ($0.4 \times 10$) наступает на **4-й эпохе**, тогда как $t_{\text{warm}} = \max(5, 1 + 3) = 5$, поэтому адаптивный прогноз становится доступен только с **6-й эпохи**. На эпохах `1..5` отображается `WARMUP` («недостаточно данных»).
-2. **Стадия адаптивного прогноза ($t > t_{\text{warm}}$):**
-   Для каждой из 3 моделей $m \in \{\text{pow}, \text{weib}, \text{mmf}\}$ решается ограниченная задача нелинейных наименьших квадратов с MAP-регуляризацией к априору (`scipy.optimize.least_squares`):
-   $$\min_{\theta_m} \sum_{i=1}^{t} w_i \big(M_{\text{fact}}(i) - \hat{M}_m(i; \theta_m)\big)^2 + \lambda_{\text{prior}} \left(\frac{M_{\max} - M_{\max}^{\text{prior}}}{\sigma_{M}^{\text{prior}}}\right)^2$$
-   где веса $w_i$ слегка выше у последних эпох (экспоненциальное забывание раннего шума), а $\lambda_{\text{prior}} \propto 1/t$ плавно затухает по мере накопления фактов.
-   - Вес $p_m$ каждой модели в ансамбле пропорционален $\exp(-\text{RMSE}_m^2 / (2 s^2))$ на хвосте кривой.
-   - Итоговый прогноз на финальную эпоху $T_{\text{end}}$:
-     $$\hat{M}_{\text{ens}}(T_{\text{end}}) = \sum_m p_m \hat{M}_m(T_{\text{end}}), \qquad \sigma_{\text{ens}}^2 = \sum_m p_m \Big(\sigma_{\text{res},m}^2 + \big(\hat{M}_m(T_{\text{end}}) - \hat{M}_{\text{ens}}(T_{\text{end}})\big)^2\Big)$$
-   - *(Опциональное расширение M3):* добавить в ансамбль предобученный трансформер **LC-PFN** (Adriaensen et al., NeurIPS 2023) для мгновенной байесовской оценки хвоста кривой без MCMC.
-3. **Историческая калибровка и rolling-origin бэктестинг (`--backtest`):**
-   После завершения первых реальных прогонов (`trial`, `v7.0`) априорные параметры $(\tau, \beta, \gamma, M_{\max}^{\text{prior}})$ в `expected_trajectories.yaml` калибруются по фактическим `epochs.jsonl`, а сам прогнозатор проходит **rolling-origin бэктестинг** (`scripts/monitor_report.py --backtest`) на скрытых продолжениях завершённых запусков:
-   - для каждой фазы строится прогноз по первым **`25%`**, **`40%`** и **`60%`** истории и сравнивается с **наивным бейзлайном** (простой прогноз по последней наблюдаемой точке);
-   - отдельно фиксируются три метрики: (1) число ошибочных остановок успешных прогонов (**false-stop count/rate**), (2) фактическое **покрытие прогнозного интервала** и (3) **сэкономленные GPU-часы** на действительно неуспешных запусках;
-   - **до прохождения этой проверки** условие $P_{\text{gate}} < 0.10$ работает строго в рекомендательном режиме **`YELLOW_CHECK_GATE`** (запрос на проверку инженером), а не как автоматическая остановка.
+1. **Прогрев (`WARMUP`, $t \le t_{\text{warm}} = \max(5, \text{warmup\_epochs} + 3)$):** используется априорная кривая из `expected_trajectories.yaml`, статус принудительно `WARMUP` («недостаточно данных») без вердикта early stop. В короткой 10-эпоховой `v8.0` (`warmup = 1`) порог 40% наступает на 4-й эпохе, но адаптивный прогноз открывается только с **6-й эпохи**.
+2. **Адаптивный прогноз ($t > t_{\text{warm}}$):** каждая из 3 моделей $m \in \{\text{pow}, \text{weib}, \text{mmf}\}$ фитится с MAP-регуляризацией ($\lambda_{\text{prior}} \propto 1/t$, `scipy.optimize.least_squares`):
+   $$\min_{\theta_m} \sum_{i=1}^{t} w_i \big(M_{\text{fact}}(i) - \hat{M}_m(i; \theta_m)\big)^2 + \lambda_{\text{prior}}(t) \left(\frac{M_{\max} - M_{\max}^{\text{prior}}}{\sigma_{M}^{\text{prior}}}\right)^2$$
+   Веса $p_m \propto \exp(-\text{RMSE}_m^2 / (2 s^2))$; итоговый прогноз и полная дисперсия (шум факта + расхождение моделей между собой):
+   $$\hat{M}_{\text{ens}}(T_{\text{end}}) = \sum_m p_m \hat{M}_m(T_{\text{end}}), \qquad \sigma_{\text{ens}}^2 = \sum_m p_m \Big(\sigma_{\text{res},m}^2 + \big(\hat{M}_m(T_{\text{end}}) - \hat{M}_{\text{ens}}(T_{\text{end}})\big)^2\Big)$$
+3. **Калибровка и rolling-origin бэктестинг (`--backtest`):** на скрытых продолжениях завершённых запусков строятся прогнозы по первым **`25%`**, **`40%`** и **`60%`** истории в сравнении с наивным бейзлайном (последняя точка); измеряются **false-stop rate**, **покрытие 95%-интервала** и **сэкономленные GPU-часы**. До прохождения этой проверки порог $P_{\text{gate}} < 0.10$ работает строго в рекомендательном режиме **`YELLOW_CHECK_GATE`**.
 
-#### 5. Индикаторы сверки и «светофор здоровья» прогона
-На каждой эпохе $t$ считаются 4 числа:
-- **Отклонение от траектории (Trajectory Z-score):**
-  $$z(t) = \frac{M_{\text{fact}}(t) - \hat{M}_{\text{plan}}(t)}{\sigma(t)}$$
-- **Вероятность достижения гейта фазы (`Gate Reach Probability`):**
-  $$P_{\text{gate}}(t) = 1 - \Phi\!\left(\frac{M_{\text{gate}} - \hat{M}_{\text{ens}}(T_{\text{end}})}{\sigma_{\text{ens}}}\right)$$
-- **Предельная отдача на GPU-час (ROI / Marginal Velocity):**
-  $$v(t) = \frac{\bar{M}(t) - \bar{M}(t - w)}{H_{\text{gpu}}(t) - H_{\text{gpu}}(t - w)}, \qquad w = 5 \text{ эпох}$$
-- **Обобщающий и доменный зазоры:**
-  $$G_{\text{gen}}(t) = L_{\text{val}}(t) - L_{\text{train}}(t), \qquad \text{DomainDrift}(t) = \mathbf{1}\!\left[\Delta_5 L_{\text{val}} < 0 \;\land\; \Delta_5 H_{\text{canary}} > +0.01\right]$$
+#### 5. Индикаторы сверки и «светофор здоровья»
+- **Trajectory Z-score:** $z(t) = \dfrac{M_{\text{fact}}(t) - \hat{M}_{\text{plan}}(t)}{\sigma(t)}$
+- **Gate Reach Probability:** $P_{\text{gate}}(t) = 1 - \Phi\!\left(\dfrac{M_{\text{gate}} - \hat{M}_{\text{ens}}(T_{\text{end}})}{\sigma_{\text{ens}}}\right)$  
+  *(Пример: гейт `0.78`, прогноз на 16-й эпохе `0.73 ± 0.025` $\Rightarrow (0.78 - 0.73)/0.025 = +2.0 \Rightarrow P_{\text{gate}} \approx 2.3\%$.)*
+- **ROI / Marginal Velocity:** $v(t) = \dfrac{\bar{M}(t) - \bar{M}(t - w)}{H_{\text{gpu}}(t) - H_{\text{gpu}}(t - w)},\; w = 5$ эпох
+- **Обобщение, доменный дрейф и EMA:** $G_{\text{gen}}(t) = L_{\text{val}}(t) - L_{\text{train}}(t)$, $\text{DomainDrift}(t) = \mathbf{1}[\Delta_5 L_{\text{val}} < 0 \land \Delta_5 H_{\text{canary}} > +0.01]$, $\delta_{\text{EMA}} = \|\theta_{\text{ema}} - \theta_{\text{raw}}\|_2 / (\|\theta_{\text{ema}}\|_2 + 10^{-12})$.
 
-| Статус | Условие срабатывания | Интерпретация и действие |
+| Статус | Условие | Действие |
 |---|---|---|
-| `WARMUP` | $t \le t_{\text{warm}}$ (`max(5, warmup_epochs + 3)`) *(в `v8.0` из 10 эпох — эпохи `1..5`)* | **«Недостаточно данных»** для адаптивного прогноза; отображается априорный коридор без вердикта early stop |
+| `WARMUP` | $t \le t_{\text{warm}}$ (`max(5, warmup + 3)`) | «Недостаточно данных»; только априорный коридор, без early stop |
 | `GREEN` | $t > t_{\text{warm}}$, $\|z(t)\| \le 1.5$ и $P_{\text{gate}} \ge 0.50$ | Модель идёт в коридоре плана |
-| `BLUE_CHECK_LEAK` | $z(t) > +2.0$ устойчиво $\ge 3$ эпох | Отличный прорыв — **обязательно проверить** отсутствие утечки `train/val` или бага в таргетах |
-| `YELLOW_DIAGNOSTIC` | Рост `val_loss > +25%` за 2 эпохи **или** высокий `ctc_blank_ratio` *(без padding)*, **подтверждённый** `ctc_empty_pred_ratio` / ростом `oracle_cer` / сжатием длин строк *(не срабатывает на валидных 1-символьных словах)* | **Диагностическое предупреждение** (не авария) — проверить графики и диагностическую матрицу (§4.2) перед принятием решения |
-| `YELLOW_CHECK_GATE` | $P_{\text{gate}} < 0.10$ при $t \ge 0.4\,T_{\text{end}}$ и $t > t_{\text{warm}}$ *(advisory-режим до валидации бэктестингом `25%/40%/60%`)* | **Запрос на проверку:** по прогнозу шанс достичь гейта низок; проверить траекторию вручную, не убивать запуск автоматически |
-| `YELLOW_PLATEAU` | $v(t) < v_{\min}$ два окна подряд при $t > 0.5\,T_{\text{end}}$ | Выход на полку; дальнейшие эпохи не окупают GPU-часы — можно останавливать и экспортировать `best.pt` |
-| `YELLOW_DOMAIN_DRIFT` | `DomainDrift(t) == 1` два раза подряд | Переобучение под рендер Verovio; проверить визуалы `canary/`, усилить аугментации |
-| `RED_UNDERPERFORM` | $z(t) < -1.5$ три эпохи подряд (при $t > t_{\text{warm}}$) *(или $P_{\text{gate}} < 0.10$ после валидации бэктестингом в строгом режиме)* | Кандидат на **early stop** — остановить прогон, разобрать диагностическую матрицу (§4.2) |
-| `RED_DIVERGENCE` | **Авария / сбой:** `NaN/Inf` в лоссе или весах, либо повторяющиеся пропуски шагов из-за `NaN/Inf` (repeated NaN abort) | Повреждённое обновление не применяется (`global_step`/EMA не сдвигаются), последний исправный чекпоинт (`last.pt`/`best.pt`) **не перезаписывается**; немедленный останов с диагностикой |
+| `BLUE_CHECK_LEAK` | $z(t) > +2.0$ устойчиво $\ge 3$ эпох | Проверить отсутствие утечки `train/val` или бага в таргетах |
+| `YELLOW_DIAGNOSTIC` | Рост `val_loss > +25%` за 2 эпохи **или** подтверждённый коллапс CTC | Диагностическое предупреждение (не авария) — проверить §3.2 |
+| `YELLOW_CHECK_GATE` | $P_{\text{gate}} < 0.10$ при $t \ge 0.4\,T_{\text{end}}$ и $t > t_{\text{warm}}$ *(advisory)* | Запрос на ручную проверку траектории без автоостановки |
+| `YELLOW_PLATEAU` | $v(t) < v_{\min}$ два окна подряд при $t > 0.5\,T_{\text{end}}$ | Выход на полку — можно останавливать и экспортировать `best.pt` |
+| `YELLOW_DOMAIN_DRIFT` | `DomainDrift(t) == 1` два раза подряд | Переобучение под Verovio — проверить `canary/` и аугментации |
+| `RED_UNDERPERFORM` | $z(t) < -1.5$ три эпохи подряд (или $P_{\text{gate}} < 0.10$ в `strict`-режиме) | Кандидат на early stop, разбор по §3.2 |
+| `RED_DIVERGENCE` | `NaN`/`Inf` в лоссе/весах или repeated NaN abort | Авария: шаг не применяется (`global_step`/EMA не сдвигаются), чекпоинт защищён, останов с диагностикой |
 
 ---
 
-### 5.2. Макро-модель: развитие между изменениями и фазами (`v6 → v8.0`)
+### 4.2. Макро-модель: развитие между изменениями и фазами (`v6 → v8.0`)
 
-На масштабе версий линейное сравнение $\Delta M$ искажает масштаб прогресса (переход `0.50 → 0.60` и `0.90 → 0.92` снимают одинаковую относительную долю остаточной ошибки — 20%, хотя реальная стоимость этих шагов может отличаться на порядок).
+#### 1. Бюджет сокращения остаточной ошибки (`ERR`) и аддитивная логит-шкала
+Для остаточной ошибки $E = 1 - M$ (для OCR $E = \text{CER}$):
+$$E_k^{\text{plan}} = E_{\text{floor}} + (E_0 - E_{\text{floor}}) \prod_{i=1}^{k} \big(1 - r_i^{\text{plan}}\big), \qquad r_i^{\text{fact}} = \frac{E_{k-1} - E_k}{E_{k-1} - E_{\text{floor}}}$$
+Эквивалентная аддитивная форма для графика Waterfall:
+$$\text{logit}(M) = \ln\frac{M}{1 - M}, \qquad \text{logit}(M_k) = \text{logit}(M_0) + \sum_{i=1}^{k} \Delta_i + \varepsilon_k, \qquad M_k = \frac{1}{1 + e^{-\text{logit}(M_k)}}$$
 
-#### 1. Бюджет сокращения остаточной ошибки (Error-Reduction Model)
-Для любой метрики качества $M \in [0, 1]$ вводится остаточная ошибка $E = 1 - M$ (для OCR напрямую $E = \text{CER}$):
-$$E_k^{\text{plan}} = E_{\text{floor}} + (E_0 - E_{\text{floor}}) \prod_{i=1}^{k} \big(1 - r_i^{\text{plan}}\big)$$
-Фактический коэффициент полезного действия $i$-го изменения (новой архитектуры, окна Ханна, Multi-Label, Head 2, реальных сканов):
-$$r_i^{\text{fact}} = \frac{E_{k-1} - E_k}{E_{k-1} - E_{\text{floor}}}$$
-Эквивалентная аддитивная форма в логит-шкале (удобна для суммирования вкладов правок на графике «водопад» / Waterfall):
-$$\text{logit}(M_k) = \ln\frac{M_k}{1 - M_k} = \text{logit}(M_0) + \sum_{i=1}^{k} \Delta_i^{\text{plan}} + \varepsilon_k$$
+> **Числовой пример (`E_floor = 0.05`, старт `M_0 = 0.65 ⇒ E_0 = 0.35`, запас `0.30`):**
+> 1) `v7.0` ($r_1 = 0.30$) $\Rightarrow E_1 = 0.260, M_1 = \mathbf{0.740}$ (`+0.090`);
+> 2) `v7.5` ($r_2 = 0.25$) $\Rightarrow E_2 = 0.2075, M_2 = \mathbf{0.793}$ (`+0.053`);
+> 3) `v8.0` ($r_3 = 0.20$) $\Rightarrow E_3 = 0.176, M_3 = \mathbf{0.824}$ (`+0.031`).
+>
+> **Ограничение `ERR`:** одинаковая относительная доля снятой ошибки не означает равную трудоёмкость (`0.50 → 0.60` и `0.90 → 0.92` различаются кратно по инженерным и GPU-часам).
 
-Если по итогам эксперимента $r_i^{\text{fact}} \ll r_i^{\text{plan}}$ (например, сняли `4%` ошибки вместо плановых `30%`), это прямой сигнал, что узкое место лежит в данных/таргетах или в другой компоненте, а не в изменённом блоке.
-
-> **Важное ограничение `ERR`:** одинаковая относительная доля снятой ошибки ($r_i^{\text{fact}}$) **не доказывает** одинаковую инженерную или вычислительную трудоёмкость. Убрать 20% остаточной ошибки на раннем этапе (`0.50 → 0.60`) и в «хвосте» высокого качества (`0.90 → 0.92`, где доминируют редкие перекрытия и сложные реальные сканы) часто различается кратно по человеко- и GPU-часам. `ERR` служит для нормирования масштаба ошибок, но решения о приоритетах всегда принимаются с учётом цены реализации.
-
-#### 2. Матрица масштабирования 2×2 и закон «Размер сети ($N$) vs Объём данных ($D$)»
-Полная формула закона масштабирования имеет **5 свободных параметров** ($E_\infty, A, \alpha_N, B, \alpha_D$):
+#### 2. Матрица масштабирования `2×2` и закон $E(N, D)$
 $$E(N, D) \approx E_\infty + \frac{A}{N^{\alpha_N}} + \frac{B}{D^{\alpha_D}}$$
-Поэтому 3–4 измерений **недостаточно** для однозначной идентификации параметров (высокий риск переподгонки). Применяется двухступенчатый протокол (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 9):
-1. **Базовый этап — факториальная матрица `2×2` (4 сравнения с одинаковым бюджетом и повторными запусками):** `2 размера сети (v7-Base ~16M, v7-Large ~41M) × 2 объёма данных (D_low, D_high — например, 1k vs 8k партитур PDMX)`. На этом этапе **не фитятся 5 параметров** — вместо этого напрямую выводятся **наблюдаемые разности**:
-   - $\Delta_N(D) = E(\text{Large}, D) - E(\text{Base}, D)$ (эффект увеличения ёмкости сети при фиксированных данных);
-   - $\Delta_D(N) = E(N, D_{\text{high}}) - E(N, D_{\text{low}})$ (эффект расширения данных при фиксированной сети);
-   - разброс по повторным запускам (seeds) и взаимодействие $\Delta_{\text{int}} = \Delta_N(D_{\text{high}}) - \Delta_N(D_{\text{low}})$.
-2. **Полный 5-параметрический фит $E(N, D)$:** включается в `monitor_report.py` **только при наличии $\ge 6$ различных точек** $(N_i, D_i)$ с вариацией по обеим осям; тогда оцениваются предельные лог-чувствительности $\partial E / \partial \ln N$ против $\partial E / \partial \ln D$.
+Поскольку в формуле **5 свободных параметров**, применяется двухступенчатый протокол:
+1. **Сначала — факториальная матрица `2×2`:** `2` размера сети (`Base ~16M`, `Large ~41M`) × `2` объёма данных (`D_low`, `D_high`) с одинаковым бюджетом; считаются прямые наблюдаемые разности $\Delta_N(D)$ и $\Delta_D(N)$ (если $|\Delta_D| \gg |\Delta_N|$ — упёрлись в данные; если наоборот — в ёмкость сети).
+2. **Полный 5-параметрический фит $E(N, D)$:** включается в `monitor_report.py` **только при $\ge 6$ различных клетках $(N, D)$** с вариацией по обеим осям.
 
-#### 3. Пятиосевой индекс зрелости (Readiness Radar)
-Чтобы отслеживать общий вектор развития проекта независимо от смены частных формул внутри фаз, каждый релиз получает вектор из 5 нормированных координат (оси 1–4 — **Model-level ONNX / PyTorch validation** на замороженных шардах; ось 5 — **End-to-End Go MusicXML assembly** с provenance-метаданными из `registry/<run_id>.json`):
+#### 3. Пятиосевой индекс зрелости (`Readiness Radar`)
 $$s_j = \text{clip}\!\left(\frac{M_j - M_j^{\text{base}}}{M_j^{\text{target}} - M_j^{\text{base}}},\ 0.0,\ 1.2\right), \qquad R_{\text{total}} = \sum_{j=1}^{5} w_j s_j$$
 
-| # | Ось зрелости | Уровень оценки и основная метрика $M_j$ | Вес $w_j$ | Бейзлайн $M_j^{\text{base}}$ (`v6`) | Целевой порог $M_j^{\text{target}}$ (`v8.0`) |
+| # | Ось зрелости | Уровень и метрика $M_j$ | Вес $w_j$ | Бейзлайн `v6` | Цель `v8.0` |
 |---|---|---|---:|---|---|
-| 1 | **Базовый OMR (`v6-core`)** | *Model-level:* `mIoU_v6_core5` (проекция `V7_TO_V6_FOLD`) | `0.25` | замер `v6` на `val` | `v6 + 0.12` (ориентир `≥ 0.85`) |
-| 2 | **Перекрытия и новые классы** | *Model-level:* `0.5·mIoU_v7_extra8 + 0.5·overlap_pixel_f1` | `0.20` | `0.00` (отсутствуют в `v6`) | `≥ 0.78` |
-| 3 | **Геометрия лиг/штилей (Head 2)** | *Model-level:* `0.6·geom_pair_f1 + 0.4·geom_stem_miou` | `0.20` | `0.00` (эвристика `curves.go`) | `≥ 0.82` (`offset_mae ≤ 2.0 px`) |
-| 4 | **Встроенный OCR (Head 3)** | *Model-level:* `1 − pred_box_cer` (с гейтом `diacritic_acc ≥ 0.99`) | `0.15` | замер внешнего Tesseract | `≥ 0.98` (`CER < 2%`, `0` потерь `ё`) |
-| 5 | **Реальные сканы и Go E2E** | *Go MusicXML E2E:* сырой `sosna_score` + разбор `P1–P3`/ритм/`P4` смещение, `exact_measures`, двухточечная проверка лиг (`probev36`, `omr-bench`) | `0.20` | `334/449` на «Сосне» (`v6`, `P1–P3` 100%, Висков `42/48` тактов) | `≥ 92%` эталона, рост `exact_measures`, `0` регрессий |
+| 1 | **Базовый OMR (`v6-core`)** | *Model-level:* `mIoU_v6_core5` (`V7_TO_V6_FOLD`) | `0.25` | `0.4425` *(замер `v6` на `val`)* | `≥ 0.85` |
+| 2 | **Перекрытия и новые классы** | *Model-level:* `0.5·mIoU_v7_extra8 + 0.5·overlap_pixel_f1` | `0.20` | `0.00` | `≥ 0.78` |
+| 3 | **Геометрия лиг/штилей (Head 2)** | *Model-level:* `0.6·geom_pair_f1 + 0.4·geom_stem_miou` | `0.20` | `0.00` | `≥ 0.82` (`MAE ≤ 2.0 px`) |
+| 4 | **Встроенный OCR (Head 3)** | *Model-level:* `1 − pred_box_cer` (`diacritic_acc ≥ 0.99`) | `0.15` | `0.85` *(внешний Tesseract)* | `≥ 0.98` (`CER < 2%`, `0` потерь `ё`) |
+| 5 | **Реальные сканы и Go E2E** | *Go E2E:* сырой `sosna_score` + `P1–P3`/ритм/`P4`, `exact_measures`, dual-notehead slur | `0.20` | `334/449` (`0.7439`, Висков `42/48`) | `≥ 0.92`, `0` регрессий |
 
-*(Точные стартовые числа $M_j^{\text{base}}$ для осей 1–4 фиксируются единым замером `dieza-unet-v6.onnx` на замороженном `val`-наборе до старта Фазы 1; каждый Go E2E замер оси 5 сопровождается `weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`.)*
-
----
-
-### 5.3. Шаблон априорного паспорта траекторий (`configs/monitoring/expected_trajectories.yaml`)
-
-Пример структуры, которую читает `scripts/monitor_report.py` для расчёта коридора нормы (числа ниже — стартовые инженерные ориентиры до калибровки на первом реальном прогоне `v7.0`):
-
-```yaml
-schema_version: 1
-calibrated_from_runs: []  # заполняется после первых реальных прогонов
-
-phases:
-  v7.0:
-    target_metric: miou_v6_core5
-    total_epochs: 40
-    warmup_epochs: 3
-    gate_min: 0.78                 # минимум для Go/No-Go (уточнить по замеру v6 на val)
-    error_reduction_plan: 0.30     # ожидание снятия ~30% остаточной ошибки относительно v6
-    prior_curve:
-      family: weibull
-      m0: 0.25
-      m_max: 0.85
-      m_max_prior_std: 0.06
-      tau: 10.0                    # ~63% пути к потолку к 10-й эпохе
-      gamma: 1.15
-    plateau_min_delta_per_5ep: 0.002
-
-  v7.5a:
-    target_metric: miou_rare
-    total_epochs: 50
-    warmup_epochs: 3
-    gate_min: 0.74
-    error_reduction_plan: 0.45     # по overlap_pixel_f1 относительно v7.0
-    prior_curve:
-      family: weibull_transfer
-      m0: 0.35
-      m_max: 0.83
-      m_max_prior_std: 0.06
-      tau: 12.0
-      gamma: 1.10
-      dip: 0.04                    # допустимая просадка anchor-метрики в начале transfer
-      tau_dip: 2.5
-
-  v7.5b:
-    target_metric: geom_pair_f1
-    total_epochs: 50
-    warmup_epochs: 3
-    gate_min: 0.78
-    error_reduction_plan: 0.55     # по ошибкам лиг/завязок
-    prior_curve:
-      family: weibull
-      m0: 0.15
-      m_max: 0.86
-      m_max_prior_std: 0.07
-      tau: 14.0
-      gamma: 1.25
-
-  v7.8:
-    target_metric: score           # 0.6 * miou_rare + 0.4 * (1 - oracle_cer)
-    total_epochs: 60
-    warmup_epochs: 4
-    gate_min: 0.86                 # при pred_box_cer < 0.02
-    error_reduction_plan: 0.65     # по OCR-ошибкам относительно Tesseract
-    prior_curve:
-      family: weibull_transfer
-      m0: 0.45
-      m_max: 0.91
-      m_max_prior_std: 0.05
-      tau: 16.0
-      gamma: 1.20
-      dip: 0.03
-      tau_dip: 3.0
-
-  v8.0:
-    target_metric: score
-    total_epochs: 10
-    warmup_epochs: 1
-    gate_min: 0.88
-    error_reduction_plan: 0.35     # сокращение domain gap на отложенных реальных сканах
-    prior_curve:
-      family: inverse_power
-      m0: 0.84
-      m_max: 0.92
-      m_max_prior_std: 0.04
-      tau: 3.5
-      beta: 0.65
-```
+*(Пример на `v7.5b` до включения OCR: `s = [0.90, 0.85, 0.80, 0.00, 0.60]` $\Rightarrow R_{\text{total}} = 0.25(0.90) + 0.20(0.85) + 0.20(0.80) + 0.15(0.00) + 0.20(0.60) = \mathbf{0.675}$.)*
 
 ---
 
-## 6. Выбор инструментов, DVC / DVCLive и хранение на Google Drive vs GCS
+### 4.3. Априорный паспорт траекторий (`configs/monitoring/expected_trajectories.yaml`)
+Хранит параметры априорных кривых (`v7.0`, `v7.5a`, `v7.5b`, `v7.8`, `v8.0`), пороги светофора и 5-осевой `Readiness Radar` (вынесен в `configs/monitoring/`, чтобы `configs/*.yaml` оставался строго каталогом пресетов обучения; ось `v6_core` откалибрована по фактическому замеру `v6` = `0.4425`). После завершения первого реального `v7.0` параметры `prior_curve` калибруются по фактическому `epochs.jsonl`.
 
-### 6.1. DVC / DVCLive с Google Drive: возможности и ограничения
+---
 
-**Да, DVC и DVCLive можно использовать с Google Drive (`dvc-gdrive`), но роли нужно разделять правильно:**
+## 5. Хранение, перенос между машинами и приватность
 
-1. **Как работает DVCLive:**
-   DVCLive пишет **только лёгкие локальные файлы** (`dvclive/metrics.json`, `dvclive/params.yaml`, `dvclive/plots/metrics/*.tsv`, `dvclive/report.html` — обычно `< 5 МБ`) и вообще не обращается к удалённому хранилищу напрямую. Эти файлы удобнее всего хранить прямо в **Git** (или в `dvc exp push` в Git-рефах): оба разработчика (`MasterErik` и `ddkolja`) получают историю экспериментов и сравнение кривых прямо через `git` и расширение DVC в редакторе — вообще без Google Drive.
-2. **Где Google Drive (`gdrive://<folder_id>`) подходит для DVC:**
-   - Ручной локальный обмен между двумя разработчиками на рабочих машинах (обычный пользовательский OAuth через браузер, квота = личный Google Drive).
-   - **Обязательная настройка:** создать собственный OAuth Client ID в своём GCP-проекте (`dvc remote modify gdrive gdrive_client_id ...`), иначе дефолтный общий клиент DVC быстро упирается в лимиты Google Drive API (`HTTP 403/429`).
-3. **Где Google Drive НЕ подходит (критические ограничения `dvc-gdrive`):**
-   - **Vertex AI и любые headless-контейнеры:** Service Account Google имеет **собственную квоту 15 ГБ** (не наследует терабайты владельца без Google Workspace Shared Drive + Domain-Wide Delegation), а пользовательский OAuth refresh token в автоматических джобах периодически протухает и требует браузерной реавторизации.
-   - **Большие шарды (`25–30k` страниц PDMX) и частые чекпоинты:** Google Drive не является object storage — DVC включает `verify=True` по умолчанию (перехеширование после скачивания), нет быстрой параллельной атомарной замены объектов, а тысячи мелких PNG-файлов упираются в API rate limits.
-
-### 6.2. Рекомендуемая раскладка хранилищ для `dieza-unet-v7+`
+### 5.1. Раскладка хранилищ
 
 | Тип артефактов | Где храним | Чем синхронизируем |
 |---|---|---|
-| Код, конфиги, `expected_trajectories.yaml`, Git-реестр **`registry/<run_id>.json`** (сводки вех, Go E2E и компактные скалярные `epoch_curve` завершённых прогонов через `--record-run` / `--register-run`), лёгкие метрики `DVCLive` | **Git (`MasterErik/dieza-unet`)** | `git` / `dvc exp` |
-| Полные шарды PDMX (`data/shards/*.tar`), чекпоинты (`last.pt`, `best.pt`), `tfevents`, `epochs.jsonl` / `steps.jsonl` / `heartbeat.json` / `alerts.jsonl`, локальные `visuals/` и `canary/` | **GCS (`gs://<bucket>/...`)** *(вне Git — `/runs/` в `.gitignore`)* | `GCSCheckpointSyncer` (в `launch.py`) + лёгкий обмен телеметрией `--push-telemetry` / `--pull-telemetry` в `monitor_report.py` (только `tb/`, `dvclive/`, `*.json`/`*.jsonl`, без `.pt` и `canary/`) |
-| Пробные шарды (`600` стр.), готовые релизные `.onnx`, сводные HTML-отчёты (`report.html`) для быстрого просмотра вдвоём | **Google Drive (`dieza-unet-v7`)** | Общая папка Drive (поддерживается и напрямую как локальный каталог в `--push-telemetry` / `--pull-telemetry`) |
+| Код, конфиги, `expected_trajectories.yaml`, Git-реестр **`registry/<run_id>.json`** (`training_run` + `epoch_curve`, `onnx_baseline`, `go_eval`), опц. лёгкие метрики `DVCLive` | **Git (`MasterErik/dieza-unet`)** | `git` / `dvc exp` |
+| Полные шарды PDMX (`data/shards/*.tar`), чекпоинты (`last.pt`, `best.pt`), `tb/`, `epochs.jsonl` / `steps.jsonl` / `heartbeat.json` / `alerts.jsonl` | **GCS (`gs://<bucket>/...`)** *(вне Git — `/runs/` в `.gitignore`)* | `GCSCheckpointSyncer` (`launch.py`) + `--push-telemetry` / `--pull-telemetry` в `monitor_report.py` |
+| Пробные шарды (`600` стр.), готовые `.onnx`, HTML-отчёты и локальный обмен телеметрией между рабочими машинами | **Google Drive (`dieza-unet-v7`)** | Общая папка Google Drive for Desktop (передаётся как обычный путь вместо `gs://...` в `--push/--pull-telemetry`; для headless Vertex AI Drive не подходит из-за квоты Service Account 15 ГБ и OAuth) |
 
-> **Почему `registry/<run_id>.json`, а не `runs/registry.jsonl` (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 10):** правило `/runs/` в `.gitignore` исключало `runs/registry.jsonl` из Git, а единый append-only файл вызывал бы merge-конфликты при параллельных запусках двух разработчиков (`MasterErik` и `ddkolja`). Per-run файлы в каталоге `registry/` отслеживаются в Git, не конфликтуют между собой и автоматически собираются в общую таблицу скриптом `scripts/monitor_report.py` (`--registry registry` по умолчанию; legacy `.jsonl` по-прежнему поддерживается при явном указании пути к `.jsonl`-файлу через `--registry`). Тяжёлая телеметрия (`steps.jsonl`, `epochs.jsonl` с `raw_stats`, `tb/`), чекпоинты и изображения остаются за пределами Git.
+### 5.2. Перенос эволюции и лёгкой телеметрии между машинами
+1. **Git-реестр (`registry/<run_id>.json` — работает на любой машине сразу после `git pull` без `runs/`):**
+   ```bash
+   # Автоматически при завершении обучения:
+   python scripts/train_local.py --config configs/v7_0_base_dropin.yaml --change-tag v7-0-base --register-run --export
+   # Или вручную для готового прогона:
+   python scripts/monitor_report.py --record-run runs/<run_id> --registry registry --no-html
+   # На новой машине:
+   python scripts/monitor_report.py --runs-dir runs --registry registry --backtest --out runs/report.html
+   ```
+2. **Двусторонняя синхронизация лёгкой телеметрии (`sync_telemetry_to_remote` / `sync_telemetry_from_remote` в [`src/dieza_unet_v7/launch.py`](../src/dieza_unet_v7/launch.py)):**
+   ```bash
+   # Отправить с обучающей машины (GCS или локальная папка Google Drive):
+   python scripts/monitor_report.py --runs-dir runs --push-telemetry gs://<bucket>/runs --no-html
+   # Подтянуть на новой машине для TensorBoard и анализа raw_stats:
+   python scripts/monitor_report.py --runs-dir runs --pull-telemetry gs://<bucket>/runs --no-html
+   tensorboard --logdir runs
+   ```
+   - **Строгий allowlist (`is_lightweight_telemetry_relpath`):** переносятся **только** `run_manifest.json`, `heartbeat.json`, `epochs.jsonl`, `history.jsonl`, `steps.jsonl`, `alerts.jsonl`, `launch_info.json`, `tb/**` (`tfevents`) и `dvclive/**`.
+   - **Жёсткий denylist:** `*.pt`, `*.pth`, `*.ckpt`, `*.onnx`, `*.safetensors`, `*.tar*`, `*.zip`, `*.upload_stage.*`, `visuals/**` и защищённые сканы `canary/**` **никогда не переносятся**.
 
-#### 6.2.1. Перенос эволюции модели и лёгкой телеметрии между машинами
-
-Чтобы при поднятии проекта на новой машине сохранялась полная картина эволюции модели (`v6 → v8.0`), работают два дополняющих механизма:
-
-1. **Автоматическое восстановление из Git (`registry/<run_id>.json`, работает сразу после `git pull`):**
-   - Запись при завершении обучения (`--register-run` в `scripts/train.py` и `scripts/train_local.py`) или вручную для готового прогона:
-     ```bash
-     python scripts/monitor_report.py --record-run runs/<run_id> --registry registry --no-html
-     ```
-   - На новой машине (даже при пустой папке `runs/`) `scripts/monitor_report.py --runs-dir runs --registry registry --backtest --out runs/report.html` восстанавливает из `registry/<run_id>.json` графики потерь и траекторий, MAP-прогнозы, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой Readiness Radar.
-2. **Лёгкая синхронизация телеметрии (`sync_telemetry_to_remote` / `sync_telemetry_from_remote` в [`src/dieza_unet_v7/launch.py`](../src/dieza_unet_v7/launch.py)):**
-   - Работает одинаково с `gs://<bucket>/runs` и с локальным/общим каталогом (Google Drive / NAS / зеркало):
-     ```bash
-     # Отправить лёгкую телеметрию с обучающей машины:
-     python scripts/monitor_report.py --runs-dir runs --push-telemetry gs://<bucket>/runs --no-html
-     # Подтянуть на новой машине для TensorBoard и детального анализа raw_stats:
-     python scripts/monitor_report.py --runs-dir runs --pull-telemetry gs://<bucket>/runs --no-html
-     tensorboard --logdir runs
-     ```
-   - **Строгий allowlist (`is_lightweight_telemetry_relpath`):** переносятся **только** `run_manifest.json`, `heartbeat.json`, `epochs.jsonl`, `history.jsonl`, `steps.jsonl`, `alerts.jsonl`, `launch_info.json`, `tb/**` (TensorBoard `tfevents`) и `dvclive/**`.
-   - **Жёсткий denylist:** чекпоинты (`*.pt`, `*.pth`, `*.ckpt`), веса (`*.onnx`, `*.safetensors`), архивы (`*.tar*`, `*.zip`), временные `.upload_stage.*`, `visuals/**` и защищённые сканы `canary/**` **никогда не синхронизируются** этой командой.
-
-### 6.3. Сравнение трекеров (Слой 2) и правило приватности
-
-- **Базовый выбор (включён по умолчанию):** **`TensorBoardSink`** (`torch.utils.tensorboard.SummaryWriter` → `runs/<run>/tb/`) + **`scripts/monitor_report.py` (`report.html`)**. Работает оффлайн на Windows/Linux, нативно открывается в **Vertex AI TensorBoard**, не требует серверов и не нарушает приватность.
-- **Опционально для Git-версионирования экспериментов:** **`DVCLiveSink`** (`dvclive/` в Git + `dvc-gs` для тяжёлых артефактов).
-- **Опционально для живого совместного веб-UI:** **`Aim`** (self-hosted, быстрый поиск по тегам и просмотр PNG) или **`W&B` / `ClearML`**.
-  > **Жёсткое правило приватности:** во внешние облачные SaaS (`W&B`, публичный ClearML и т. п.), а также в `AlertSink`, `DVCLiveSink`, `heartbeat.json` и `registry/<run_id>.json` разрешено передавать/записывать **только скалярные метрики и не защищённые авторским правом метаданные** (и визуализации синтетических страниц PDMX CC0 только там, где это явно разрешено). Защищённые авторским правом сканы, пиксельные буферы и локальные пути из `--holdout-scans-dir` и `tests/fixtures/` остаются **строго локально** (в локальном `canary/` и локальном `report.html`).
+### 5.3. Базовые трекеры и правило приватности
+- **По умолчанию:** `TensorBoardSink` (`runs/<run>/tb/`, оффлайн + Vertex AI TensorBoard) и `scripts/monitor_report.py` (`report.html`). Опционально — `DVCLiveSink` (`--dvclive`, пакет `.[monitoring-full]`).
+- **Жёсткое правило приватности:** в `AlertSink`, `DVCLiveSink`, `heartbeat.json`, `registry/<run_id>.json` и любые внешние трекеры передаются **строго скалярные метрики и не защищённые метаданные**. Защищённые авторским правом сканы, пиксельные буферы и локальные пути из `--holdout-scans-dir` и `tests/fixtures/` остаются **строго локально**.
 
 ---
 
-## 7. Дорожная карта внедрения (3 инкремента) и критерии готовности M1
+## 6. Статус внедрения и критерии готовности (M1–M3)
 
-План доработан по итогам независимого ревью **[MONITORING_REVIEW.md](MONITORING_REVIEW.md)**: аварийная сигнализация, `heartbeat.json`, видимость состояния синхронизации и внешний watchdog перенесены в **базовый слой надёжности M1** (до первого длительного запуска обучения).
+Все 10 инженерных замечаний независимого ревью интегрированы в код и покрыты регрессионными тестами ([test_monitoring_review_fixes.py](../tests/test_monitoring_review_fixes.py), [test_forecast_and_report.py](../tests/test_forecast_and_report.py), [test_cross_machine_monitoring.py](../tests/test_cross_machine_monitoring.py)):
 
-1. **Этап M1 — Канонический лог, восстановление и аварийная надёжность (baseline до первого длительного запуска `v7.0`):**
-   - Модульный интерфейс [`src/dieza_unet_v7/training/monitoring.py`](../src/dieza_unet_v7/training/monitoring.py): `MetricsLogger`, `TensorBoardSink`, `JsonlSink`, **`AlertSink`** (`--alert-webhook`, `--no-alerts`, локальный `alerts.jsonl` + асинхронный синк в GCS; строго скалярная санитизация; **сбой отправки уведомления никогда не останавливает обучение**).
-   - **Живой пульс `heartbeat.json` и внешний watchdog (`scripts/monitor_report.py --check-watchdog`):** процесс обучения атомарно обновляет `heartbeat.json` (`operation`, `last_progress_utc`, `attempt_id`, `epochs_completed`/`epochs_planned`, `last_synced_ckpt_step`, `sync_healthy`, `sync_error_count`). Зависание и гибель процесса (OOM, SIGKILL, вытеснение Spot VM — когда сам процесс уже не может отправить уведомление) обнаруживаются **внешним наблюдателем**, который по полю `operation` отличает медленную валидацию от реального прекращения работы.
-   - В [`metrics.py`](../src/dieza_unet_v7/training/metrics.py): накопление целочисленных сырых `tp/fp/fn` по классам, проекция `V7_TO_V6_FOLD` (`mIoU_v6_core5`, `mIoU_v6_all23`), `overlap_pixel_f1`, `GeometryAccumulator` — **корпусное micro-суммирование счётчиков** без усреднения батчевых `F1` (плюс поддержка per-score macro по `score_id`).
-   - В [`trainer.py`](../src/dieza_unet_v7/training/trainer.py) и [`scripts/train.py`](../scripts/train.py): строгие счётчики `run_id`, `attempt_id`, `timestamp_utc`, `microbatch_step`, `global_step` (инкремент только на применённых шагах оптимизатора; без сдвига `global_step`/EMA и без перезаписи последнего исправного чекпоинта при `NaN`/`Inf`), `epochs_planned` vs `epochs_completed` (при досрочном выходе возвращается фактическое число завершённых эпох), `last_synced_ckpt_step`.
-   - В [`launch.py`](../src/dieza_unet_v7/launch.py) и [`scripts/vertex_entry.py`](../scripts/vertex_entry.py): `run_manifest.json`, `heartbeat.json`, `epochs.jsonl`, `steps.jsonl`, `alerts.jsonl` и `tb/` включены в асинхронную синхронизацию `GCSCheckpointSyncer` и восстановление при рестарте Spot VM; ошибки синхронизации видны в `heartbeat.json` и алерте до потери машины.
+1. **Этап M1 — Канонический лог, восстановление и аварийная надёжность (`[x]` закрыт):**
+   - [x] **Возобновление сборки PDMX (`prepare_pdmx.py`) и обучения без потерь/дублей:** партитуры завершаются в `completed_scores.jsonl` только после записи всех их страниц в закрытый архив (проверено прерыванием сразу после первого архива и между записью архива и обновлением журнала, а также живым `--resume` `attempt_id=1→2→3`).
+   - [x] **Строгие счётчики:** `epochs_completed` vs `epochs_planned`, `run_id`, `attempt_id`, `microbatch_step`, `global_step` не инкрементируется на пропущенных `NaN`/`Inf` шагах, последний исправный `last.pt`/`best.pt` защищён от перезаписи.
+   - [x] **Устойчивость метрик к батчам:** корпусное `micro`-суммирование `TP/FP/FN` (плюс поддержка per-score `macro` по `score_id`); перестановка страниц и смена `batch_size` не меняют результат.
+   - [x] **Аварийная наблюдаемость до потери машины:** атомарный `heartbeat.json`, `last_synced_ckpt_step`, `AlertSink` (`alerts.jsonl` + webhook, сбой доставки не останавливает обучение), внешний `--check-watchdog` (проверен вживую в состоянии `train` + `TensorBoardSink` с зеркальной синхронизацией).
 
-   **Чеклист критериев готовности M1 (по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md)):**
-   - [x] Возобновление сборки PDMX (`prepare_pdmx.py`) и обучения после сбоя не теряет и не дублирует страницы (проверено unit-тестами прерывания/resume в `tests/test_monitoring_review_fixes.py` и живым `--resume` `attempt_id=1→2→3` на PDMX-шарде).
-   - [x] Счётчики эпох и шагов отражают фактически завершённую работу (`epochs_completed` vs `epochs_planned`, `attempt_id`, `global_step` не инкрементируется при пропуске NaN/Inf шагов, последний исправный чекпоинт защищён от перезаписи — проверено в `tests/test_monitoring_review_fixes.py` и на живом прогоне).
-   - [x] Метрики устойчивы к перестановке страниц и изменению `batch_size` (корпусное суммирование `TP/FP/FN` вместо усреднения батчевых `F1` — проверено в `tests/test_monitoring_review_fixes.py`).
-   - [x] Сбой синхронизации и зависание/гибель процесса видны до потери машины (`heartbeat.json`, `last_synced_ckpt_step`, `AlertSink`, внешний `--check-watchdog`, сбой доставки алерта не останавливает обучение; дополнительно проверен живой `--check-watchdog` в состоянии `train` + `TensorBoardSink` `tfevents` с зеркальной синхронизацией).
+2. **Этап M2 — Прогноз, бэктестинг, отчёт и перенос между машинами (`[x]` реализован):**
+   - `configs/monitoring/expected_trajectories.yaml` (ось `v6_core` откалибрована на `0.4425`), `--eval-onnx-baseline` → `registry/<run_id>.json`.
+   - Ретроспективный пересчёт (`--recompute-rare-classes`), `WARMUP` / `YELLOW_DIAGNOSTIC` / `YELLOW_CHECK_GATE`, rolling-origin `--backtest` (`25%/40%/60%`), факториальная матрица `2×2` (`E(N, D)` только при `>= 6` клетках), 5-осевой `Readiness Radar`, `report.html` (`--open-in-pane`).
+   - Кросс-машинный перенос (`bcc902d`): `--record-run` / `--register-run` (`epoch_curve` в `registry/<run_id>.json` с авто-восстановлением без `runs/`) + `--push-telemetry` / `--pull-telemetry` для `tb/` и `*.jsonl`.
 
-2. **Этап M2 — Математический прогноз, бэктестинг, аналитический отчёт и перенос между машинами (`v7.0` / `v7.5`):**
-   - Канонический паспорт траекторий, порогов светофора и 5-осевого радара [`configs/monitoring/expected_trajectories.yaml`](../configs/monitoring/expected_trajectories.yaml) (вынесен в `configs/monitoring/`, чтобы `configs/*.yaml` оставался строго каталогом пресетов обучения; ось `v6_core` откалибрована по фактическому замеру `v6` на замороженном `val`-шарде `0.4425`) и режим Model-level ONNX оценки `--eval-onnx-baseline` в [`scripts/monitor_report.py`](../scripts/monitor_report.py) с записью в Git-реестр **`registry/<run_id>.json`** (legacy `.jsonl` поддерживается через `--registry`).
-   - Перенос эволюции и лёгкой телеметрии между машинами (коммит `bcc902d`, тесты [`tests/test_cross_machine_monitoring.py`](../tests/test_cross_machine_monitoring.py)): фиксация завершённых прогонов обучения с компактной скалярной `epoch_curve` в `registry/<run_id>.json` (`--record-run` / `--register-run`), автоматическое восстановление графиков, прогнозов, `--backtest`, `2×2` масштабирования и `Readiness Radar` на чистой машине без `runs/`, а также двусторонняя лёгкая синхронизация `tb/` и `*.jsonl` (`--push-telemetry` / `--pull-telemetry` через GCS или общую папку без `.pt` и `canary/`).
-   - В [`src/dieza_unet_v7/training/forecast.py`](../src/dieza_unet_v7/training/forecast.py) и [`scripts/monitor_report.py`](../scripts/monitor_report.py): ретроспективный пересчёт из `raw_stats` в границах матрицы §3.1 (`--recompute-rare-classes`), статусы `WARMUP` («недостаточно данных» до `t_warm`, включая 10-эпоховую `v8.0`), `YELLOW_DIAGNOSTIC` (отдельно от аварии `RED_DIVERGENCE`) и `YELLOW_CHECK_GATE` (advisory-режим для `P_gate < 0.10`), rolling-origin бэктестинг `--backtest` (`25% / 40% / 60%` против наивного бейзлайна), факториальная матрица `2×2` (`delta_N`, `delta_D`, 5-параметрический Scaling Law только при `>= 6` точках), 5-осевой `Readiness Radar`, changepoint-таймлайн `v6 → v8.0`, консольный светофор и автономный интерактивный `report.html` (`--open-in-pane`).
-   - Сквозная per-stratum разбивка PDMX, периодический замер `ema_vs_raw_val_gap` (`--raw-val-every`), автозагрузка истории `epochs.jsonl` при Spot-resume и онлайн-поле `forecast` на каждой эпохе.
-
-3. **Этап M3 — Расширенная диагностика OCR/Canary, DVCLive и Go E2E приёмка (`v7.8` / `v8.0`):**
-   - В [`metrics.py`](../src/dieza_unet_v7/training/metrics.py), [`forecast.py`](../src/dieza_unet_v7/training/forecast.py), [`trainer.py`](../src/dieza_unet_v7/training/trainer.py) и [`scripts/train.py`](../scripts/train.py): `DIACRITIC_CHARS`, `compute_diacritic_accuracy` (`diacritic_acc`), `compute_ctc_blank_ratio` *(строго без padding)* + `ctc_empty_pred_ratio`, `collect_worst_ocr_examples` (`ocr_errors_top20`), а также метрики канарейки `canary.uncertain_frac` и `canary.epoch_stability_iou`; интерактивные панели Canary и OCR Top-20 в `monitor_report.py`.
-   - `DVCLiveSink` (`--dvclive`, опциональная группа `monitoring-full = ["tensorboard>=2.17", "dvclive>=3.0"]`, строго скалярные метрики без защищённых сканов).
-   - Импорт итогов End-to-End Go MusicXML приёмки (`--record-go-eval` в `registry/<run_id>.json`): сырая дробь `sosna_score` + разбор `P1–P3` / ритм / смещение `P4`, `exact_measures`, двухточечная проверка лиг, provenance (`weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`), заполнение 5-й оси `Readiness Radar` (`real_e2e`) и вывод `[go-eval]` в консоли и HTML.
+3. **Этап M3 — Расширенная диагностика OCR/Canary, DVCLive и Go E2E приёмка (`[x]` реализован):**
+   - `DIACRITIC_CHARS`, `diacritic_acc`, `ctc_blank_ratio` *(без padding)* + `ctc_empty_pred_ratio`, `ocr_errors_top20`, `canary.uncertain_frac` и `canary.epoch_stability_iou`.
+   - `DVCLiveSink` (`--dvclive`), импорт Go E2E приёмки `--record-go-eval` (`sosna_score` + разбор `P1–P3`/ритм/`P4`, `exact_measures`, `slur_both_notes_f1`, provenance) с заполнением 5-й оси `Readiness Radar`.

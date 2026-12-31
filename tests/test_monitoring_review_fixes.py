@@ -1,4 +1,4 @@
-"""Comprehensive regression tests covering all 10 points of docs/MONITORING_REVIEW.md.
+"""Comprehensive regression tests covering all 10 monitoring review invariants (docs/MONITORING.md §6).
 
 Points covered:
   1. prepare_pdmx.py shard resume integrity (2 scores x 3 pages, shard_size=4; interrupt

@@ -1,6 +1,6 @@
 """Trajectory forecasting, retrospective recomputation, and macro-evolution math for dieza-unet-v7+ (Stage M2).
 
-Implements the mathematical models documented in ``docs/MONITORING.md`` §5 and ``docs/MONITORING_THEORY.md``:
+Implements the mathematical models documented in ``docs/MONITORING.md`` §4:
   - Micro-level curve families: Shifted Power-Law (loss), Inverse Power-Law, Weibull, MMF (Hill), Transfer Dip.
   - Empirical Bayes / MAP 3-model ensemble via bounded ``scipy.optimize.least_squares``.
   - Real-time indicators & health traffic light (``z_score``, ``gate_reach_prob``, ``roi_per_gpu_hour``,

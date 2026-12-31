@@ -312,7 +312,7 @@ def test_retrospective_recompute_from_raw_stats() -> None:
 
 
 def test_macro_error_reduction_logit_scaling_and_radar() -> None:
-    # Error-Reduction matches MONITORING_THEORY.md worked example: 0.68 -> 0.761 with E_floor=0.05 -> r=0.30
+    # Error-Reduction matches docs/MONITORING.md §4.2 worked example: 0.68 -> 0.761 with E_floor=0.05 -> r=0.30
     r = compute_error_reduction(0.68, 0.761, e_floor=0.05)
     assert r is not None and abs(r - 0.30) < 1e-6
 

@@ -4,8 +4,8 @@
 
 - **Базовая рабочая модель для сравнения:** `dieza-unet-v6.onnx` (`~7.76M` пар., 24 класса, softmax, внешний Tesseract).
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
-- **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md) (инженерная спецификация) и [docs/MONITORING_THEORY.md](docs/MONITORING_THEORY.md) (справочник формул с примерами).
-- **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP_PLAN.md](docs/CLEANUP_PLAN.md).
+- **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md).
+- **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP.md](docs/CLEANUP.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
 
 ## Примеры запуска
@@ -86,7 +86,7 @@ python scripts/vertex_submit.py logs --project YOUR_PROJECT --region europe-west
 
 ## Мониторинг и телеметрия
 
-Телеметрия пишется автоматически в `runs/<run_id>/` (`run_manifest.json`, `heartbeat.json`, `steps.jsonl`, `epochs.jsonl`, `alerts.jsonl`, `tb/`) при каждом запуске `train.py` / `train_local.py` / `vertex_entry.py`. Подробная спецификация, форматы и статусы светофора — в [docs/MONITORING.md](docs/MONITORING.md) и [docs/MONITORING_THEORY.md](docs/MONITORING_THEORY.md).
+Телеметрия пишется автоматически в `runs/<run_id>/` (`run_manifest.json`, `heartbeat.json`, `steps.jsonl`, `epochs.jsonl`, `alerts.jsonl`, `tb/`) при каждом запуске `train.py` / `train_local.py` / `vertex_entry.py`. Подробная спецификация, формулы и статусы светофора — в [docs/MONITORING.md](docs/MONITORING.md).
 
 ```bash
 # Опционально: установить TensorBoard (+ DVCLive через ".[monitoring-full]")

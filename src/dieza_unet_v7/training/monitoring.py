@@ -1,6 +1,6 @@
 """Modular training telemetry, canonical JSONL logging, TensorBoard/DVCLive sinks, alerting, and heartbeat watchdog (Stages M1-M3).
 
-See ``docs/MONITORING.md`` and ``docs/MONITORING_REVIEW.md`` for the canonical schemas of:
+See ``docs/MONITORING.md`` for the canonical schemas of:
   - ``run_manifest.json`` — run lineage, attempt_id, git/config/dataset fingerprints, schema versions
   - ``steps.jsonl``       — intra-epoch optimization & hardware telemetry every N optimizer steps
   - ``epochs.jsonl``      — per-epoch canonical record with anchor/phase metrics and raw TP/FP/FN stats
