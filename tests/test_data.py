@@ -1394,3 +1394,22 @@ def test_out_of_alphabet_id_decodes_to_replacement_char():
     from dieza_unet_v7.data.dataset import decode_text_ctc
 
     assert decode_text_ctc([9999]) == "\ufffd"
+
+
+def test_validation_crops_cover_page_margins(tmp_path: pathlib.Path):
+    """Validation must see the left margin (clefs, signatures), stay fixed, and avoid blank bottoms."""
+    mask = np.ones((900, 700), dtype=np.uint32)
+    mask[100:400] = 2  # music only in the upper part
+    samples = [
+        {
+            "key": f"p{i}", "image": np.full(mask.shape, 255, dtype=np.uint8), "mask_u32": mask,
+            "interline": 20.0, "text_boxes": [], "text_strings": [], "slurs": [],
+        }
+        for i in range(40)
+    ]
+    tar = write_webdataset_shard(tmp_path / "v.tar", samples)
+    ds = ChoralOmrDataset(tar, tile_size=256, rare_crop_prob=0.0, augment=False)
+    pos = [ds._grid_crop_origin(mask, np.random.default_rng(i)) for i in range(40)]
+    assert {x for _, x in pos} == {0, 222, 444}
+    assert min(y for y, _ in pos) == 84 and max(y for y, _ in pos) == 160
+    assert all(torch.equal(ds[i]["mask"], ds[i]["mask"]) for i in range(5))

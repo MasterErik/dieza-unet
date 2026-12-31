@@ -272,7 +272,7 @@ def test_export_model_cli_end_to_end(tmp_path: pathlib.Path) -> None:
     ema = ModelEMA(model, decay=0.9)
     with torch.no_grad():
         for p in model.parameters():
-            p.add_(0.01)
+            p.add_(0.001)  # larger uniform shifts blow logits up to 1e5, beyond any absolute tolerance
     ema.update(model)
 
     ckpt_path = tmp_path / "best.pt"

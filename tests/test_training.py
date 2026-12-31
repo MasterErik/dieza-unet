@@ -607,7 +607,8 @@ def test_model_ema_update_and_state_dict_roundtrip():
         _ = model(torch.randn(2, 1, 8, 8))
 
     ema.update(model)
-    expected_w = 0.9 * orig_w + 0.1 * (orig_w + 1.0)
+    d = 2.0 / 11.0  # first update of the ramp: (1 + n) / (10 + n)
+    expected_w = d * orig_w + (1.0 - d) * (orig_w + 1.0)
     assert torch.allclose(ema.module[0].weight, expected_w, atol=1e-6)
     assert torch.allclose(ema.module[1].running_mean, model[1].running_mean)
     assert ema.num_updates == 1
@@ -1136,3 +1137,16 @@ def test_validation_reads_text_from_predicted_boxes(tmp_path: pathlib.Path):
 
     res = evaluate_predicted_box_ocr_tiles(tiles)
     assert res["pred_box_cer"] == 0.0 and res["box_f1"] == 1.0
+
+
+def test_ema_forgets_random_init_within_first_epoch():
+    """The averaged copy follows the model early on instead of staying near its random start."""
+    from dieza_unet_v7.training.ema import ModelEMA
+
+    model = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.zeros_(model.weight)
+    ema = ModelEMA(model, decay=0.999)
+    torch.nn.init.ones_(model.weight)
+    for _ in range(300):
+        ema.update(model)
+    assert ema.module.weight.item() > 0.99

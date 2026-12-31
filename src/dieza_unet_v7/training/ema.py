@@ -13,7 +13,8 @@ class ModelEMA:
     """Maintains an eval-mode EMA shadow copy of a PyTorch model.
 
     Updates parameters via:
-        shadow = decay * shadow + (1 - decay) * model_param
+        d = min(decay, (1 + n) / (10 + n)), n = number of updates
+        shadow = d * shadow + (1 - d) * model_param
     and copies non-trainable buffers (e.g., BatchNorm running statistics) directly.
     """
 
@@ -43,7 +44,8 @@ class ModelEMA:
     def update(self, model: nn.Module) -> None:
         """Update EMA shadow weights and buffers from the live training model."""
         self.num_updates += 1
-        d = self.decay
+        # Ramp up: a constant 0.999 would keep the random initial weights visible for thousands of updates
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
 
         model_params = dict(model.named_parameters())
         for name, ema_param in self.module.named_parameters():

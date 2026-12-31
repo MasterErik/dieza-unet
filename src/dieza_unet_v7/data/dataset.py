@@ -393,6 +393,21 @@ class ChoralOmrDataset(Dataset):
         x0 = int(rng.integers(0, max_x + 1)) if max_x > 0 else 0
         return y0, x0
 
+    def _grid_crop_origin(self, mask_u32: np.ndarray, rng: np.random.Generator) -> tuple[int, int]:
+        """One of 3x3 fixed positions over the printed part of the page.
+
+        A page-centre crop never sees the left margin, i.e. clefs, key and time signatures.
+        """
+        h, w = mask_u32.shape
+        ts = self.tile_size
+        rows = np.flatnonzero(np.any(mask_u32 > 1, axis=1))
+        top, bottom = (int(rows[0]), int(rows[-1]) + 1) if len(rows) else (0, h)
+        max_y, max_x = max(0, h - ts), max(0, w - ts)
+        y_lo = min(max(0, top - ts // 16), max_y)
+        y_hi = max(y_lo, min(max_y, bottom + ts // 16 - ts))
+        row, col = (int(v) for v in rng.integers(0, 3, size=2))
+        return y_lo + (y_hi - y_lo) * row // 2, max_x * col // 2
+
     def _crop_and_pad(
         self,
         img: np.ndarray,
@@ -526,12 +541,9 @@ class ChoralOmrDataset(Dataset):
         if self.augment or self.rare_crop_prob > 0.0:
             y0, x0 = self._choose_crop_origin(mask_u32, rng)
         else:
-            # Deterministic fixed grid/center crop for validation (rare_crop_prob == 0.0)
-            h, w = mask_u32.shape
-            max_y = max(0, h - self.tile_size)
-            max_x = max(0, w - self.tile_size)
+            # Deterministic validation crop (rare_crop_prob == 0.0)
             if self.crops_per_page == 1:
-                y0, x0 = max_y // 2, max_x // 2
+                y0, x0 = self._grid_crop_origin(mask_u32, rng)
             else:
                 y0, x0 = self._choose_crop_origin(mask_u32, rng)
 
