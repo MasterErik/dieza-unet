@@ -1,6 +1,6 @@
 # Система мониторинга, оценки и прогнозирования развития `dieza-unet-v7+`
 
-**Статус:** спецификация и реализация (`v1.1`, 2026-12-30, актуализировано по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md))  
+**Статус:** спецификация и реализация (`v1.2`, 2026-12-31, актуализировано по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md) + перенос эволюции и телеметрии между машинами)  
 **Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн Go E2E замеров `v6`)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [README.md](../README.md) · [trouble.md](trouble.md)
 
 ---
@@ -53,14 +53,18 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 │ • TensorBoardSink (по умолчанию —  │  │ scripts/monitor_report.py           │
 │   локально + Vertex AI TensorBoard)│  │ • читает runs/ и Git-реестр         │
 │ • AlertSink (базовый слой M1:      │  │   registry/<run_id>.json (+legacy)  │
-│   alerts.jsonl / webhook на аварии │  │ • пересчитывает из raw_stats в      │
-│   RED_DIVERGENCE, NaN, SIGTERM,    │  │   границах матрицы §3.1             │
-│   сбои синка; сбой доставки не     │  │ • внешний watchdog (--check-watchdog│
-│   останавливает обучение)          │  │   по heartbeat.json)                │
-│ • DVCLiveSink (опц., лёгкие логи   │  │ • бэктестинг прогноза (--backtest)  │
-│   в Git / DVC experiments)         │  │ • фитит кривые, 2×2 матрицу N×D и   │
-│ • Aim/MLflow/W&B Sink (опц., без   │  │   строит автономный report.html     │
-│   защищённых авторским правом PNG) │  │                                     │
+│   alerts.jsonl / webhook на аварии │  │ • фиксирует прогоны в Git-реестр    │
+│   RED_DIVERGENCE, NaN, SIGTERM,    │  │   (--record-run / --register-run)   │
+│   сбои синка; сбой доставки не     │  │   с компактной epoch_curve          │
+│   останавливает обучение)          │  │ • синкает лёгкую телеметрию tb/ и   │
+│ • DVCLiveSink (опц., лёгкие логи   │  │   *.jsonl (--push/--pull-telemetry) │
+│   в Git / DVC experiments)         │  │ • пересчитывает из raw_stats в      │
+│ • Aim/MLflow/W&B Sink (опц., без   │  │   границах матрицы §3.1             │
+│   защищённых авторским правом PNG) │  │ • внешний watchdog (--check-watchdog│
+│                                    │  │   по heartbeat.json)                │
+│                                    │  │ • бэктестинг прогноза (--backtest)  │
+│                                    │  │ • фитит кривые, 2×2 матрицу N×D и   │
+│                                    │  │   строит автономный report.html     │
 └────────────────────────────────────┘  └─────────────────────────────────────┘
 ```
 
@@ -289,10 +293,15 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 }
 ```
 
-#### `registry/<run_id>.json` (Git-реестр вех, ONNX-бейзлайнов и Go E2E проверок)
-Вместо единого файла `runs/registry.jsonl` (который конфликтовал с правилом `/runs/` в `.gitignore` и приводил к merge-конфликтам при параллельной работе двух разработчиков) каждый значимый прогон, ONNX-бейзлайн или замер Go-приёмки хранится в отдельном версионируемом в Git файле **`registry/<run_id>.json`**. `scripts/monitor_report.py` автоматически читает и агрегирует все `registry/*.json` в сводную таблицу (при этом legacy-формат `.jsonl` по-прежнему поддерживается при явной передаче файла через `--registry`).
+#### `registry/<run_id>.json` (Git-реестр эволюции обучения, ONNX-бейзлайнов и Go E2E проверок)
+Вместо единого файла `runs/registry.jsonl` (который конфликтовал с правилом `/runs/` в `.gitignore` и приводил к merge-конфликтам при параллельной работе двух разработчиков) каждый значимый прогон обучения, ONNX-бейзлайн или замер Go-приёмки хранится в отдельном версионируемом в Git файле **`registry/<run_id>.json`**. `scripts/monitor_report.py` автоматически читает и агрегирует все `registry/*.json` в сводную таблицу (при этом legacy-формат `.jsonl` по-прежнему поддерживается при явной передаче файла через `--registry`).
 
-Запись в `registry/<run_id>.json` чётко разделяет **Model-level ONNX evaluation** (`anchor`, `ort_max_abs_diff`, `int8_miou_delta`, `latency_ms`) и **Go E2E MusicXML evaluation** (`sosna_score` сырой дробью + разбор `P1–P3` / ритм / смещение `P4`, `exact_measures`, двухточечная верификация лиг, закрытые тикеты `T-*`) и фиксирует обязательные provenance-поля: `weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`. Защищённые авторским правом сканы и локальные пути к ним в `registry/` никогда не записываются.
+В `registry/<run_id>.json` поддерживаются и объединяются по `run_id` три вида записей (`entries`):
+1. **`kind: "training_run"` (сводка прогона обучения, `--record-run` / `--register-run`):** сохраняет строго скалярные метрики (`anchor`, `miou_rare`, `miou_v7_extra8`, `overlap_pixel_f1`, `per_stratum_miou_rare`, Head 2/3, `score`, `gpu_hours_cum`), метаданные масштабирования (`num_params`, `num_train_samples`), provenance (`git_sha`, `config_hash`, портативный `config_path`, `dataset_fingerprint`, `val_fingerprint`, `change_tag`, `change_category`), сводку `forecast_summary` и компактную скалярную кривую по эпохам **`epoch_curve`** (~3–6 КБ для 50 эпох). На чистой машине при пустой папке `runs/` скрипт `monitor_report.py` автоматически восстанавливает из `epoch_curve` траектории обучения, прогнозы ансамбля, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой `Readiness Radar`.
+2. **`kind: "onnx_baseline"` (Model-level ONNX evaluation, `--eval-onnx-baseline`):** `anchor`, `per_stratum_miou_rare`, `latency_ms`, `val_fingerprint`, параметры тайлинга/блендинга.
+3. **`kind: "go_eval"` (Go E2E MusicXML evaluation, `--record-go-eval`):** сырая дробь `sosna_score` + разбор `P1–P3` / ритм / смещение `P4`, `exact_measures`, двухточечная верификация лиг, `ort_max_abs_diff`, `int8_miou_delta`, закрытые тикеты `T-*` и обязательные provenance-поля: `weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`.
+
+> **Инвариант приватности `registry/`:** в `registry/<run_id>.json` **никогда** не попадают веса, изображения, `raw_stats` по пикселям, текстовые фрагменты `ocr_errors_top20`, защищённые авторским правом сканы и локальные пути файловой системы (включая `init_source_path` и пути из `--holdout-scans-dir`).
 
 ---
 
@@ -552,7 +561,29 @@ phases:
 | Полные шарды PDMX (`data/shards/*.tar`), чекпоинты (`last.pt`, `best.pt`), `tfevents`, `epochs.jsonl` / `steps.jsonl` / `heartbeat.json` / `alerts.jsonl`, локальные `visuals/` и `canary/` | **GCS (`gs://<bucket>/...`)** *(вне Git — `/runs/` в `.gitignore`)* | `GCSCheckpointSyncer` (в `launch.py`) + лёгкий обмен телеметрией `--push-telemetry` / `--pull-telemetry` в `monitor_report.py` (только `tb/`, `dvclive/`, `*.json`/`*.jsonl`, без `.pt` и `canary/`) |
 | Пробные шарды (`600` стр.), готовые релизные `.onnx`, сводные HTML-отчёты (`report.html`) для быстрого просмотра вдвоём | **Google Drive (`dieza-unet-v7`)** | Общая папка Drive (поддерживается и напрямую как локальный каталог в `--push-telemetry` / `--pull-telemetry`) |
 
-> **Почему `registry/<run_id>.json`, а не `runs/registry.jsonl` (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 10):** правило `/runs/` в `.gitignore` исключало `runs/registry.jsonl` из Git, а единый append-only файл вызывал бы merge-конфликты при параллельных запусках двух разработчиков (`MasterErik` и `ddkolja`). Per-run файлы в каталоге `registry/` отслеживаются в Git, не конфликтуют между собой и автоматически собираются в общую таблицу скриптом `scripts/monitor_report.py` (`--registry registry` по умолчанию; legacy `.jsonl` по-прежнему поддерживается при явном указании пути к `.jsonl`-файлу через `--registry`). Телеметрия (`steps.jsonl`, `epochs.jsonl`, `heartbeat.json`), чекпоинты и изображения остаются за пределами Git.
+> **Почему `registry/<run_id>.json`, а не `runs/registry.jsonl` (см. [MONITORING_REVIEW.md](MONITORING_REVIEW.md), п. 10):** правило `/runs/` в `.gitignore` исключало `runs/registry.jsonl` из Git, а единый append-only файл вызывал бы merge-конфликты при параллельных запусках двух разработчиков (`MasterErik` и `ddkolja`). Per-run файлы в каталоге `registry/` отслеживаются в Git, не конфликтуют между собой и автоматически собираются в общую таблицу скриптом `scripts/monitor_report.py` (`--registry registry` по умолчанию; legacy `.jsonl` по-прежнему поддерживается при явном указании пути к `.jsonl`-файлу через `--registry`). Тяжёлая телеметрия (`steps.jsonl`, `epochs.jsonl` с `raw_stats`, `tb/`), чекпоинты и изображения остаются за пределами Git.
+
+#### 6.2.1. Перенос эволюции модели и лёгкой телеметрии между машинами
+
+Чтобы при поднятии проекта на новой машине сохранялась полная картина эволюции модели (`v6 → v8.0`), работают два дополняющих механизма:
+
+1. **Автоматическое восстановление из Git (`registry/<run_id>.json`, работает сразу после `git pull`):**
+   - Запись при завершении обучения (`--register-run` в `scripts/train.py` и `scripts/train_local.py`) или вручную для готового прогона:
+     ```bash
+     python scripts/monitor_report.py --record-run runs/<run_id> --registry registry --no-html
+     ```
+   - На новой машине (даже при пустой папке `runs/`) `scripts/monitor_report.py --runs-dir runs --registry registry --backtest --out runs/report.html` восстанавливает из `registry/<run_id>.json` графики потерь и траекторий, MAP-прогнозы, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой Readiness Radar.
+2. **Лёгкая синхронизация телеметрии (`sync_telemetry_to_remote` / `sync_telemetry_from_remote` в [`src/dieza_unet_v7/launch.py`](../src/dieza_unet_v7/launch.py)):**
+   - Работает одинаково с `gs://<bucket>/runs` и с локальным/общим каталогом (Google Drive / NAS / зеркало):
+     ```bash
+     # Отправить лёгкую телеметрию с обучающей машины:
+     python scripts/monitor_report.py --runs-dir runs --push-telemetry gs://<bucket>/runs --no-html
+     # Подтянуть на новой машине для TensorBoard и детального анализа raw_stats:
+     python scripts/monitor_report.py --runs-dir runs --pull-telemetry gs://<bucket>/runs --no-html
+     tensorboard --logdir runs
+     ```
+   - **Строгий allowlist (`is_lightweight_telemetry_relpath`):** переносятся **только** `run_manifest.json`, `heartbeat.json`, `epochs.jsonl`, `history.jsonl`, `steps.jsonl`, `alerts.jsonl`, `launch_info.json`, `tb/**` (TensorBoard `tfevents`) и `dvclive/**`.
+   - **Жёсткий denylist:** чекпоинты (`*.pt`, `*.pth`, `*.ckpt`), веса (`*.onnx`, `*.safetensors`), архивы (`*.tar*`, `*.zip`), временные `.upload_stage.*`, `visuals/**` и защищённые сканы `canary/**` **никогда не синхронизируются** этой командой.
 
 ### 6.3. Сравнение трекеров (Слой 2) и правило приватности
 
@@ -575,13 +606,14 @@ phases:
    - В [`launch.py`](../src/dieza_unet_v7/launch.py) и [`scripts/vertex_entry.py`](../scripts/vertex_entry.py): `run_manifest.json`, `heartbeat.json`, `epochs.jsonl`, `steps.jsonl`, `alerts.jsonl` и `tb/` включены в асинхронную синхронизацию `GCSCheckpointSyncer` и восстановление при рестарте Spot VM; ошибки синхронизации видны в `heartbeat.json` и алерте до потери машины.
 
    **Чеклист критериев готовности M1 (по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md)):**
-   - [ ] Возобновление сборки PDMX (`prepare_pdmx.py`) и обучения после сбоя не теряет и не дублирует страницы (проверено прерыванием сразу после записи первого архива и между записью архива и обновлением журнала).
-   - [ ] Счётчики эпох и шагов отражают фактически завершённую работу (`epochs_completed` vs `epochs_planned`, `attempt_id`, `global_step` не инкрементируется при пропуске NaN/Inf шагов, последний исправный чекпоинт защищён от перезаписи).
-   - [ ] Метрики устойчивы к перестановке страниц и изменению `batch_size` (корпусное суммирование `TP/FP/FN` вместо усреднения батчевых `F1`).
-   - [ ] Сбой синхронизации и зависание/гибель процесса видны до потери машины (`heartbeat.json`, `last_synced_ckpt_step`, `AlertSink`, внешний `--check-watchdog`, сбой доставки алерта не останавливает обучение).
+   - [x] Возобновление сборки PDMX (`prepare_pdmx.py`) и обучения после сбоя не теряет и не дублирует страницы (проверено unit-тестами прерывания/resume в `tests/test_monitoring_review_fixes.py` и живым `--resume` `attempt_id=1→2→3` на PDMX-шарде).
+   - [x] Счётчики эпох и шагов отражают фактически завершённую работу (`epochs_completed` vs `epochs_planned`, `attempt_id`, `global_step` не инкрементируется при пропуске NaN/Inf шагов, последний исправный чекпоинт защищён от перезаписи — проверено в `tests/test_monitoring_review_fixes.py` и на живом прогоне).
+   - [x] Метрики устойчивы к перестановке страниц и изменению `batch_size` (корпусное суммирование `TP/FP/FN` вместо усреднения батчевых `F1` — проверено в `tests/test_monitoring_review_fixes.py`).
+   - [x] Сбой синхронизации и зависание/гибель процесса видны до потери машины (`heartbeat.json`, `last_synced_ckpt_step`, `AlertSink`, внешний `--check-watchdog`, сбой доставки алерта не останавливает обучение; дополнительно проверен живой `--check-watchdog` в состоянии `train` + `TensorBoardSink` `tfevents` с зеркальной синхронизацией).
 
-2. **Этап M2 — Математический прогноз, бэктестинг и аналитический отчёт (`v7.0` / `v7.5`):**
-   - Канонический паспорт траекторий, порогов светофора и 5-осевого радара [`configs/monitoring/expected_trajectories.yaml`](../configs/monitoring/expected_trajectories.yaml) (вынесен в `configs/monitoring/`, чтобы `configs/*.yaml` оставался строго каталогом пресетов обучения) и режим Model-level ONNX оценки `--eval-onnx-baseline` в [`scripts/monitor_report.py`](../scripts/monitor_report.py) с записью в Git-реестр **`registry/<run_id>.json`** (legacy `.jsonl` поддерживается через `--registry`).
+2. **Этап M2 — Математический прогноз, бэктестинг, аналитический отчёт и перенос между машинами (`v7.0` / `v7.5`):**
+   - Канонический паспорт траекторий, порогов светофора и 5-осевого радара [`configs/monitoring/expected_trajectories.yaml`](../configs/monitoring/expected_trajectories.yaml) (вынесен в `configs/monitoring/`, чтобы `configs/*.yaml` оставался строго каталогом пресетов обучения; ось `v6_core` откалибрована по фактическому замеру `v6` на замороженном `val`-шарде `0.4425`) и режим Model-level ONNX оценки `--eval-onnx-baseline` в [`scripts/monitor_report.py`](../scripts/monitor_report.py) с записью в Git-реестр **`registry/<run_id>.json`** (legacy `.jsonl` поддерживается через `--registry`).
+   - Перенос эволюции и лёгкой телеметрии между машинами (коммит `bcc902d`, тесты [`tests/test_cross_machine_monitoring.py`](../tests/test_cross_machine_monitoring.py)): фиксация завершённых прогонов обучения с компактной скалярной `epoch_curve` в `registry/<run_id>.json` (`--record-run` / `--register-run`), автоматическое восстановление графиков, прогнозов, `--backtest`, `2×2` масштабирования и `Readiness Radar` на чистой машине без `runs/`, а также двусторонняя лёгкая синхронизация `tb/` и `*.jsonl` (`--push-telemetry` / `--pull-telemetry` через GCS или общую папку без `.pt` и `canary/`).
    - В [`src/dieza_unet_v7/training/forecast.py`](../src/dieza_unet_v7/training/forecast.py) и [`scripts/monitor_report.py`](../scripts/monitor_report.py): ретроспективный пересчёт из `raw_stats` в границах матрицы §3.1 (`--recompute-rare-classes`), статусы `WARMUP` («недостаточно данных» до `t_warm`, включая 10-эпоховую `v8.0`), `YELLOW_DIAGNOSTIC` (отдельно от аварии `RED_DIVERGENCE`) и `YELLOW_CHECK_GATE` (advisory-режим для `P_gate < 0.10`), rolling-origin бэктестинг `--backtest` (`25% / 40% / 60%` против наивного бейзлайна), факториальная матрица `2×2` (`delta_N`, `delta_D`, 5-параметрический Scaling Law только при `>= 6` точках), 5-осевой `Readiness Radar`, changepoint-таймлайн `v6 → v8.0`, консольный светофор и автономный интерактивный `report.html` (`--open-in-pane`).
    - Сквозная per-stratum разбивка PDMX, периодический замер `ema_vs_raw_val_gap` (`--raw-val-every`), автозагрузка истории `epochs.jsonl` при Spot-resume и онлайн-поле `forecast` на каждой эпохе.
 
