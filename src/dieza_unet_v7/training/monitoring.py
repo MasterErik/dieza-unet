@@ -497,6 +497,12 @@ def classify_param_group(param_name: str) -> str:
     return "other"
 
 
+def _sum_squares(t: torch.Tensor) -> float:
+    """Sum of squares in float64, or float32 on Apple MPS, which has no float64 support."""
+    dtype = torch.float32 if t.device.type == "mps" else torch.float64
+    return float(t.pow(2).sum(dtype=dtype).item())
+
+
 @torch.no_grad()
 def compute_grad_norms_by_group(model: nn.Module) -> tuple[dict[str, float], bool]:
     """Compute pre-clip L2 gradient norms globally and per architectural group (encoder/decoder/heads).
@@ -516,7 +522,7 @@ def compute_grad_norms_by_group(model: nn.Module) -> tuple[dict[str, float], boo
         if not bool(torch.isfinite(g_float).all().item()):
             has_nonfinite = True
             continue
-        sq = float(g_float.pow(2).sum(dtype=torch.float64).item())
+        sq = _sum_squares(g_float)
         total_sq += sq
         grp = classify_param_group(name)
         if grp in sq_sums:
@@ -546,8 +552,8 @@ def compute_ema_param_delta(model: nn.Module, ema_module: nn.Module) -> float:
             continue
         ep = ema_p.detach().float()
         rp = raw_p.to(device=ep.device, dtype=torch.float32)
-        diff_sq += float((ep - rp).pow(2).sum(dtype=torch.float64).item())
-        ema_sq += float(ep.pow(2).sum(dtype=torch.float64).item())
+        diff_sq += _sum_squares(ep - rp)
+        ema_sq += _sum_squares(ep)
     return float(math.sqrt(diff_sq) / (math.sqrt(ema_sq) + 1e-12))
 
 

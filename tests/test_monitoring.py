@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import pathlib
 import sys
@@ -504,3 +505,24 @@ def test_dataset_fingerprint_and_train_cli_m1_flags(tmp_path: pathlib.Path):
     assert args.notes == "first run"
     assert args.step_log_every == 10
     assert args.no_tensorboard is True
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple MPS")
+def test_grad_norms_and_ema_delta_on_mps_match_cpu() -> None:
+    """MPS has no float64: monitoring norms must work there and agree with CPU."""
+    from dieza_unet_v7.training.monitoring import compute_ema_param_delta, compute_grad_norms_by_group
+
+    torch.manual_seed(0)
+    results = []
+    base = torch.nn.Conv2d(2, 4, 3)
+    x = torch.randn(1, 2, 8, 8)
+    for dev in ("cpu", "mps"):
+        model = copy.deepcopy(base).to(dev)
+        ema = copy.deepcopy(model)
+        with torch.no_grad():
+            ema.weight.mul_(0.9)
+        model(x.to(dev)).pow(2).mean().backward()
+        norms, nonfinite = compute_grad_norms_by_group(model)
+        assert not nonfinite
+        results.append((norms["total"], compute_ema_param_delta(model, ema)))
+    assert results[1] == pytest.approx(results[0], rel=1e-4)
