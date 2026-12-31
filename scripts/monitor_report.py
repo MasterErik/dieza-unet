@@ -27,7 +27,7 @@ Usage examples:
         --sosna-p4-offset "-2 semitones / 115 notes" --exact-measures 42/48 \\
         --slur-both-notes-f1 0.91 --probev36 36/36 --latency-ms 45.0 \\
         --weights-sha256 abc123 --reference-sha256 def456 \\
-        --go-builder-version dieza-omr@main --tiling-params "tile=768,overlap=128,blend=hann" \\
+        --go-builder-version omr-engine@main --tiling-params "tile=768,overlap=128,blend=hann" \\
         --closed-tickets T-yo,T-slur --no-html
 """
 
@@ -3217,7 +3217,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--go-builder-version",
         type=str,
         default=None,
-        help="Go builder commit/version string e.g. dieza-omr@<sha> (provenance)",
+        help="Go builder commit/version string e.g. omr-engine@<sha> (provenance)",
     )
     parser.add_argument(
         "--tiling-params",

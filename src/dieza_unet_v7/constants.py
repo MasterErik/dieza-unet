@@ -1,6 +1,6 @@
 r"""Class definitions and choral text alphabet for dieza-unet-v7+.
 
-Indices 0..23 MUST remain 1:1 compatible with C:\go\dieza-omr\go\internal\ml\constants.go.
+Indices 0..23 MUST remain 1:1 compatible with the v6 baseline class table.
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ V6_PRIORITY_ORDER: tuple[int, ...] = (
 
 _V7_ID: dict[str, int] = {name: idx for idx, name in enumerate(V7_CLASSES)}
 
-# Folding of v7-only classes 24..30 onto their V6 parent class for the 24-class projection.
-# Mirrors C:\go\dieza-omr\go\internal\ml\synthsvg.go; TextDiacritic (31) is intentionally not
+# Folding of v7-only classes 24..30 onto their v6 parent class for the 24-class projection.
+# TextDiacritic (31) is intentionally not
 # folded because it sits on top of ink that already carries Text (22).
 V7_TO_V6_FOLD: dict[int, int] = {
     _V7_ID["Slur"]: _V7_ID["Other"],

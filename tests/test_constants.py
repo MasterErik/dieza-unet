@@ -1,7 +1,6 @@
-"""Verify dieza_unet_v7 class IDs match dieza-omr/go/internal/ml/constants.go and alphabet integrity."""
+"""Verify dieza_unet_v7 class IDs stay pinned to the v6 baseline table and alphabet integrity."""
 
 import pathlib
-import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
@@ -15,21 +14,41 @@ from dieza_unet_v7.constants import (
     V7_CLASSES,
 )
 
+EXPECTED_V6_CLASSES: tuple[str, ...] = (
+    "BG",
+    "Staff",
+    "Ledger",
+    "HeadBlack",
+    "HeadHalf",
+    "HeadWhole",
+    "Stem",
+    "Beam",
+    "Flag",
+    "Sharp",
+    "Flat",
+    "Natural",
+    "RestLong",
+    "RestQuarter",
+    "RestShort",
+    "ClefG",
+    "ClefF",
+    "Barline",
+    "Dot",
+    "KeySharp",
+    "KeyFlat",
+    "Timesig",
+    "Text",
+    "Other",
+)
 
-def test_v6_classes_match_dieza_omr_go():
+
+def test_v6_classes_match_baseline():
     assert len(V6_CLASSES) == 24
     assert len(set(V6_CLASSES)) == 24
+    assert V6_CLASSES == EXPECTED_V6_CLASSES
     assert V7_CLASSES[:24] == V6_CLASSES
     assert len(V7_CLASSES) == 32
     assert len(set(V7_CLASSES)) == 32
-
-    go_const = pathlib.Path(r"C:\go\dieza-omr\go\internal\ml\constants.go")
-    if go_const.exists():
-        text = go_const.read_text(encoding="utf-8")
-        m = re.search(r"var ClassNames = \[\]string\{(.*?)\}", text, re.DOTALL)
-        assert m, "ClassNames slice not found in dieza-omr constants.go"
-        go_names = tuple(re.findall(r'"([^"]+)"', m.group(1)))
-        assert go_names == V6_CLASSES, f"Mismatch with Go ClassNames: {go_names} != {V6_CLASSES}"
 
 
 def test_choral_alphabet_coverage_and_uniqueness():
@@ -68,7 +87,7 @@ def test_geom_channels():
 
 
 if __name__ == "__main__":
-    test_v6_classes_match_dieza_omr_go()
+    test_v6_classes_match_baseline()
     test_choral_alphabet_coverage_and_uniqueness()
     test_geom_channels()
     print(

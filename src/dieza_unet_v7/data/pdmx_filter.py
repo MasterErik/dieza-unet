@@ -77,7 +77,7 @@ HOLDOUT_BLOCKLIST_PATTERNS: tuple[str, ...] = (
     "you raise me up",
 )
 
-# 26 closed OpenScore Lieder MuseScore IDs from ddkolja/dieza-omr/testsets/closed.json (U-24)
+# 26 closed OpenScore Lieder MuseScore IDs synced with configs/holdout_closed.json (U-24)
 OPENSCORE_LIEDER_HOLDOUT_IDS: tuple[str, ...] = (
     "4945676",
     "4981984",

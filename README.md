@@ -1,10 +1,9 @@
 # dieza-unet-v7+ — R&D и обучение нового поколения OMR + встроенного OCR текста
 
-Репозиторий разработки, подготовки данных (`PDMX` + XML-инъекция кириллицы/церковнославянского), обучения на GPU (**локальная рабочая станция 64 ГБ** · **Vertex AI A100/H100** · Colab для smoke) и экспорта ONNX-моделей семейства **`dieza-unet-v7+`** для проекта `dieza-omr`.
+Репозиторий разработки, подготовки данных (`PDMX` + XML-инъекция кириллицы/церковнославянского), обучения на GPU (**локальная рабочая станция 64 ГБ** · **Vertex AI A100/H100** · Colab для smoke) и экспорта ONNX-моделей семейства **`dieza-unet-v7+`**.
 
 - **Базовая рабочая модель для сравнения:** `dieza-unet-v6.onnx` (`~7.76M` пар., 24 класса, softmax, внешний Tesseract).
 - **Полный архитектурный и учебный план:** [docs/DIEZA_UNET_V7_PLAN.md](docs/DIEZA_UNET_V7_PLAN.md).
-- **Как обучать (три среды):** [docs/TRAINING.md](docs/TRAINING.md).
 - **Мониторинг обучения и прогноз развития модели:** [docs/MONITORING.md](docs/MONITORING.md) (инженерная спецификация) и [docs/MONITORING_THEORY.md](docs/MONITORING_THEORY.md) (справочник формул с примерами).
 - **План чистки и упрощения архитектуры (когда применять):** [docs/CLEANUP_PLAN.md](docs/CLEANUP_PLAN.md).
 - **Отклонённые модели распознавания** (почему готовые VLM `PaddleOCR-VL-1.8` и `Qwen3-VL-2B` не подошли для OMR): [docs/archive/](docs/archive/).
@@ -13,8 +12,16 @@
 
 ### 1. Подготовка датасета PDMX и локальное обучение (GPU 64 ГБ)
 
+Установка (`uv`, Python 3.11; PyTorch под CUDA, ROCm или XPU — см. `pytorch.org/get-started`; `onnxconverter-common` ставится отдельно, т.к. его нет в `pyproject.toml`):
+
 ```bash
-# Собрать шарды PDMX один раз локально на всех ядрах CPU
+uv venv --python 3.11
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/<cu124|rocm6.2|xpu>
+uv pip install -e ".[train,data,dev]" onnxconverter-common
+```
+
+```bash
+# Собрать шарды PDMX один раз локально на всех ядрах CPU (альтернатива: скопировать из MyDrive/dieza-unet-v7/shards/{train,val,test} в data/shards/)
 python scripts/train_local.py --config configs/v7_0_base_dropin.yaml --build-pdmx --max-scores 8000 --build-only
 
 # Запустить обучение с автоподбором профиля GPU, автодокачкой last.pt и экспортом ONNX
@@ -26,6 +33,9 @@ python scripts/train_local.py --config configs/v7_5_multilabel_base.yaml --init-
 # Dry-run: показать выбранный профиль GPU и итоговые команды без запуска
 python scripts/train_local.py --config configs/v7_5_multilabel_large.yaml --dry-run
 ```
+
+- Общий лаунчер [`src/dieza_unet_v7/launch.py`](src/dieza_unet_v7/launch.py) задаёт пресеты `batch_size × grad_accum` по VRAM (`16gb`–`80gb`, эффективный батч `16`), авто-резюм из `last.pt` (`--force-restart` начинает заново) и OOM back-off.
+- Apple MPS не сообщает объём памяти — передайте `--profile 64gb` явно; на MPS обучение идёт в FP32 (BF16 AMP включён на CUDA/ROCm `cc ≥ 8.0` и Intel XPU).
 
 ### 2. Прямой запуск `scripts/train.py` и быстрый smoke-тест
 
@@ -49,6 +59,11 @@ python scripts/train.py \
 
 ### 3. Обучение в Vertex AI (`A100` / `H100`, Spot)
 
+Однократная подготовка GCP:
+1. Проект с billing-аккаунтом, куда зачисляются кредиты AI Ultra (`developers.google.com/program/my-benefits`); включить **Vertex AI API**, **Cloud Build API**, **Artifact Registry API**.
+2. Квоты GPU для custom training в регионе (по умолчанию `europe-west4`): `Custom model training Nvidia A100 GPUs per region` / `... A100 80GB ...` / `... H100 ...` и отдельно Spot-квоты (`Preemptible ...`; у нового проекта `0`).
+3. Бакет в том же регионе и авторизация: `gcloud storage buckets create gs://<bucket> --location=europe-west4`, `gcloud auth login`, `gcloud config set project <project>`.
+
 ```bash
 # 1) Один раз собрать образ и загрузить шарды в GCS
 python scripts/vertex_submit.py build-image --project YOUR_PROJECT --region europe-west4
@@ -62,6 +77,10 @@ python scripts/vertex_submit.py submit \
 # 3) Смотреть логи задачи
 python scripts/vertex_submit.py logs --project YOUR_PROJECT --region europe-west4 --job JOB_ID
 ```
+
+- `--gpu`: `a100-40` (`a2-highgpu-1g`), `a100-80` (`a2-ultragpu-1g`), `h100-80` (`a3-highgpu-1g`, обычно только со `--strategy spot` или `flex-start`).
+- `--strategy`: `on-demand` (по умолчанию), `spot`, `flex-start` (ждёт свободную мощность до `--max-wait-hours`); `--dry-run` сохраняет spec в `runs/vertex/*.json` без запуска.
+- Ориентировочный бюджет (on-demand + наценка Vertex; сверить в Pricing Calculator): `A100 40 ГБ` ≈ `$4/ч`, `A100 80 ГБ` ≈ `$5–6/ч`, `H100` ≈ `$11–13/ч`; Spot в 2–3× дешевле (`$100/мес` кредитов ≈ `20–25 ч` on-demand или `50+ ч` на Spot для A100 40 ГБ).
 
 ---
 
@@ -170,7 +189,7 @@ python scripts/monitor_report.py \
   --latency-ms 42.0 \
   --weights-sha256 "<sha256_onnx>" \
   --reference-sha256 "<sha256_ref_musicxml>" \
-  --go-builder-version "dieza-omr@<git_sha>" \
+  --go-builder-version "omr-engine@<git_sha>" \
   --tiling-params "tile=768,overlap=128,blend=hann,dpi=300" \
   --closed-tickets T-yo,T-slur \
   --out runs/report.html

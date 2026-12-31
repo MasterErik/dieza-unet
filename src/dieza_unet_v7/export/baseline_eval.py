@@ -90,7 +90,7 @@ def make_hann_window_2d(
 
 
 def _tile_starts(dim: int, tile: int, step: int) -> list[int]:
-    """Compute sliding-window tile start coordinates matching dieza-omr/go/internal/ml/segment.go."""
+    """Compute sliding-window tile start coordinates matching the external Go tiling contract."""
     if dim <= tile:
         return [0]
     starts = list(range(0, dim - tile + 1, step))
@@ -116,7 +116,7 @@ def _sigmoid(logits: np.ndarray) -> np.ndarray:
 def _prepare_grayscale_float32(gray_img: np.ndarray) -> np.ndarray:
     """Convert input grayscale image to float32 [H, W] in [0, 1] (white=1.0, ink=0.0).
 
-    Matches C:\\go\\dieza-omr\\go\\internal\\ml\\segment.go normalization (`float32(gray) / 255.0`).
+    Matches the v6 normalization contract (`float32(gray) / 255.0`).
     """
     arr = np.asarray(gray_img)
     if arr.ndim == 3:
@@ -139,7 +139,7 @@ def _prepare_grayscale_float32(gray_img: np.ndarray) -> np.ndarray:
 class TiledOnnxSegmenter:
     """Sliding-window ONNX Runtime segmenter with 2D Hann or uniform Mean tile blending.
 
-    Uses the exact pixel normalization of dieza-unet-v6.onnx (`dieza-omr/go/internal/ml/segment.go`):
+    Uses the exact pixel normalization of dieza-unet-v6.onnx:
     grayscale float32 in [0.0, 1.0] where white background = 1.0 and black ink = 0.0,
     padded with white (1.0) up to multiples of 32.
     """

@@ -1,7 +1,7 @@
 """Verovio + resvg_py Multi-Label SVG renderer for dieza-unet-v7+.
 
 Renders MusicXML (.xml / .mxl) scores in-process via Verovio, isolates every SVG leaf
-drawing element via ``display="none"`` (matching C:\\go\\dieza-omr\\go\\internal\\ml\\synthsvg.go
+drawing element via ``display="none"`` (preserving v6 class semantics
 1:1 for classes 0..23 and extending to v7 classes 24..31), and extracts:
   - Grayscale engraving image (uint8 [H, W], white=255, black=0)
   - 32-class Multi-Label uint32 [H, W] bitmask (preserving all symbol overlaps)
@@ -553,7 +553,7 @@ def render_musicxml_to_svgs(
 def _classify_svg_leaf(tag: str, href: str, class_stack: list[frozenset[str]]) -> int:
     """Map an SVG leaf drawing element to its V7_CLASSES index (0..30).
 
-    Follows C:\\go\\dieza-omr\\go\\internal\\ml\\synthsvg.go for classes 0..23,
+    Follows v6 class semantics for indices 0..23,
     and separates v7 classes 24..30 (Slur, Tie, Hairpin, Dynamic, Accent, BarNumber, ClefC).
     """
     glyph = href.lstrip("#").split("-", 1)[0] if href else ""

@@ -1,7 +1,7 @@
 # Система мониторинга, оценки и прогнозирования развития `dieza-unet-v7+`
 
 **Статус:** спецификация и реализация (`v1.1`, 2026-12-30, актуализировано по ревью [MONITORING_REVIEW.md](MONITORING_REVIEW.md))  
-**Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн Go E2E замеров `v6`)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [TRAINING.md](TRAINING.md) · [trouble.md](trouble.md)
+**Связанные документы:** [MONITORING_THEORY.md](MONITORING_THEORY.md) *(справочник формул с примерами)* · [MONITORING_REVIEW.md](MONITORING_REVIEW.md) *(ревью и критерии готовности M1)* · [registry/dieza-unet-v6.json](../registry/dieza-unet-v6.json) *(бейзлайн Go E2E замеров `v6`)* · [DIEZA_UNET_V7_PLAN.md](DIEZA_UNET_V7_PLAN.md) · [README.md](../README.md) · [trouble.md](trouble.md)
 
 ---
 
@@ -97,7 +97,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
   1. `mIoU_v6_core5`: среднее IoU по 5 базовым редким классам (`Sharp, Flat, Natural, Dot, Flag`) после проекции `V7_TO_V6_FOLD` на **замороженном** `val`-наборе.
   2. `mIoU_v6_all23`: среднее IoU по всем 23 foreground-классам `v6` (без `BG`).
   3. `canary`: фиксированные 3–5 реальных хоровых сканов (`--holdout-scans-dir`).
-  4. **Внешний бизнес-якорь (Go `dieza-omr`):** `sosna_eval`, `probev36`, `omr-bench` на эталонных партитурах (Висков, «Сосна» Танеева, Архангельский, Сисаск) — фиксируются в Git-реестре `registry/<run_id>.json` после экспорта ONNX.
+  4. **Внешний бизнес-якорь (Go E2E):** `sosna_eval`, `probev36`, `omr-bench` на эталонных партитурах (Висков, «Сосна» Танеева, Архангельский, Сисаск) — фиксируются в Git-реестре `registry/<run_id>.json` после экспорта ONNX.
 - **Фазовый контур (`Work Suite` — специфичен для текущей фазы):**
   - `v7.0`: `mIoU_v6_core5`, per-stratum IoU (`choral/keyboard/complex/other`).
   - `v7.5a`: `mIoU_v7_extra8` (8 новых классов), `overlap_pixel_f1`, калибровка порогов Sigmoid.
@@ -112,7 +112,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
    - Оценка экспортированного `.onnx` на **замороженных `val`-шардах** PDMX (`mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, `overlap_pixel_f1`, метрики Head 2 / Head 3).
    - Проверка числового паритета **`PyTorch EMA vs onnxruntime`** (`ort_max_abs_diff < 1e-4`), деградация квантизации `int8_miou_delta`.
    - Замер чистой задержки инференса `latency_ms` на страницу/тайл и шовности сшивки (`seam_diff_pct`).
-2. **Уровень 2 — End-to-End Go MusicXML assembly evaluation (`dieza-omr`: `probev36`, `omr-bench`, `sosna_eval`):**
+2. **Уровень 2 — End-to-End Go MusicXML assembly evaluation (внешний Go-движок: `probev36`, `omr-bench`, `sosna_eval`):**
    - Полный прогон неизменённых исходников через Go-воркер до конечного MusicXML и сверка с проверенными эталонами.
    - **`sosna_score` (сырая дробь + обязательный разбор):** основным числом остаётся **сырая дробь** (для `v6`: `334/449` = `0.7439`) без скрытых поправок; отдельно рядом фиксируются:
      - счёт по партиям **`P1–P3`** (на `v6`: сопрано `116/116`, альт `107/107`, тенор `111/111`);
@@ -123,7 +123,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
    - **Обязательные provenance-метаданные** для каждого Go E2E замера в `registry/<run_id>.json`:
      - `weights_sha256` — SHA-256 файла весов `.onnx`;
      - `reference_sha256` — SHA-256 эталонного MusicXML (или манифеста набора эталонов);
-     - `go_builder_version` — коммит/версия Go-сборщика `dieza-omr` (и версия `onnxruntime`);
+     - `go_builder_version` — коммит/версия внешнего Go-сборщика (и версия `onnxruntime`);
      - `tiling_params` — параметры тайлинга и склейки (`tile_size`, `overlap`, `blend`, DPI) + время обработки страницы (`latency_ms` / `page_time_sec`).
 
 ### 3.3. Протокол смены формулы оценки (Shadow / Bridge Rule)
@@ -305,7 +305,7 @@ DiezaTrainer (шаги + валидация + canary + сырые TP/FP/FN)
 | **1. Оптимизация и железо** | Каждые 25–50 шагов | `lr`, `grad_norm_{total,encoder,omr,geom,text}`, `grad_clip_rate`, `loss_share_*`, `nan_skipped`, `ema_param_delta`, `ema_vs_raw_val_gap`, `data_wait_ratio`, `step_time_ms`, `vram_peak_gb` | Ловит конфликт голов в Multi-Task (`v7.5b`/`v7.8`), перегретый LR, узкое место CPU на распаковке `.tar`/`zlib`, чрезмерный `ema_decay` на коротких фазах (`v8.0`, 10 эпох) |
 | **2. Сегментация OMR** | Каждую эпоху | Per-class `Precision / Recall / IoU` (из сырых `TP/FP/FN`), `mIoU_v6_core5`, `mIoU_v6_all23`, `mIoU_v7_extra8`, **`overlap_pixel_f1`**, разбивка по 4 стратам PDMX, калибровка `ECE` и оптимальные пороги $\tau_c^*$ для Sigmoid | Показывает, не раздувает ли Tversky ($\alpha=0.3, \beta=0.7$) ложноположительные маски; разделяет качество на хоре vs клавире; подбирает per-class пороги для `GridU32` |
 | **3. Геометрия и OCR** | Каждую эпоху | `geom_endpoint_f1`, `geom_pair_f1` (отдельно короткие `tie` vs длинные `slur`, центр vs край тайла), `geom_offset_mae_px`, `geom_stem_miou`; **`oracle_cer`** vs **`pred_box_cer`**, `box_f1`, **`ctc_blank_ratio`** *(без padding)*, **`ctc_empty_pred_ratio`**, **`diacritic_acc`** (`ё/й/ѣ/і/ѳ/ѵ`), топ-20 худших слов (`GT vs Pred`) | `pred_box_cer − oracle_cer` точно разделяет ошибки детектора боксов и ошибки текстовой головы; пара `ctc_blank_ratio` + `ctc_empty_pred_ratio` + `oracle_cer` отличает реальный коллапс CTC от коротких 1-символьных слов; `diacritic_acc` контролирует тикет `T-yo` |
-| **4. Реальные сканы и прод** | Раз в 5 эпох + релиз | `canary.mean_entropy`, `canary.uncertain_frac` ($0.2 < p < 0.8$), **`canary.epoch_stability_iou`** (IoU предсказаний эпохи $t$ vs $t-5$ без разметки), `seam_diff_pct` (Ханн vs Mean), `ort_max_abs_diff`, `latency_ms`, Go `sosna_eval` + `exact_measures` | Измеряет domain shift «синтетика PDMX → реальные сканы» без ручной разметки, стабилизацию весов и финальный эффект в `dieza-omr` |
+| **4. Реальные сканы и прод** | Раз в 5 эпох + релиз | `canary.mean_entropy`, `canary.uncertain_frac` ($0.2 < p < 0.8$), **`canary.epoch_stability_iou`** (IoU предсказаний эпохи $t$ vs $t-5$ без разметки), `seam_diff_pct` (Ханн vs Mean), `ort_max_abs_diff`, `latency_ms`, Go `sosna_eval` + `exact_measures` | Измеряет domain shift «синтетика PDMX → реальные сканы» без ручной разметки, стабилизацию весов и финальный эффект во внешнем Go-движке |
 
 ### 4.2. Диагностическая матрица «симптом → причина → действие»
 

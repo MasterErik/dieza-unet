@@ -1,5 +1,5 @@
 {
-  "description": "Closed holdout scores excluded from PDMX train/val (synced from ddkolja/dieza-omr testsets/closed.json without coupling Python/Go pipelines).",
+  "description": "Closed holdout scores excluded from PDMX train/val (standalone JSON list without coupling Python/Go pipelines).",
   "openscore_lieder_musescore_ids": [
     "4945676",
     "4981984",

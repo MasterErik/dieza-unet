@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare ONNX segmentation models on the same held-out pages, class by class.
 
-Every model sees whole pages through the same tiling as ``dieza-omr`` and is scored in the 24 ``v6``
+Every model sees whole pages through the same tiling contract and is scored in the 24 ``v6``
 classes, so ``v6``, ``v7.0`` and the multi-label ``v7.5+`` are directly comparable:
 
     python scripts/compare_models.py --test-dir data/shards/test \
