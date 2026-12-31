@@ -157,6 +157,7 @@ class TiledOnnxSegmenter:
         blank_dark_thresh: float = 0.002,
         hann_floor: float = 1e-3,
         class_names: Sequence[str] | None = None,
+        num_threads: int | None = None,
     ) -> None:
         if blend not in ("hann", "mean"):
             raise ValueError(f"blend must be 'hann' or 'mean', got {blend!r}")
@@ -176,7 +177,10 @@ class TiledOnnxSegmenter:
         self.blank_dark_thresh = float(blank_dark_thresh)
         self.hann_floor = float(hann_floor)
 
-        self.session = ort.InferenceSession(str(self.onnx_path), providers=["CPUExecutionProvider"])
+        opts = ort.SessionOptions()
+        if num_threads is not None:
+            opts.intra_op_num_threads = int(num_threads)
+        self.session = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         self.output_names = [o.name for o in self.session.get_outputs()]
         self.output_name = self.output_names[0]
