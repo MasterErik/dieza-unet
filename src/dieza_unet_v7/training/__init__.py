@@ -9,6 +9,7 @@ from dieza_unet_v7.training.forecast import (
     append_registry_entry,
     apply_transfer_dip,
     backtest_run_forecast,
+    build_training_run_registry_entry,
     compute_error_reduction,
     compute_readiness_radar,
     compute_scaling_2x2_deltas,
@@ -30,6 +31,8 @@ from dieza_unet_v7.training.forecast import (
     normal_cdf,
     project_error_reduction_budget,
     recompute_epoch_metrics,
+    reconstruct_epoch_records_from_registry,
+    record_training_run_to_registry,
     resolve_phase_config,
 )
 from dieza_unet_v7.training.losses import (
@@ -111,6 +114,7 @@ __all__ = [
     "apply_transfer_dip",
     "backtest_run_forecast",
     "build_run_manifest",
+    "build_training_run_registry_entry",
     "check_run_watchdog",
     "collect_worst_ocr_examples",
     "composite_checkpoint_score",
@@ -158,6 +162,8 @@ __all__ = [
     "project_error_reduction_budget",
     "project_multilabel_to_v6_indices",
     "recompute_epoch_metrics",
+    "reconstruct_epoch_records_from_registry",
+    "record_training_run_to_registry",
     "resolve_next_attempt_id",
     "resolve_phase_config",
 ]

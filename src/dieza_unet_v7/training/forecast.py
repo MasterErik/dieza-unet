@@ -298,6 +298,355 @@ def append_registry_entry(registry_path: str | Path, entry: Mapping[str, Any]) -
 
 
 # ---------------------------------------------------------------------------
+# Cross-Machine Training Run Registry Snapshot & Reconstruction
+# ---------------------------------------------------------------------------
+
+_CURVE_SCALAR_MAP: tuple[tuple[str, str], ...] = (
+    ("train_loss", "train_loss"),
+    ("val_loss", "val_loss"),
+    ("miou_v6_core5", "miou_v6_core5"),
+    ("miou_v6_all23", "miou_v6_all23"),
+    ("miou_rare", "miou_rare"),
+    ("miou_v7_extra8", "miou_v7_extra8"),
+    ("overlap_pixel_f1", "overlap_pixel_f1"),
+    ("geom_endpoint_f1", "geom_endpoint_f1"),
+    ("geom_pair_f1", "geom_pair_f1"),
+    ("geom_offset_mae_px", "geom_offset_mae_px"),
+    ("geom_stem_miou", "geom_stem_miou"),
+    ("oracle_cer", "oracle_cer"),
+    ("pred_box_cer", "pred_box_cer"),
+    ("box_f1", "box_f1"),
+    ("diacritic_acc", "diacritic_acc"),
+    ("ctc_blank_ratio", "ctc_blank_ratio"),
+    ("ctc_empty_pred_ratio", "ctc_empty_pred_ratio"),
+    ("score", "score"),
+    ("raw_score", "raw_score"),
+    ("ema_vs_raw_gap", "ema_vs_raw_gap"),
+    ("gpu_hours_cum", "gpu_hours_cum"),
+    ("canary_mean_entropy", "canary.mean_entropy"),
+    ("canary_uncertain_frac", "canary.uncertain_frac"),
+    ("canary_epoch_stability_iou", "canary.epoch_stability_iou"),
+    ("canary_mean_fg_fraction", "canary.mean_fg_fraction"),
+)
+
+
+def _sanitize_portable_config_path(raw: Any) -> str | None:
+    """Keep config references portable (relative ``configs/...`` or basename; never local drive/home paths)."""
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("\\", "/")
+    if not s:
+        return None
+    low = s.lower()
+    marker = "/configs/"
+    if marker in low:
+        idx = low.rfind(marker)
+        return s[idx + 1 :]
+    if low.startswith("configs/"):
+        return s
+    return Path(s).name
+
+
+def _finite_float(v: Any, digits: int = 6) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return round(fv, digits)
+
+
+def _read_dedup_run_epochs(run_dir: Path) -> list[dict[str, Any]]:
+    """Read and deduplicate ``epochs.jsonl`` (or legacy ``history.jsonl``) from a run directory."""
+    src = run_dir / "epochs.jsonl"
+    if not src.is_file():
+        src = run_dir / "history.jsonl"
+    if not src.is_file():
+        return []
+    by_ep: dict[int, dict[str, Any]] = {}
+    for idx, line in enumerate(src.read_text(encoding="utf-8").splitlines()):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            ep = int(obj.get("epoch", idx))
+            by_ep[ep] = obj
+    return [by_ep[ep] for ep in sorted(by_ep)]
+
+
+def build_training_run_registry_entry(
+    run_dir: str | Path,
+    *,
+    run_id: str | None = None,
+    change_tag: str | None = None,
+    change_category: str | None = None,
+    notes: str | None = None,
+    include_epoch_curve: bool = True,
+) -> dict[str, Any]:
+    """Build a compact, Git-friendly, privacy-safe evolution snapshot from a training run directory.
+
+    Includes strictly scalar metrics, provenance hashes, scaling-law metadata ``(num_params,
+    num_train_samples)``, and a compact scalar ``epoch_curve`` so ``scripts/monitor_report.py``
+    can reconstruct full model evolution curves, forecasts, backtests, 2x2 scaling deltas, and
+    Readiness Radar on any fresh machine with only ``git pull``.
+
+    Never includes weights, images, raw ``raw_stats`` pixel tables, OCR text snippets, or local
+    filesystem paths to copyrighted holdout scans.
+    """
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        raise FileNotFoundError(f"Training run directory does not exist: {rdir}")
+
+    manifest: dict[str, Any] = {}
+    manifest_path = rdir / "run_manifest.json"
+    if manifest_path.is_file():
+        try:
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                manifest = parsed
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    epochs = _read_dedup_run_epochs(rdir)
+    if not epochs:
+        raise ValueError(f"No epoch records found in {rdir} (expected epochs.jsonl or history.jsonl)")
+
+    last_ep = epochs[-1]
+    resolved_run_id = str(run_id or manifest.get("run_id") or rdir.name).strip() or rdir.name
+
+    # Identify best epoch by finite composite score (fallback to last epoch)
+    best_ep = last_ep
+    best_score_val: float | None = None
+    for rec in epochs:
+        sc = extract_metric_value(rec, "score")
+        if sc is not None and math.isfinite(sc) and (best_score_val is None or sc >= best_score_val):
+            best_score_val = float(sc)
+            best_ep = rec
+
+    # Compact per-epoch scalar curve (~3-6 KB for 50 epochs)
+    epoch_curve: list[dict[str, Any]] = []
+    if include_epoch_curve:
+        for idx, rec in enumerate(epochs):
+            pt: dict[str, Any] = {"epoch": int(rec.get("epoch", idx))}
+            for out_k, metric_k in _CURVE_SCALAR_MAP:
+                v = extract_metric_value(rec, metric_k)
+                fv = _finite_float(v)
+                if fv is not None:
+                    pt[out_k] = fv
+            epoch_curve.append(pt)
+
+    # Extract latest scalar per-stratum mIoU (strictly numeric)
+    per_stratum: dict[str, float] = {}
+    pm = last_ep.get("phase_metrics") if isinstance(last_ep.get("phase_metrics"), Mapping) else {}
+    raw_strata = pm.get("per_stratum_miou_rare") or last_ep.get("per_stratum_miou_rare")
+    if isinstance(raw_strata, Mapping):
+        for sk, sv in sorted(raw_strata.items()):
+            fv = _finite_float(sv)
+            if fv is not None:
+                per_stratum[str(sk)] = fv
+
+    # Extract latest online forecast summary (strictly scalar)
+    fc_summary: dict[str, Any] | None = None
+    raw_fc = last_ep.get("forecast")
+    if isinstance(raw_fc, Mapping):
+        fc_summary = {
+            "status": str(raw_fc.get("status") or ""),
+            "stage": str(raw_fc.get("stage") or ""),
+            "target_metric": str(raw_fc.get("target_metric") or ""),
+            "expected_now": _finite_float(raw_fc.get("expected_now")),
+            "pred_final": _finite_float(raw_fc.get("pred_final")),
+            "pred_final_std": _finite_float(raw_fc.get("pred_final_std")),
+            "z_score": _finite_float(raw_fc.get("z_score"), digits=4),
+            "gate_reach_prob": _finite_float(raw_fc.get("gate_reach_prob"), digits=4),
+        }
+
+    resolved_cat = str(
+        change_category or manifest.get("change_category") or "training"
+    ).strip() or "training"
+
+    def _m(key: str) -> float | None:
+        return _finite_float(extract_metric_value(last_ep, key))
+
+    entry: dict[str, Any] = {
+        "schema_version": REGISTRY_SCHEMA_VERSION,
+        "kind": "training_run",
+        "run_id": resolved_run_id,
+        "phase": str(manifest.get("phase") or "unknown"),
+        "profile": str(manifest.get("profile") or "unknown"),
+        "experiment": str(manifest.get("experiment") or resolved_run_id),
+        "environment": manifest.get("environment"),
+        "device": manifest.get("device"),
+        "precision": manifest.get("precision"),
+        "num_classes": manifest.get("num_classes"),
+        "num_params": manifest.get("num_params"),
+        "num_train_samples": manifest.get("num_train_samples"),
+        "activation": manifest.get("activation"),
+        "geom_head": manifest.get("geom_head"),
+        "text_head": manifest.get("text_head"),
+        "git_sha": manifest.get("git_sha"),
+        "git_branch": manifest.get("git_branch"),
+        "git_dirty": manifest.get("git_dirty"),
+        "config_path": _sanitize_portable_config_path(manifest.get("config_path")),
+        "config_hash": manifest.get("config_hash"),
+        "dataset_fingerprint": manifest.get("dataset_fingerprint"),
+        "val_fingerprint": manifest.get("val_fingerprint"),
+        "parent_run_id": manifest.get("parent_run_id"),
+        "init_mode": manifest.get("init_mode"),
+        "transfer_ratio": _finite_float(manifest.get("transfer_ratio"), digits=4),
+        "change_tag": change_tag if change_tag is not None else manifest.get("change_tag"),
+        "change_category": resolved_cat,
+        "notes": notes if notes is not None else manifest.get("notes"),
+        "metric_schema_version": int(
+            last_ep.get("metric_schema_version") or manifest.get("metric_schema_version") or 1
+        ),
+        "created_at_utc": str(
+            manifest.get("created_at_utc") or last_ep.get("timestamp_utc") or datetime.now(UTC).isoformat()
+        ),
+        "recorded_at_utc": datetime.now(UTC).isoformat(),
+        "epochs_completed": len(epochs),
+        "epochs_planned": int(
+            last_ep.get("epochs_planned") or manifest.get("epochs_planned") or len(epochs)
+        ),
+        "best_epoch": int(best_ep.get("epoch", len(epochs) - 1)),
+        "best_score": _finite_float(best_score_val),
+        "global_step": last_ep.get("global_step") or manifest.get("global_step"),
+        "gpu_hours_cum": _m("gpu_hours_cum"),
+        "train_loss": _m("train_loss"),
+        "val_loss": _m("val_loss"),
+        "anchor": {
+            "miou_v6_core5": _m("miou_v6_core5"),
+            "miou_v6_all23": _m("miou_v6_all23"),
+        },
+        "miou_rare": _m("miou_rare"),
+        "miou_v7_extra8": _m("miou_v7_extra8"),
+        "overlap_pixel_f1": _m("overlap_pixel_f1"),
+        "per_stratum_miou_rare": per_stratum or None,
+        "geom_endpoint_f1": _m("geom_endpoint_f1"),
+        "geom_pair_f1": _m("geom_pair_f1"),
+        "geom_offset_mae_px": _m("geom_offset_mae_px"),
+        "geom_stem_miou": _m("geom_stem_miou"),
+        "oracle_cer": _m("oracle_cer"),
+        "pred_box_cer": _m("pred_box_cer"),
+        "box_f1": _m("box_f1"),
+        "diacritic_acc": _m("diacritic_acc"),
+        "score": _m("score"),
+        "raw_score": _m("raw_score"),
+        "ema_vs_raw_gap": _m("ema_vs_raw_gap"),
+        "forecast_summary": fc_summary,
+        "epoch_curve": epoch_curve,
+    }
+    return entry
+
+
+def record_training_run_to_registry(
+    run_dir: str | Path,
+    registry_path: str | Path = DEFAULT_REGISTRY_DIR,
+    *,
+    run_id: str | None = None,
+    change_tag: str | None = None,
+    change_category: str | None = None,
+    notes: str | None = None,
+    include_epoch_curve: bool = True,
+) -> tuple[Path, dict[str, Any]]:
+    """Persist a completed training run's evolution snapshot into ``registry/<run_id>.json``."""
+    entry = build_training_run_registry_entry(
+        run_dir,
+        run_id=run_id,
+        change_tag=change_tag,
+        change_category=change_category,
+        notes=notes,
+        include_epoch_curve=include_epoch_curve,
+    )
+    target = append_registry_entry(registry_path, entry)
+    return target, entry
+
+
+def reconstruct_epoch_records_from_registry(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Reconstruct ``epochs.jsonl``-compatible records from a ``training_run`` registry snapshot.
+
+    Used by ``scripts/monitor_report.py`` on fresh machines where local ``runs/`` is empty so
+    historical training runs still render trajectories, MAP forecasts, backtests, and scaling laws.
+    """
+    raw_curve = entry.get("epoch_curve")
+    if not isinstance(raw_curve, list) or not raw_curve:
+        return []
+
+    schema_ver = int(entry.get("metric_schema_version") or 1)
+    total_pts = len(raw_curve)
+    per_stratum = (
+        dict(entry["per_stratum_miou_rare"])
+        if isinstance(entry.get("per_stratum_miou_rare"), Mapping)
+        else None
+    )
+
+    records: list[dict[str, Any]] = []
+    for idx, pt in enumerate(raw_curve):
+        if not isinstance(pt, Mapping):
+            continue
+        ep_idx = int(pt.get("epoch", idx))
+        phase_metrics: dict[str, Any] = {}
+        for k in (
+            "miou_rare",
+            "miou_v7_extra8",
+            "overlap_pixel_f1",
+            "geom_endpoint_f1",
+            "geom_pair_f1",
+            "geom_offset_mae_px",
+            "geom_stem_miou",
+            "oracle_cer",
+            "pred_box_cer",
+            "box_f1",
+            "diacritic_acc",
+            "ctc_blank_ratio",
+            "ctc_empty_pred_ratio",
+        ):
+            if pt.get(k) is not None:
+                phase_metrics[k] = pt[k]
+        if idx == total_pts - 1 and per_stratum:
+            phase_metrics["per_stratum_miou_rare"] = dict(per_stratum)
+
+        canary: dict[str, Any] = {}
+        for c_src, c_dst in (
+            ("canary_mean_entropy", "mean_entropy"),
+            ("canary_uncertain_frac", "uncertain_frac"),
+            ("canary_epoch_stability_iou", "epoch_stability_iou"),
+            ("canary_mean_fg_fraction", "mean_fg_fraction"),
+        ):
+            if pt.get(c_src) is not None:
+                canary[c_dst] = pt[c_src]
+
+        rec: dict[str, Any] = {
+            "epoch": ep_idx,
+            "metric_schema_version": schema_ver,
+            "gpu_hours_cum": pt.get("gpu_hours_cum"),
+            "train": {"loss": pt.get("train_loss")},
+            "val": {
+                "loss": pt.get("val_loss"),
+                "score": pt.get("score"),
+                "raw_score": pt.get("raw_score"),
+                "ema_vs_raw_gap": pt.get("ema_vs_raw_gap"),
+            },
+            "anchor": {
+                "miou_v6_core5": pt.get("miou_v6_core5"),
+                "miou_v6_all23": pt.get("miou_v6_all23"),
+            },
+            "phase_metrics": phase_metrics,
+        }
+        if canary:
+            rec["canary"] = canary
+        records.append(rec)
+
+    return records
+
+
+# ---------------------------------------------------------------------------
 # Micro-level Curve Families
 # ---------------------------------------------------------------------------
 

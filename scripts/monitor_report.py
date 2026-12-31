@@ -54,6 +54,7 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from dieza_unet_v7.constants import V6_CLASSES, V7_CLASSES
+from dieza_unet_v7.launch import sync_telemetry_from_remote, sync_telemetry_to_remote
 from dieza_unet_v7.training.forecast import (
     DEFAULT_REGISTRY_DIR,
     DEFAULT_TRAJECTORIES_PATH,
@@ -70,6 +71,8 @@ from dieza_unet_v7.training.forecast import (
     load_registry,
     metric_to_logit,
     recompute_epoch_metrics,
+    reconstruct_epoch_records_from_registry,
+    record_training_run_to_registry,
     resolve_phase_config,
 )
 from dieza_unet_v7.training.metrics import (
@@ -866,7 +869,61 @@ def analyze_runs(
     """Run full micro + macro monitoring analysis across discovered runs and registry milestones."""
     thresholds = trajectories.get("thresholds") if isinstance(trajectories.get("thresholds"), Mapping) else {}
     e_floor_default = float(thresholds.get("e_floor_default", 0.05))
-    sorted_bundles = sorted(run_bundles, key=lambda b: (str(b.get("created_at_utc", "")), str(b.get("run_id", ""))))
+
+    # Reconstruct virtual run bundles for historical training runs recorded in registry/
+    # when their local runs/<run_id>/ directory is absent (e.g. fresh machine after git pull).
+    local_run_ids = {str(b.get("run_id") or "").strip() for b in run_bundles if str(b.get("run_id") or "").strip()}
+    reg_training_by_id: dict[str, dict[str, Any]] = {}
+    for reg in registry_entries:
+        rid = str(reg.get("run_id") or "").strip()
+        if not rid or rid in local_run_ids:
+            continue
+        is_tr = reg.get("kind") == "training_run" or (
+            isinstance(reg.get("epoch_curve"), list) and len(reg["epoch_curve"]) > 0
+        )
+        if not is_tr:
+            continue
+        merged_tr = reg_training_by_id.setdefault(rid, {})
+        for k, v in reg.items():
+            if v is not None or k not in merged_tr:
+                merged_tr[k] = v
+
+    combined_bundles: list[Mapping[str, Any]] = list(run_bundles)
+    for rid, tr_rec in reg_training_by_id.items():
+        recon_epochs = reconstruct_epoch_records_from_registry(tr_rec)
+        if not recon_epochs:
+            continue
+        tr_manifest: dict[str, Any] = {
+            "run_id": rid,
+            "phase": tr_rec.get("phase") or "unknown",
+            "profile": tr_rec.get("profile") or "unknown",
+            "experiment": tr_rec.get("experiment") or rid,
+            "change_tag": tr_rec.get("change_tag"),
+            "change_category": tr_rec.get("change_category") or "training",
+            "notes": tr_rec.get("notes"),
+            "parent_run_id": tr_rec.get("parent_run_id"),
+            "init_mode": tr_rec.get("init_mode"),
+            "git_sha": tr_rec.get("git_sha"),
+            "num_params": tr_rec.get("num_params"),
+            "num_train_samples": tr_rec.get("num_train_samples"),
+            "metric_schema_version": tr_rec.get("metric_schema_version", 1),
+            "created_at_utc": tr_rec.get("created_at_utc") or tr_rec.get("recorded_at_utc") or "",
+        }
+        combined_bundles.append(
+            {
+                "run_id": rid,
+                "run_dir": f"registry/{rid}.json",
+                "source": "registry",
+                "created_at_utc": str(tr_manifest["created_at_utc"]),
+                "manifest": tr_manifest,
+                "epochs": recon_epochs,
+                "steps": [],
+                "alerts": [],
+                "watchdog": None,
+            }
+        )
+
+    sorted_bundles = sorted(combined_bundles, key=lambda b: (str(b.get("created_at_utc", "")), str(b.get("run_id", ""))))
 
     analyzed_runs: list[dict[str, Any]] = []
     per_run_backtests: list[dict[str, Any]] = []
@@ -988,6 +1045,7 @@ def analyze_runs(
             {
                 "run_id": run_id,
                 "run_dir": bundle.get("run_dir"),
+                "source": str(bundle.get("source") or "run"),
                 "created_at_utc": bundle.get("created_at_utc"),
                 "phase": resolved_phase or phase_raw,
                 "phase_raw": phase_raw,
@@ -1068,15 +1126,21 @@ def analyze_runs(
             continue
 
         is_go_only = reg.get("kind") == "go_eval"
+        is_training_reg = reg.get("kind") == "training_run"
         phase_str = str(reg.get("phase") or "baseline")
         looks_baseline = (
             str(reg.get("change_category") or "").lower() == "baseline"
             or phase_str.lower() in ("v6", "baseline")
-            or "v6" in ext_id.lower()
-            or "baseline" in ext_id.lower()
+            or ("v6" in ext_id.lower() and not is_training_reg)
+            or ("baseline" in ext_id.lower() and not is_training_reg)
         )
-        default_cat = "baseline" if (looks_baseline or not is_go_only) else "go_eval"
-        default_status = "BASELINE" if (looks_baseline or not is_go_only) else "GO_EVAL"
+        fc_sum = reg.get("forecast_summary") if isinstance(reg.get("forecast_summary"), Mapping) else {}
+        if is_training_reg and not looks_baseline:
+            default_cat = "training"
+            default_status = str(fc_sum.get("status") or "RECORDED")
+        else:
+            default_cat = "baseline" if (looks_baseline or not is_go_only) else "go_eval"
+            default_status = "BASELINE" if (looks_baseline or not is_go_only) else "GO_EVAL"
 
         extra_m = dict(reg)
         go_ev: dict[str, Any] = {}
@@ -1164,8 +1228,9 @@ def analyze_runs(
     for ar in analyzed_runs:
         ar["error_reduction_fact"] = err_by_id.get(ar["run_id"])
 
-    # Scaling law E(N, D) across runs with both num_params and num_train_samples
+    # Scaling law E(N, D) across runs (local + registry-reconstructed + registry-only milestones)
     scaling_obs: list[dict[str, float]] = []
+    scaling_seen_ids: set[str] = set()
     for ar in analyzed_runs:
         n_p = ar.get("num_params")
         d_s = ar.get("num_train_samples")
@@ -1174,6 +1239,18 @@ def analyze_runs(
             m_v = ar["latest"].get("miou_rare")
         if n_p and d_s and m_v is not None:
             scaling_obs.append({"n_params": float(n_p), "n_samples": float(d_s), "metric": float(m_v)})
+            scaling_seen_ids.add(str(ar["run_id"]))
+    for node in external_by_id.values():
+        nid = str(node["run_id"])
+        if nid in scaling_seen_ids:
+            continue
+        em = node.get("extra_metrics") if isinstance(node.get("extra_metrics"), Mapping) else {}
+        n_p = em.get("num_params")
+        d_s = em.get("num_train_samples")
+        m_v = node.get("miou_v6_core5") if node.get("miou_v6_core5") is not None else node.get("miou_rare")
+        if n_p and d_s and m_v is not None:
+            scaling_obs.append({"n_params": float(n_p), "n_samples": float(d_s), "metric": float(m_v)})
+            scaling_seen_ids.add(nid)
     scaling_law = fit_scaling_law_nd(scaling_obs)
     scaling_2x2 = (
         dict(scaling_law["factorial_2x2"])
@@ -3131,7 +3208,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--blend", type=str, default="hann", choices=("hann", "mean"))
     parser.add_argument("--max-pages", type=int, default=None, help="Optional page cap for quick baseline checks")
     parser.add_argument("--change-tag", type=str, default=None)
+    parser.add_argument("--change-category", type=str, default=None)
     parser.add_argument("--notes", type=str, default=None)
+
+    # Cross-machine evolution persistence & lightweight telemetry sync
+    parser.add_argument(
+        "--record-run",
+        type=Path,
+        default=None,
+        help="Record a completed training run directory (scalar metrics + compact epoch_curve) into registry/<run_id>.json",
+    )
+    parser.add_argument(
+        "--pull-telemetry",
+        type=str,
+        default=None,
+        help="Pull lightweight telemetry (JSON/JSONL + tb/ + dvclive/, no .pt or canary PNGs) from gs://bucket/runs or shared dir into --runs-dir",
+    )
+    parser.add_argument(
+        "--push-telemetry",
+        type=str,
+        default=None,
+        help="Push lightweight telemetry (JSON/JSONL + tb/ + dvclive/, no .pt or canary PNGs) from --runs-dir to gs://bucket/runs or shared dir",
+    )
+    parser.add_argument(
+        "--sync-run-id",
+        type=str,
+        action="append",
+        default=None,
+        help="Optional run_id filter for --pull-telemetry / --push-telemetry (repeatable)",
+    )
 
     # Go acceptance importer mode (Stage M3 / Point #6)
     parser.add_argument(
@@ -3251,6 +3356,81 @@ def _open_in_pane(html_path: Path, title: str = "dieza-unet Monitoring Report") 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     registry_write_path = args.registry if args.registry is not None else DEFAULT_REGISTRY_DIR
+
+    if args.push_telemetry:
+        push_res = sync_telemetry_to_remote(
+            args.runs_dir,
+            args.push_telemetry,
+            run_ids=args.sync_run_id,
+        )
+        print(
+            f"[telemetry-push] {push_res['local']} -> {push_res['remote']} | "
+            f"runs={len(push_res['runs'])} synced={push_res['files_synced']} skipped={push_res['files_skipped']}",
+            flush=True,
+        )
+        if (
+            args.no_html
+            and args.out is None
+            and args.json_summary is None
+            and not args.check_watchdog
+            and not args.record_go_eval
+            and args.record_run is None
+            and args.eval_onnx_baseline is None
+            and not args.backtest
+            and not args.pull_telemetry
+        ):
+            return 0
+
+    if args.pull_telemetry:
+        pull_res = sync_telemetry_from_remote(
+            args.pull_telemetry,
+            args.runs_dir,
+            run_ids=args.sync_run_id,
+        )
+        print(
+            f"[telemetry-pull] {pull_res['remote']} -> {pull_res['local']} | "
+            f"runs={len(pull_res['runs'])} synced={pull_res['files_synced']} skipped={pull_res['files_skipped']}",
+            flush=True,
+        )
+        if (
+            args.no_html
+            and args.out is None
+            and args.json_summary is None
+            and not args.check_watchdog
+            and not args.record_go_eval
+            and args.record_run is None
+            and args.eval_onnx_baseline is None
+            and not args.backtest
+        ):
+            return 0
+
+    if args.record_run is not None:
+        reg_file, reg_entry = record_training_run_to_registry(
+            args.record_run,
+            registry_write_path,
+            run_id=args.run_id.strip() if args.run_id and args.run_id.strip() else None,
+            change_tag=args.change_tag,
+            change_category=args.change_category,
+            notes=args.notes,
+        )
+        core5 = (reg_entry.get("anchor") or {}).get("miou_v6_core5")
+        core5_s = f"{float(core5):.4f}" if isinstance(core5, (int, float)) else "-"
+        print(
+            f"[record-run] {reg_entry['run_id']} ({reg_entry['phase']}, "
+            f"{reg_entry['epochs_completed']}/{reg_entry['epochs_planned']} ep, "
+            f"v6_core5={core5_s}, curve_pts={len(reg_entry.get('epoch_curve') or ())}) -> {reg_file}",
+            flush=True,
+        )
+        if (
+            args.no_html
+            and args.out is None
+            and args.json_summary is None
+            and not args.check_watchdog
+            and not args.record_go_eval
+            and args.eval_onnx_baseline is None
+            and not args.backtest
+        ):
+            return 0
 
     watchdog_results: list[dict[str, Any]] | None = None
     watchdog_exit_code = 0

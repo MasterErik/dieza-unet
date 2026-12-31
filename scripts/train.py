@@ -38,7 +38,13 @@ if str(_SRC_DIR) not in sys.path:
 from dieza_unet_v7.constants import GEOM_CHANNELS, V7_CLASSES
 from dieza_unet_v7.launch import GCSCheckpointSyncer
 from dieza_unet_v7.models import build_model_from_config, load_config
-from dieza_unet_v7.training import DiezaTrainer, compute_dataset_fingerprint, ctc_greedy_decode
+from dieza_unet_v7.training import (
+    DEFAULT_REGISTRY_DIR,
+    DiezaTrainer,
+    compute_dataset_fingerprint,
+    ctc_greedy_decode,
+    record_training_run_to_registry,
+)
 from dieza_unet_v7.training.self_train import MixedSyntheticRealDataset
 
 logger = logging.getLogger(__name__)
@@ -701,6 +707,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Disable AlertSink (no alerts.jsonl or webhook notifications)",
     )
+    parser.add_argument(
+        "--register-run",
+        action="store_true",
+        help="Record compact scalar evolution snapshot + epoch_curve into registry/<run_id>.json on clean finish",
+    )
+    parser.add_argument(
+        "--registry-dir",
+        type=Path,
+        default=DEFAULT_REGISTRY_DIR,
+        help="Target Git registry directory for --register-run (default: registry/)",
+    )
     return parser.parse_args(argv)
 
 
@@ -879,6 +896,22 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         return 1
+
+    if args.register_run:
+        try:
+            reg_path, reg_entry = record_training_run_to_registry(
+                args.out_dir,
+                args.registry_dir,
+                change_tag=args.change_tag,
+                change_category=args.change_category,
+                notes=args.notes,
+            )
+            print(
+                f"[dieza-v7] Recorded evolution snapshot ({reg_entry['epochs_completed']} ep) -> {reg_path}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — registry snapshot must not fail completed training
+            logger.warning("Failed to record training run into registry: %s", exc)
 
     if args.export_onnx:
         best_ckpt = Path(summary["best_checkpoint"])

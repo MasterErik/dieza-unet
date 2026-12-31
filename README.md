@@ -196,3 +196,26 @@ python scripts/monitor_report.py \
 ```
 
 В записи Go E2E отдельно от сырой дроби `--sosna-score` фиксируются разбор по партиям (`P1–P3` / ритм / смещение `P4`), доля полностью верных тактов (`--exact-measures`), двухточечная верификация лиг (обе головки связи) и provenance-метаданные (`weights_sha256`, `reference_sha256`, `go_builder_version`, `tiling_params`) — это заполняет 5-ю ось `real_e2e` на Readiness Radar без смешивания с model-level ONNX-оценкой.
+
+### 4. Сохранение эволюции модели и телеметрии между машинами
+
+Чтобы при развёртывании на новой машине сразу видеть полную эволюцию модели (`v6 → v7.0 → v7.5a → v7.5b → v7.8 → v8.0`), используются два дополняющих слоя:
+
+1. **Git-реестр `registry/<run_id>.json` (работает сразу после `git pull` без облака и без `runs/`):**
+   Каждый значимый прогон обучения сохраняет компактную скалярную сводку + кривую по эпохам `epoch_curve` (~3–6 КБ, без весов, изображений и путей к защищённым сканам). На новой машине `monitor_report.py` автоматически восстанавливает из `registry/` траектории обучения, прогнозы, `--backtest`, матрицу масштабирования `2×2` (`N×D`), макро-таймлайн ERR и 5-осевой Readiness Radar.
+   ```bash
+   # Автоматическая фиксация в registry/<run_id>.json при завершении обучения:
+   python scripts/train_local.py --config configs/v7_0_base_dropin.yaml --change-tag v7-0-base --register-run --export
+   # Или вручную для уже завершённого прогона:
+   python scripts/monitor_report.py --record-run runs/v7_0_base_dropin-local --registry registry --no-html
+   # Затем закоммитить и запушить registry/<run_id>.json в Git.
+   ```
+2. **Лёгкая телеметрия (`tb/` для TensorBoard, `steps.jsonl`, полные `epochs.jsonl`, `heartbeat.json`, `alerts.jsonl`) через GCS или общую папку (без `.pt`/`.onnx`/`canary/`):**
+   ```bash
+   # Отправить лёгкую телеметрию с обучающей машины в бакет GCS или общую папку:
+   python scripts/monitor_report.py --runs-dir runs --push-telemetry gs://YOUR_BUCKET/runs --no-html
+
+   # На новой машине подтянуть только лёгкую телеметрию и открыть TensorBoard / report.html:
+   python scripts/monitor_report.py --runs-dir runs --pull-telemetry gs://YOUR_BUCKET/runs --registry registry --out runs/report.html
+   tensorboard --logdir runs
+   ```

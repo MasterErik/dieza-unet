@@ -118,6 +118,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--init-from", type=Path, default=None, help="Warm-start from prior phase checkpoint (.pt)")
     p.add_argument("--holdout-scans-dir", type=Path, default=None, help="Real holdout scans for periodic canary")
     p.add_argument("--real-train-dir", type=Path, default=None, help="Phase 4 real pseudo/CVAT .tar shards")
+    p.add_argument("--gcs-sync-dir", type=str, default=None, help="Optional gs://bucket/runs/<name> or mirror dir for telemetry & checkpoint sync")
+    p.add_argument("--change-tag", type=str, default=None, help="Short changepoint tag stored in run_manifest.json and registry/")
+    p.add_argument("--change-category", type=str, default=None, help="Optional change category (architecture|data|loss|head|hyperparams|...)")
+    p.add_argument("--notes", type=str, default=None, help="Optional run notes stored in run_manifest.json and registry/")
+    p.add_argument("--register-run", action="store_true", help="Record compact evolution snapshot into registry/<run_id>.json on clean finish")
     p.add_argument("--max-oom-retries", type=int, default=3)
     p.add_argument("--export", action="store_true", help="Export best.pt to ONNX FP32/FP16/INT8 after training")
     p.add_argument("--dry-run", action="store_true")
@@ -172,6 +177,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[local] shards: {counts}")
 
     run_dir.mkdir(parents=True, exist_ok=True)
+    extra_train_args: list[str] = []
+    if args.change_tag:
+        extra_train_args += ["--change-tag", str(args.change_tag)]
+    if args.change_category:
+        extra_train_args += ["--change-category", str(args.change_category)]
+    if args.notes:
+        extra_train_args += ["--notes", str(args.notes)]
+    if args.register_run:
+        extra_train_args.append("--register-run")
+
     result = run_training(
         config=args.config,
         train_dir=Path(args.data_dir) / "train",
@@ -184,11 +199,13 @@ def main(argv: list[str] | None = None) -> int:
         epochs=args.epochs,
         force_restart=args.force_restart,
         init_from=args.init_from,
+        gcs_sync_dir=args.gcs_sync_dir,
         holdout_scans_dir=args.holdout_scans_dir,
         real_train_dir=args.real_train_dir,
         smoke_steps=args.smoke_steps,
         tile_size=args.tile_size,
         visual_every=args.visual_every,
+        extra_args=extra_train_args,
         max_oom_retries=args.max_oom_retries,
     )
     (run_dir / "launch_info.json").write_text(

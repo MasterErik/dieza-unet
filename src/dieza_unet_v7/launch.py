@@ -525,6 +525,283 @@ class GCSCheckpointSyncer:
         return ok
 
 
+# ---------------------------------------------------------------------------
+# Cross-machine lightweight telemetry sync (no checkpoints, no copyrighted scans)
+# ---------------------------------------------------------------------------
+
+LIGHTWEIGHT_TELEMETRY_FILES: frozenset[str] = frozenset(
+    {
+        "run_manifest.json",
+        "heartbeat.json",
+        "epochs.jsonl",
+        "history.jsonl",
+        "steps.jsonl",
+        "alerts.jsonl",
+        "launch_info.json",
+    }
+)
+LIGHTWEIGHT_TELEMETRY_SUBDIRS: frozenset[str] = frozenset({"tb", "dvclive"})
+_BLOCKED_TELEMETRY_EXTS: frozenset[str] = frozenset(
+    {
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".onnx",
+        ".bin",
+        ".safetensors",
+        ".tar",
+        ".gz",
+        ".zip",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".pdf",
+    }
+)
+
+
+def is_lightweight_telemetry_relpath(rel_path: str) -> bool:
+    """Return True iff ``rel_path`` (inside a run dir) is safe, lightweight telemetry.
+
+    Allows canonical JSON/JSONL logs plus ``tb/`` (TensorBoard tfevents) and ``dvclive/``
+    scalar metadata. Explicitly blocks checkpoints, ONNX weights, staging temp files,
+    visual overlays, and ``canary/`` holdout scan images.
+    """
+    norm = str(rel_path).replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    leaf = parts[-1]
+    if ".upload_stage." in leaf or leaf.endswith((".tmp", ".part")):
+        return False
+    if Path(leaf).suffix.lower() in _BLOCKED_TELEMETRY_EXTS:
+        return False
+    if len(parts) == 1:
+        return leaf in LIGHTWEIGHT_TELEMETRY_FILES
+    return parts[0] in LIGHTWEIGHT_TELEMETRY_SUBDIRS
+
+
+def _discover_local_telemetry_runs(
+    local_runs_dir: Path,
+    run_ids: Sequence[str] | None = None,
+) -> list[tuple[str, Path]]:
+    """Find ``(run_id, run_dir)`` pairs under ``local_runs_dir`` containing telemetry files."""
+    if not local_runs_dir.is_dir():
+        return []
+    wanted = {str(r).strip() for r in run_ids if str(r).strip()} if run_ids else None
+    found: list[tuple[str, Path]] = []
+
+    def _has_telemetry(d: Path) -> bool:
+        return any((d / f).is_file() for f in LIGHTWEIGHT_TELEMETRY_FILES) or any(
+            (d / s).is_dir() for s in LIGHTWEIGHT_TELEMETRY_SUBDIRS
+        )
+
+    if _has_telemetry(local_runs_dir):
+        rid = local_runs_dir.name
+        if wanted is None or rid in wanted:
+            found.append((rid, local_runs_dir))
+        return found
+
+    for child in sorted(local_runs_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if _has_telemetry(child) and (wanted is None or child.name in wanted):
+            found.append((child.name, child))
+    return found
+
+
+def sync_telemetry_to_remote(
+    local_runs_dir: str | Path,
+    remote_runs_uri: str | Path,
+    *,
+    run_ids: Sequence[str] | None = None,
+    gcs_client: Any | None = None,
+) -> dict[str, Any]:
+    """Push allowlisted lightweight telemetry (JSON/JSONL + ``tb/`` + ``dvclive/``) to GCS or a shared dir.
+
+    Never uploads checkpoints (``.pt``), ONNX exports, ``visuals/``, or ``canary/`` scans.
+    """
+    src_root = Path(local_runs_dir)
+    uri_str = str(remote_runs_uri)
+    is_gcs = uri_str.startswith("gs://")
+    runs = _discover_local_telemetry_runs(src_root, run_ids=run_ids)
+
+    bucket = None
+    prefix = ""
+    remote_root: Path | None = None
+    if is_gcs:
+        bucket_name, prefix = parse_gcs_uri(uri_str)
+        if gcs_client is not None:
+            client = gcs_client
+        else:
+            try:
+                from google.cloud import storage  # type: ignore[import-untyped]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "google-cloud-storage is required to sync telemetry to gs:// URIs "
+                    "(install with: pip install -e '.[vertex]')"
+                ) from exc
+            client = storage.Client()
+        bucket = client.bucket(bucket_name)
+    else:
+        remote_root = Path(uri_str)
+        remote_root.mkdir(parents=True, exist_ok=True)
+
+    uploaded = 0
+    skipped = 0
+    synced_runs: list[str] = []
+
+    for rid, run_dir in runs:
+        run_had_files = False
+        for fp in sorted(run_dir.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(run_dir).as_posix()
+            if not is_lightweight_telemetry_relpath(rel):
+                continue
+            run_had_files = True
+            remote_rel = f"{rid}/{rel}"
+            if is_gcs:
+                assert bucket is not None
+                blob_name = f"{prefix}/{remote_rel}" if prefix else remote_rel
+                blob = bucket.blob(blob_name)
+                blob.upload_from_filename(str(fp), timeout=GCS_UPLOAD_TIMEOUT_SEC)
+                uploaded += 1
+            else:
+                assert remote_root is not None
+                dst = remote_root / rid / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_file() and dst.stat().st_size == fp.stat().st_size and dst.stat().st_mtime >= fp.stat().st_mtime:
+                    skipped += 1
+                    continue
+                tmp = dst.with_name(f"{dst.name}.sync.tmp")
+                shutil.copy2(fp, tmp)
+                os.replace(tmp, dst)
+                uploaded += 1
+        if run_had_files:
+            synced_runs.append(rid)
+
+    return {
+        "direction": "push",
+        "remote": uri_str,
+        "local": str(src_root),
+        "runs": synced_runs,
+        "files_synced": uploaded,
+        "files_skipped": skipped,
+    }
+
+
+def sync_telemetry_from_remote(
+    remote_runs_uri: str | Path,
+    local_runs_dir: str | Path,
+    *,
+    run_ids: Sequence[str] | None = None,
+    gcs_client: Any | None = None,
+) -> dict[str, Any]:
+    """Pull allowlisted lightweight telemetry (JSON/JSONL + ``tb/`` + ``dvclive/``) from GCS or a shared dir.
+
+    Enables instant ``tensorboard --logdir runs`` and ``scripts/monitor_report.py`` on a fresh machine
+    without downloading multi-hundred-MB checkpoints or copyrighted holdout scan images.
+    """
+    dst_root = Path(local_runs_dir)
+    dst_root.mkdir(parents=True, exist_ok=True)
+    uri_str = str(remote_runs_uri)
+    is_gcs = uri_str.startswith("gs://")
+    wanted = {str(r).strip() for r in run_ids if str(r).strip()} if run_ids else None
+
+    downloaded = 0
+    skipped = 0
+    synced_runs_set: set[str] = set()
+
+    if is_gcs:
+        bucket_name, prefix = parse_gcs_uri(uri_str)
+        if gcs_client is not None:
+            client = gcs_client
+        else:
+            try:
+                from google.cloud import storage  # type: ignore[import-untyped]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "google-cloud-storage is required to sync telemetry from gs:// URIs "
+                    "(install with: pip install -e '.[vertex]')"
+                ) from exc
+            client = storage.Client()
+        bucket = client.bucket(bucket_name)
+        list_prefix = f"{prefix}/" if prefix else ""
+        for blob in bucket.list_blobs(prefix=list_prefix):
+            name = str(getattr(blob, "name", "") or "")
+            if not name or name.endswith("/"):
+                continue
+            rel_from_prefix = name[len(list_prefix):] if list_prefix and name.startswith(list_prefix) else name
+            parts = [p for p in rel_from_prefix.strip("/").split("/") if p]
+            if len(parts) < 2:
+                continue
+            rid = parts[0]
+            inner_rel = "/".join(parts[1:])
+            if wanted is not None and rid not in wanted:
+                continue
+            if not is_lightweight_telemetry_relpath(inner_rel):
+                continue
+
+            local_dst = dst_root / rid / inner_rel
+            local_dst.parent.mkdir(parents=True, exist_ok=True)
+            remote_size = getattr(blob, "size", None)
+            remote_updated = getattr(blob, "updated", None)
+            if (
+                local_dst.is_file()
+                and remote_size is not None
+                and local_dst.stat().st_size == int(remote_size)
+                and (remote_updated is None or local_dst.stat().st_mtime >= remote_updated.timestamp())
+            ):
+                skipped += 1
+                synced_runs_set.add(rid)
+                continue
+            tmp = local_dst.with_name(f"{local_dst.name}.dl.tmp")
+            blob.download_to_filename(str(tmp))
+            os.replace(tmp, local_dst)
+            downloaded += 1
+            synced_runs_set.add(rid)
+    else:
+        remote_root = Path(uri_str)
+        if not remote_root.is_dir():
+            raise FileNotFoundError(f"Remote telemetry directory does not exist: {remote_root}")
+        runs = _discover_local_telemetry_runs(remote_root, run_ids=run_ids)
+        for rid, run_dir in runs:
+            for fp in sorted(run_dir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                inner_rel = fp.relative_to(run_dir).as_posix()
+                if not is_lightweight_telemetry_relpath(inner_rel):
+                    continue
+                local_dst = dst_root / rid / inner_rel
+                local_dst.parent.mkdir(parents=True, exist_ok=True)
+                if (
+                    local_dst.is_file()
+                    and local_dst.stat().st_size == fp.stat().st_size
+                    and local_dst.stat().st_mtime >= fp.stat().st_mtime
+                ):
+                    skipped += 1
+                    synced_runs_set.add(rid)
+                    continue
+                tmp = local_dst.with_name(f"{local_dst.name}.dl.tmp")
+                shutil.copy2(fp, tmp)
+                os.replace(tmp, local_dst)
+                downloaded += 1
+                synced_runs_set.add(rid)
+
+    return {
+        "direction": "pull",
+        "remote": uri_str,
+        "local": str(dst_root),
+        "runs": sorted(synced_runs_set),
+        "files_synced": downloaded,
+        "files_skipped": skipped,
+    }
+
+
 def find_resume_checkpoint(run_dir: str | Path) -> Path | None:
     ckpt = Path(run_dir) / "last.pt"
     return ckpt if ckpt.is_file() and ckpt.stat().st_size > 0 else None
