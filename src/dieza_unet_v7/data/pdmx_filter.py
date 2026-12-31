@@ -291,6 +291,10 @@ def normalize_composer_name(value: object) -> str:
     norm = normalize_text_key(value)
     if norm in _GENERIC_COMPOSERS:
         return ""
+    # PDMX artist_name uses catch-all buckets ("Misc Traditional", "Misc Cartoons", ...) that
+    # cover hundreds of unrelated authors and must never link rows together.
+    if "misc" in norm.split():
+        return ""
     # Canonicalize "Last, First" -> sorted token form? Wait: keep order-insensitive token set
     # for multi-token names so "Sergei Taneyev" and "Taneyev, Sergei" group together.
     tokens = [tok for tok in norm.split() if len(tok) > 1]
@@ -667,9 +671,14 @@ def split_train_val_test(
       equivalents such as ``12345`` vs ``"12345.0"``) ever appears in more than one split.
     - Missing/sentinel IDs (``pd.NA``, ``None``, ``NaN``, ``""``, ``"<NA>"``, ``"nan"``,
       ``"None"``, ``"null"``) are ignored during grouping so unrelated rows never merge.
-    - No non-generic normalized composer_name or artist_name ever appears in more than one split.
-    - Any row matching HOLDOUT_BLOCKLIST_PATTERNS or closed OpenScore Lieder holdout IDs
-      (and its entire connected group) is forced into 'test' and strictly excluded from 'train' and 'val'.
+    - Any row matching HOLDOUT_BLOCKLIST_PATTERNS or closed OpenScore Lieder holdout IDs, and every
+      row sharing a song/arrangement ID with it, is forced into 'test' and strictly excluded from
+      'train' and 'val'.
+    - No non-generic normalized composer_name or artist_name ever appears in more than one split,
+      except next to forced holdout rows: other works linked to them only by composer/artist name
+      go to 'train' (never 'val'), so a few closed scores cannot drag thousands of rows into 'test'.
+    - A group larger than half of the val/test target goes to 'train' instead of flooding that split
+      (unless no smaller group exists).
 
     Returns a copy of ``df`` with a 'split' column ('train' | 'val' | 'test').
     """
@@ -726,6 +735,8 @@ def split_train_val_test(
     ]
 
     uf = _UnionFind(n)
+    # Same-work groups only (IDs, no names): decides what a blocklisted row forces into 'test'.
+    work_uf = _UnionFind(n)
     # Shared canonical ID namespace across song_id, best_arrangement, and best_path
     # (kept separate from composer_first so IDs never collide with normalized names).
     song_first: dict[str, int] = {}
@@ -740,6 +751,7 @@ def split_train_val_test(
             if song_key:
                 if song_key in song_first:
                     uf.union(pos, song_first[song_key])
+                    work_uf.union(pos, song_first[song_key])
                 else:
                     song_first[song_key] = pos
 
@@ -792,14 +804,16 @@ def split_train_val_test(
 
     splits = np.full(n, "train", dtype=object)
 
-    # 1. Force all blocklisted components into 'test'
+    # 1. Force blocklisted works into 'test'; rows linked to them only by name stay in 'train'
+    blocked_works = {work_uf.find(pos) for pos in range(n) if row_blocklisted[pos]}
     test_count = 0
     free_roots: list[int] = []
     for root, members in comp_members.items():
         if comp_is_blocklisted.get(root, False):
             for pos in members:
-                splits[pos] = "test"
-            test_count += len(members)
+                if work_uf.find(pos) in blocked_works:
+                    splits[pos] = "test"
+                    test_count += 1
         else:
             free_roots.append(root)
 
@@ -812,17 +826,20 @@ def split_train_val_test(
     target_val = round(n * val_frac)
     val_count = 0
     remaining_free = len(free_roots_arr)
+    smallest_group = min((len(comp_members[r]) for r in free_roots), default=0)
+    max_test_group = max(smallest_group, target_test // 2)
+    max_val_group = max(smallest_group, target_val // 2)
 
     for idx, root in enumerate(free_roots_arr):
         members = comp_members[int(root)]
         groups_left_after = remaining_free - idx - 1
 
         # Always preserve at least one non-blocklisted group for train when possible
-        if test_count < target_test and groups_left_after >= 1:
+        if test_count < target_test and len(members) <= max_test_group and groups_left_after >= 1:
             for pos in members:
                 splits[pos] = "test"
             test_count += len(members)
-        elif val_count < target_val and groups_left_after >= 1:
+        elif val_count < target_val and len(members) <= max_val_group and groups_left_after >= 1:
             for pos in members:
                 splits[pos] = "val"
             val_count += len(members)

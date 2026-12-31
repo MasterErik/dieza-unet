@@ -1281,3 +1281,42 @@ def test_prepare_pdmx_cli_csv_and_mxl_modes(tmp_path: pathlib.Path):
     assert rc2 == 0
     assert mxl_out.exists()
     assert zipfile.is_zipfile(mxl_out)
+
+
+def test_pdmx_split_not_flooded_by_misc_buckets_or_holdout_chains():
+    """"Misc ..." buckets never link rows, and closed works do not drag name-linked rows into test."""
+    from dieza_unet_v7.data.pdmx_filter import normalize_composer_name
+
+    for bucket in ("Misc Traditional", "Misc Cartoons", "Misc. Soundtrack", "misc"):
+        assert normalize_composer_name(bucket) == ""
+    assert normalize_composer_name("Miscellanea Smith") != ""
+
+    def _row(i: int, **kw: str) -> dict[str, str]:
+        base = {
+            "song_id": f"s{i}",
+            "best_path": f"./data/{i}.json",
+            "composer_name": f"Composer {i}x",
+            "artist_name": f"Artist {i}x",
+            "title": f"Work {i}",
+            "mxl": f"{i}.mxl",
+        }
+        return {**base, **kw}
+
+    rows = [_row(i) for i in range(400)]
+    rows += [_row(i, artist_name="Misc Traditional") for i in range(400, 600)]
+    # One artist with 300 works, one of which is closed; its second arrangement has a neutral title.
+    rows += [_row(i, artist_name="Big Artist") for i in range(600, 900)]
+    rows[600].update(composer_name="Pavel Chesnokov", song_id="closed")
+    rows[601].update(song_id="closed")
+    # A free group bigger than either evaluation split.
+    rows += [_row(i, artist_name="Huge Free Artist") for i in range(900, 1000)]
+
+    for seed in range(5):
+        sp = split_train_val_test(pd.DataFrame(rows), val_frac=0.08, test_frac=0.07, seed=seed)
+        counts = sp["split"].value_counts()
+        assert counts["val"] == pytest.approx(80, abs=5)
+        assert counts["test"] == pytest.approx(70, abs=5)
+        assert set(sp.loc[sp["song_id"] == "closed", "split"]) == {"test"}
+        linked = sp[(sp["artist_name"] == "Big Artist") & (sp["song_id"] != "closed")]
+        assert set(linked["split"]) == {"train"}
+        assert set(sp.loc[sp["artist_name"] == "Huge Free Artist", "split"]) == {"train"}
