@@ -189,25 +189,29 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{OMR}} + \lambda_{\text{geom}} 
 
 ## 7. Приоритетный бэклог правок кода по итогам аудита
 
-Полный учёт найденных и устранённых проблем ведётся в **[docs/trouble.md](trouble.md)** (`U-01`…`U-31`, `U-F01`…`U-F06`). По итогам read-only аудита HEAD `82ab433`: **`10` пунктов `U-*` закрыты полностью**, **`19` — частично** (`[~]`, есть конкретные баги/регрессии `H1`…`H11`, `M1`…`M12`, `L1`…`L4`), **`2` — открыты** (`U-23`, `U-28`).
+Полный учёт найденных и устранённых проблем ведётся в **[docs/trouble.md](trouble.md)** (`U-01`…`U-33`, `U-F01`…`U-F06`). На 2026-12-31 открыт только **`U-23`** (окно Ханна в Go), остальные пункты закрыты.
 
-- **До генерации полного датасета PDMX (выполнить один раз, чтобы не перерендерить 25–30k страниц под Фазу 2/3):**
-  1. `[~]` Добавить все **26 закрытых романсов OpenScore Lieder** (`4945676`…`6772888` из `ddkolja/dieza-omr/testsets/closed.json`) в блоклист `pdmx_filter.py` (`configs/holdout_closed.json` добавлен, но **`best_path` не проверяется**, `pd.NA` → `"<NA>"`, `U-24` / `M2`).
-  2. `[~]` Вендорить `.ttf`/`.otf`-шрифты (`Tinos`, `PT Serif`, `DejaVu Serif`, `Charis SIL`, `Leipzig`, `Bravura`) в `src/dieza_unet_v7/fonts/` и `docker/vertex/Dockerfile`, передавать `font_dirs` в `resvg_py` + fail-fast проверка чернил (`U-01`, остаток `M1`); `[x]` валидировать SMuFL-шрифты Verovio и зафиксировать 2 встроенных шрифта в конфигах (`U-03`).
-  3. `[~]` Включить `svgAdditionalAttribute` (`slur@startid`, `slur@endid`, `tie@startid`, `tie@endid`, `staff@n`) и обработку `spanning` (`U-02`, остаток **`H5`**), разделить смешанные `<words>+<dynamics>` (`U-27`, остаток **`H6`**); `[x]` ширина кириллических боксов и `TextDiacritic` по объединению `Text | Dynamic | BarNumber` без прямоугольного fallback (`U-07`). `[ ]` Не включать `header/footer: auto` до парсера `pgHead`/`pgFoot` (`U-28`).
-  4. `[~]` Сделать `prepare_pdmx.py --build-shards` возобновляемым (`--no-resume`, `completed_scores.jsonl`, `--config`, `U-06`, остатки **`H7`**, `M3`).
+- **До генерации полного датасета PDMX:**
+  1. `[x]` Все **26 закрытых романсов OpenScore Lieder** исключены из обучения; деление не раздувается пометкой `Misc` и цепочками имён (`U-24`).
+  2. `[x]` Шрифты внутри пакета (`src/dieza_unet_v7/fonts/`), `font_dirs` и проверка чернил (`U-01`); 2 встроенных SMuFL-шрифта (`U-03`).
+  3. `[x]` Привязка лиг и `spanning` (`U-02`), смешанные `<words>+<dynamics>` (`U-27`), боксы кириллицы и `TextDiacritic` (`U-07`), заголовок страницы `pgHead` (`U-28`; `footer` остаётся выключенным).
+  4. `[x]` Возобновляемая сборка `prepare_pdmx.py --build-shards` (`U-06`).
+  5. `[ ]` Собрать полный набор. Первый набор `v7.0`: 4794 / 507 / 509 страниц (train / val / test), без заголовков.
 - **До старта Фазы 1 (`v7.0`):**
-  1. `[x]` Валидация в `ChoralOmrDataset`, `'Text'` в `RARE_CROP_CLASSES`, удаление `TarShardOMRDataset` (`U-05`); `[~]` `fill=0 → BG` и варп алиасов `*_xy` в `ScanAugmentor` (`U-04`, регрессия **`H1`**: `valid_mask` не варпится).
-  2. `[~]` `LayerNorm2d` в `StripConvNeXtBlock` (`U-08`, остаток **`H3`**), `float32` upcast в `GRN` (`U-29`, остаток **`H2`**), Deep Supervision downsampling (`U-09`, остатки **`H4`**, `M5`), `FP32` cancellation в `FocalTverskyLoss` (`U-30`, остаток `M6`), Intel `XPU` BF16 AMP (`U-31`, остаток `L1`); `[x]` 1D relative bias с клампом в `AxialAttentionBlock` (`U-11`).
-  3. `[x]` `google-cloud-storage` в `pyproject.toml`/`Dockerfile` (`U-26`); `[~]` SSD-чекпоинтинг + `GCSCheckpointSyncer` (`U-19`, остатки **`H8`**, `M10`); `[~]` canary `--holdout-scans-dir` и метрики (`U-25`, остаток `M7`); `[~]` статический `INT8 QDQ` + `--calib-dir` (`U-21`, остатки **`H10`**, `M11`).
-  4. `[ ]` В `dieza-omr` (`segment.go`, Фаза 1b, отдельным опытом на `v6` и `v7.0`): окно Ханна на всех тайлах (включая пустые) + `if c < 1e-8 { c = 1e-8 }` (`U-23`).
+  1. `[x]` Валидация и кропы `ChoralOmrDataset` (`U-05`, `U-33`), варп фона, `*_xy` и `valid_mask` (`U-04`).
+  2. `[x]` `LayerNorm2d`, `GRN`, Deep Supervision, `FocalTverskyLoss`, `BF16` на Intel, `AxialAttentionBlock` (`U-08`, `U-29`, `U-09`, `U-30`, `U-31`, `U-11`).
+  3. `[x]` GCS и остановка Spot VM (`U-26`, `U-19`), метрики и canary (`U-25`), статический `INT8 QDQ` (`U-21`).
+  4. `[~]` Обучение `v7.0` запущено 2026-12-31 (Apple M2 Max, batch `2 x 8`, 40 эпох).
+- **Фаза 1b:** `[ ]` В `dieza-omr` (`segment.go`): окно Ханна на всех тайлах, проверка на `v6` и `v7.0` (`U-23`).
 - **До старта Фазы 2 (`v7.5a` → `v7.5b`):**
-  1. `[~]` `--init-from`, `configs/v7_5_multilabel_large.yaml` и выравнивание веток (`Base` `bottleneck=2` vs `Large` `bottleneck=4`) (`U-18`, остаток `L1`: расширение 1D `.bias` `0.0121%`).
-  2. `[x]` **`v7.5a` (Multi-Label):** `do_bg=False` + `self_train.py` `1 - max(fg)` (`U-10`); `[~]` `TiledOnnxSegmenter` `mask_u32`/`geom`/`f4` (`U-22`, остаток **`H9`**).
-  3. `[x]` **`v7.5b` (+ Head 2):** целочисленные CenterNet-пики, `init bias = -4.6`, `neg_loss.sum()`, 8 каналов, 2-канальная `geom_mask [B, 2, H, W]`, `TARGET_INTERLINE = 20.0`, `smooth_l1_beta = 0.1`, `stem_pos_weight = 15.0`, гейтинг `has_geom_gt` (`U-12`, `U-13`, `U-14`); `[~]` метрика **F1 пары концов + тип связи** (`U-25`, остаток `M7`).
+  1. `[x]` `--init-from`, перенос весов `softmax → sigmoid`, `configs/v7_5_multilabel_large.yaml` (`U-18`).
+  2. `[x]` **`v7.5a`:** `do_bg=False` (`U-10`), `TiledOnnxSegmenter` (`U-22`).
+  3. `[x]` **`v7.5b`:** Head 2 (`U-12`, `U-13`, `U-14`), метрика F1 пары концов (`U-25`).
 - **До старта Фазы 3 (`v7.8`):**
-  1. `[x]` Весь `roi_align` в `float32` + `op_block_list=["RoiAlign"]` (`U-16`).
-  2. `[~]` Width-bucketed `RoIAlign`, `LayerNorm2d` в `conv_encoder`, `key_padding_mask`, ONNX `mode="roi"` (`U-15`, остатки **`H3`**, `M4`, `M8`, `L3`).
-  3. `[~]` Квотированный `max_text_rois_per_batch = 256` и `'\ufffd'` в обоих CTC-декодерах (`U-17`, остатки `M9`, `L3`); `[~]` predicted-box CER и сшивка `geom`/`FP16 F_4` окном Ханна (`U-25`, `U-22`).
+  1. `[x]` `roi_align` в `float32` (`U-16`), Head 3 и экспорт `mode="roi"` (`U-15`).
+  2. `[x]` Квоты текстовых боксов и `U+FFFD` в декодерах (`U-17`), CER по предсказанным боксам (`U-25`), сшивка `geom`/`F_4` в Python (`U-22`).
 - **До старта Фазы 4 (`v8.0`):**
-  1. `[~]` `MixedSyntheticRealDataset`, `extract_candidate_text_boxes`, `pseudo_label.py`, `self_train.py` и `scripts/import_cvat.py` (`U-20`, остатки **`H1`**, **`H11`**, `M12`).
+  1. `[x]` `MixedSyntheticRealDataset`, `pseudo_label.py`, `self_train.py`, `scripts/import_cvat.py` (`U-20`).
+  2. `[ ]` Подготовить настоящие сканы и проверить выборку псевдоразметки вручную.
+
+Отметка `[x]` значит, что готов и проверен тестами код; сами `v7.5`, `v7.8` и `v8.0` ещё не обучались.
