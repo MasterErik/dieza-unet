@@ -29,27 +29,27 @@
   "notes": null,
   "metric_schema_version": 1,
   "created_at_utc": "2027-01-01T22:19:29.037228+00:00",
-  "recorded_at_utc": "2027-01-01T23:22:26.359229+00:00",
-  "epochs_completed": 2,
+  "recorded_at_utc": "2027-01-01T23:53:37.474493+00:00",
+  "epochs_completed": 3,
   "epochs_planned": 15,
   "best_epoch": 0,
   "best_score": 0.943084,
-  "global_step": 600,
-  "gpu_hours_cum": 1.036401,
-  "train_loss": 0.042732,
-  "val_loss": 0.011232,
+  "global_step": 900,
+  "gpu_hours_cum": 1.556105,
+  "train_loss": 0.042264,
+  "val_loss": 0.01082,
   "anchor": {
-    "miou_v6_core5": 0.940945,
-    "miou_v6_all23": 0.957442
+    "miou_v6_core5": 0.939351,
+    "miou_v6_all23": 0.956877
   },
-  "miou_rare": 0.940945,
+  "miou_rare": 0.939351,
   "miou_v7_extra8": null,
   "overlap_pixel_f1": null,
   "per_stratum_miou_rare": {
-    "choral": 0.941232,
-    "complex": 0.935282,
-    "keyboard": 0.951621,
-    "other": 0.929744
+    "choral": 0.939163,
+    "complex": 0.934367,
+    "keyboard": 0.951036,
+    "other": 0.927088
   },
   "geom_endpoint_f1": null,
   "geom_pair_f1": null,
@@ -59,17 +59,17 @@
   "pred_box_cer": null,
   "box_f1": null,
   "diacritic_acc": null,
-  "score": 0.940945,
+  "score": 0.939351,
   "raw_score": null,
   "ema_vs_raw_gap": null,
   "forecast_summary": {
     "status": "WARMUP",
     "stage": "warmup",
     "target_metric": "miou_v6_core5",
-    "expected_now": 0.33723,
+    "expected_now": 0.382921,
     "pred_final": 0.728141,
     "pred_final_std": 0.06,
-    "z_score": 16.4949,
+    "z_score": 14.4904,
     "gate_reach_prob": 0.1937
   },
   "epoch_curve": [
@@ -92,6 +92,16 @@
       "miou_rare": 0.940945,
       "score": 0.940945,
       "gpu_hours_cum": 1.036401
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.042264,
+      "val_loss": 0.01082,
+      "miou_v6_core5": 0.939351,
+      "miou_v6_all23": 0.956877,
+      "miou_rare": 0.939351,
+      "score": 0.939351,
+      "gpu_hours_cum": 1.556105
     }
   ],
   "entries": [
@@ -276,6 +286,113 @@
           "miou_rare": 0.940945,
           "score": 0.940945,
           "gpu_hours_cum": 1.036401
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "kind": "training_run",
+      "run_id": "v7_0_base_lowres",
+      "phase": "v7.0",
+      "profile": "base",
+      "experiment": "dieza_unet_v7_0_base_lowres",
+      "environment": "local",
+      "device": "mps",
+      "precision": "float32",
+      "num_classes": 24,
+      "num_params": 15914656,
+      "num_train_samples": 4794,
+      "activation": "softmax",
+      "geom_head": false,
+      "text_head": false,
+      "git_sha": "018c321f3a4c",
+      "git_branch": "main",
+      "git_dirty": true,
+      "config_path": "configs/v7_0_base_lowres.yaml",
+      "config_hash": "sha256:81aecd71c301d9d262fb1a126eb3fcd6f056d6a4b2956c9aeccd5cfd09fd0d5c",
+      "dataset_fingerprint": "shards:48:bb799828a17e4530",
+      "val_fingerprint": "shards:6:7ae9249636f38088",
+      "parent_run_id": "runs",
+      "init_mode": "init_from",
+      "transfer_ratio": 1.0,
+      "change_tag": "v7-0-lowres",
+      "change_category": "data",
+      "notes": null,
+      "metric_schema_version": 1,
+      "created_at_utc": "2027-01-01T22:19:29.037228+00:00",
+      "recorded_at_utc": "2027-01-01T23:53:37.474493+00:00",
+      "epochs_completed": 3,
+      "epochs_planned": 15,
+      "best_epoch": 0,
+      "best_score": 0.943084,
+      "global_step": 900,
+      "gpu_hours_cum": 1.556105,
+      "train_loss": 0.042264,
+      "val_loss": 0.01082,
+      "anchor": {
+        "miou_v6_core5": 0.939351,
+        "miou_v6_all23": 0.956877
+      },
+      "miou_rare": 0.939351,
+      "miou_v7_extra8": null,
+      "overlap_pixel_f1": null,
+      "per_stratum_miou_rare": {
+        "choral": 0.939163,
+        "complex": 0.934367,
+        "keyboard": 0.951036,
+        "other": 0.927088
+      },
+      "geom_endpoint_f1": null,
+      "geom_pair_f1": null,
+      "geom_offset_mae_px": null,
+      "geom_stem_miou": null,
+      "oracle_cer": null,
+      "pred_box_cer": null,
+      "box_f1": null,
+      "diacritic_acc": null,
+      "score": 0.939351,
+      "raw_score": null,
+      "ema_vs_raw_gap": null,
+      "forecast_summary": {
+        "status": "WARMUP",
+        "stage": "warmup",
+        "target_metric": "miou_v6_core5",
+        "expected_now": 0.382921,
+        "pred_final": 0.728141,
+        "pred_final_std": 0.06,
+        "z_score": 14.4904,
+        "gate_reach_prob": 0.1937
+      },
+      "epoch_curve": [
+        {
+          "epoch": 0,
+          "train_loss": 0.04367,
+          "val_loss": 0.011119,
+          "miou_v6_core5": 0.943084,
+          "miou_v6_all23": 0.959541,
+          "miou_rare": 0.943084,
+          "score": 0.943084,
+          "gpu_hours_cum": 0.51597
+        },
+        {
+          "epoch": 1,
+          "train_loss": 0.042732,
+          "val_loss": 0.011232,
+          "miou_v6_core5": 0.940945,
+          "miou_v6_all23": 0.957442,
+          "miou_rare": 0.940945,
+          "score": 0.940945,
+          "gpu_hours_cum": 1.036401
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.042264,
+          "val_loss": 0.01082,
+          "miou_v6_core5": 0.939351,
+          "miou_v6_all23": 0.956877,
+          "miou_rare": 0.939351,
+          "score": 0.939351,
+          "gpu_hours_cum": 1.556105
         }
       ]
     }
