@@ -20,6 +20,7 @@ from dieza_unet_v7.constants import V7_CLASSES
 _BG_BIT = np.uint32(1)
 _STAFF_BIT = np.uint32(1 << V7_CLASSES.index("Staff"))
 _DOT_BIT = np.uint32(1 << V7_CLASSES.index("Dot"))
+_ARTIC_BIT = np.uint32(1 << V7_CLASSES.index("Accent"))  # staccato dots live in this class
 
 
 def _transform_points_affine(
@@ -113,8 +114,9 @@ class ScanAugmentor:
         p_bleed: float = 0.4,
         p_lowres: float = 0.35,
         lowres_scale_range: tuple[float, float] = (0.4, 0.8),
-        p_dot_size: float = 0.7,
-        dot_scale_range: tuple[float, float] = (0.55, 1.15),
+        p_dot_size: float = 1.0,
+        dot_scale_range: tuple[float, float] = (0.6, 1.2),
+        staccato_scale_range: tuple[float, float] = (0.7, 1.3),
         p_staff_thick: float = 0.4,
         staff_extra_px: tuple[int, int] = (1, 2),
         seed: int | None = None,
@@ -136,6 +138,7 @@ class ScanAugmentor:
         self.lowres_scale_range = lowres_scale_range
         self.p_dot_size = float(p_dot_size)
         self.dot_scale_range = dot_scale_range
+        self.staccato_scale_range = staccato_scale_range
         self.p_staff_thick = float(p_staff_thick)
         self.staff_extra_px = staff_extra_px
         self._rng = np.random.default_rng(seed)
@@ -145,12 +148,14 @@ class ScanAugmentor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Redraw augmentation dots at another diameter and thicken staff lines, labels included (U-34).
 
-        Rendered pages always have 10 px dots and hairline staves, printed scores do not.
-        One dot scale and one line thickness are used for the whole tile, as in a real edition.
+        Rendered pages always have 8 px dots, 7 px staccato dots and hairline staves, printed scores do not.
+        Staccato dots get their own scale, so size never tells the two apart: only the position does.
+        One scale per dot kind and one line thickness are used for the whole tile, as in a real edition.
         """
         do_dots = rng.random() < self.p_dot_size
         do_staff = rng.random() < self.p_staff_thick
-        scale = float(rng.uniform(*self.dot_scale_range))
+        dot_scale = float(rng.uniform(*self.dot_scale_range))
+        staccato_scale = float(rng.uniform(*self.staccato_scale_range))
         extra = int(rng.integers(self.staff_extra_px[0], self.staff_extra_px[1] + 1))
         if not (do_dots or do_staff):
             return img, mask_u32
@@ -158,8 +163,8 @@ class ScanAugmentor:
         h, w = out.shape
         bg = _BG_BIT if np.any(mask & _BG_BIT) else np.uint32(0)
 
-        if do_dots:
-            labels, _ = ndimage.label((mask & _DOT_BIT) != 0)
+        for bit, scale in ((_DOT_BIT, dot_scale), (_ARTIC_BIT, staccato_scale)) if do_dots else ():
+            labels, _ = ndimage.label((mask & bit) != 0)
             for i, (sy, sx) in enumerate(ndimage.find_objects(labels), start=1):
                 dh, dw = sy.stop - sy.start, sx.stop - sx.start
                 # Dots cut by the tile edge or merged with a neighbour are not single discs: leave them alone
@@ -167,22 +172,26 @@ class ScanAugmentor:
                     continue
                 win = (slice(sy.start - 3, sy.stop + 3), slice(sx.start - 3, sx.stop + 3))
                 comp = labels[win] == i
+                # Accents, tenuto and fermata marks share the class with staccato dots but are not discs
+                if bit == _ARTIC_BIT and (max(dh, dw) > 12 or not 0.68 <= comp.sum() / (dh * dw) <= 0.95):
+                    continue
                 old = mask[win]
-                others = (old & ~(_BG_BIT | _DOT_BIT)) != 0
+                others = (old & ~(_BG_BIT | bit)) != 0
                 free = ~others & ~((labels[win] != 0) & ~comp)
                 ink = float(out[win][comp].min())
                 yy, xx = np.mgrid[win[0], win[1]].astype(np.float32)
                 dist = np.hypot(yy - (sy.start + sy.stop - 1) / 2, xx - (sx.start + sx.stop - 1) / 2)
-                radius = (dh + dw) / 4 * scale
                 halo = ndimage.binary_dilation(comp, iterations=1) & free
+                # Labels also cover the anti-aliased rim, so the printed radius is taken from the ink itself
+                radius = float(np.sqrt((255.0 - out[win][halo]).sum() / max(255.0 - ink, 1.0) / np.pi)) * scale
                 out[win][halo] = 255.0
                 cover = np.clip(radius - dist + 0.5, 0.0, 1.0)
                 drawn = 255.0 - cover * (255.0 - ink)
                 out[win][free] = np.minimum(out[win], drawn)[free]
-                old[comp] &= ~_DOT_BIT
+                old[comp] &= ~bit
                 old[comp & (old == 0)] = bg
-                disc = (cover >= 0.5) & free
-                old[disc] = (old[disc] & ~_BG_BIT) | _DOT_BIT
+                disc = (cover > 0.05) & free
+                old[disc] = (old[disc] & ~_BG_BIT) | bit
 
         if do_staff:
             staff = (mask & _STAFF_BIT) != 0

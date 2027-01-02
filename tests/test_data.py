@@ -1456,11 +1456,13 @@ def test_dot_size_and_staff_thickness_vary_with_labels() -> None:
         out = aug(img, mask_u32=mask)
         new = out["mask_u32"]
         area = int((new[:, 10:] == dot).sum())
-        assert abs(area - np.pi * (5 * scale) ** 2) < 0.25 * np.pi * (5 * scale) ** 2
+        ink = float((255 - out["image"][44:58, 74:88].astype(int)).sum()) / 255
+        assert abs(ink - 80 * scale**2) < 8  # the source dot is 80 px of ink
+        assert ink <= area < ink + 30
         assert np.array_equal(new[:, :10], edge)
         assert np.array_equal(new == staff, mask == staff) and np.array_equal(new == head, mask == head)
         assert set(np.unique(new).tolist()) == {1, int(dot), int(staff), int(head)}
-        assert out["image"][new == dot].max() < 140 and out["image"][new == 1].min() > 120
+        assert out["image"][new == 1].min() > 235
 
     out = ScanAugmentor(**off, p_dot_size=0.0, p_staff_thick=1.0, staff_extra_px=(2, 2), seed=1)(img, mask_u32=mask)
     assert (out["mask_u32"][:, 120] == staff).sum() == 12
@@ -1469,3 +1471,24 @@ def test_dot_size_and_staff_thickness_vary_with_labels() -> None:
 
     same = ScanAugmentor(**off, p_dot_size=0.0, p_staff_thick=0.0, seed=1)(img, mask_u32=mask)
     assert np.array_equal(same["image"], img) and np.array_equal(same["mask_u32"], mask)
+
+
+def test_staccato_size_varies_apart_from_augmentation_dots() -> None:
+    """U-34: staccato dots get their own diameter; accents of the same class are not touched."""
+    off = dict.fromkeys(
+        ("p_rotate", "p_wave", "p_perspective", "p_morph", "p_blur", "p_jpeg", "p_vignette", "p_bleed", "p_lowres"), 0.0
+    )
+    dot, accent = np.uint32(1 << 18), np.uint32(1 << 28)
+    yy, xx = np.mgrid[:80, :120]
+    mask = np.ones((80, 120), dtype=np.uint32)
+    mask[np.hypot(yy - 40.5, xx - 90.5) <= 5] = dot
+    mask[np.hypot(yy - 20, xx - 70) <= 3.5] = accent  # staccato
+    mask[(abs(yy - 60) <= 1) & (abs(xx - 30) <= 7)] = accent  # tenuto
+    img = np.where(mask == 1, 255, 0).astype(np.uint8)
+    aug = ScanAugmentor(
+        **off, p_dot_size=1.0, dot_scale_range=(0.6, 0.6), staccato_scale_range=(1.4, 1.4), p_staff_thick=0.0, seed=1
+    )
+    new = aug(img, mask_u32=mask)["mask_u32"]
+    assert (new == dot).sum() < 50
+    assert 60 < (new[:45] == accent).sum() < 110
+    assert np.array_equal(new[50:], mask[50:])

@@ -1,5 +1,6 @@
 # Fine-tune of v7_0_base_lowres epoch 7 (--init-from) with varied dot size and staff thickness
-# (ScanAugmentor p_dot_size = 0.7, p_staff_thick = 0.4), U-34.
+# (ScanAugmentor p_dot_size, dot_scale_range, staccato_scale_range, p_staff_thick), U-34.
+# Epochs 1-2 ran with varied augmentation dots only; staccato dots vary since epoch 3.
 # Topology and classes are those of v7_0_base_dropin.yaml; only the training length and LR differ.
 experiment: dieza_unet_v7_0_base_dots
 phase: 1
