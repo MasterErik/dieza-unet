@@ -15,6 +15,12 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
+from dieza_unet_v7.constants import V7_CLASSES
+
+_BG_BIT = np.uint32(1)
+_STAFF_BIT = np.uint32(1 << V7_CLASSES.index("Staff"))
+_DOT_BIT = np.uint32(1 << V7_CLASSES.index("Dot"))
+
 
 def _transform_points_affine(
     pts: np.ndarray,
@@ -107,6 +113,10 @@ class ScanAugmentor:
         p_bleed: float = 0.4,
         p_lowres: float = 0.35,
         lowres_scale_range: tuple[float, float] = (0.4, 0.8),
+        p_dot_size: float = 0.7,
+        dot_scale_range: tuple[float, float] = (0.55, 1.15),
+        p_staff_thick: float = 0.4,
+        staff_extra_px: tuple[int, int] = (1, 2),
         seed: int | None = None,
     ) -> None:
         self.max_rotate_deg = float(max_rotate_deg)
@@ -124,7 +134,73 @@ class ScanAugmentor:
         self.p_bleed = float(p_bleed)
         self.p_lowres = float(p_lowres)
         self.lowres_scale_range = lowres_scale_range
+        self.p_dot_size = float(p_dot_size)
+        self.dot_scale_range = dot_scale_range
+        self.p_staff_thick = float(p_staff_thick)
+        self.staff_extra_px = staff_extra_px
         self._rng = np.random.default_rng(seed)
+
+    def _vary_engraving(
+        self, img: np.ndarray, mask_u32: np.ndarray, rng: np.random.Generator
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Redraw augmentation dots at another diameter and thicken staff lines, labels included (U-34).
+
+        Rendered pages always have 10 px dots and hairline staves, printed scores do not.
+        One dot scale and one line thickness are used for the whole tile, as in a real edition.
+        """
+        do_dots = rng.random() < self.p_dot_size
+        do_staff = rng.random() < self.p_staff_thick
+        scale = float(rng.uniform(*self.dot_scale_range))
+        extra = int(rng.integers(self.staff_extra_px[0], self.staff_extra_px[1] + 1))
+        if not (do_dots or do_staff):
+            return img, mask_u32
+        out, mask = img.copy(), mask_u32.copy()
+        h, w = out.shape
+        bg = _BG_BIT if np.any(mask & _BG_BIT) else np.uint32(0)
+
+        if do_dots:
+            labels, _ = ndimage.label((mask & _DOT_BIT) != 0)
+            for i, (sy, sx) in enumerate(ndimage.find_objects(labels), start=1):
+                dh, dw = sy.stop - sy.start, sx.stop - sx.start
+                # Dots cut by the tile edge or merged with a neighbour are not single discs: leave them alone
+                if sy.start < 3 or sx.start < 3 or sy.stop > h - 3 or sx.stop > w - 3 or abs(dh - dw) > 2:
+                    continue
+                win = (slice(sy.start - 3, sy.stop + 3), slice(sx.start - 3, sx.stop + 3))
+                comp = labels[win] == i
+                old = mask[win]
+                others = (old & ~(_BG_BIT | _DOT_BIT)) != 0
+                free = ~others & ~((labels[win] != 0) & ~comp)
+                ink = float(out[win][comp].min())
+                yy, xx = np.mgrid[win[0], win[1]].astype(np.float32)
+                dist = np.hypot(yy - (sy.start + sy.stop - 1) / 2, xx - (sx.start + sx.stop - 1) / 2)
+                radius = (dh + dw) / 4 * scale
+                halo = ndimage.binary_dilation(comp, iterations=1) & free
+                out[win][halo] = 255.0
+                cover = np.clip(radius - dist + 0.5, 0.0, 1.0)
+                drawn = 255.0 - cover * (255.0 - ink)
+                out[win][free] = np.minimum(out[win], drawn)[free]
+                old[comp] &= ~_DOT_BIT
+                old[comp & (old == 0)] = bg
+                disc = (cover >= 0.5) & free
+                old[disc] = (old[disc] & ~_BG_BIT) | _DOT_BIT
+
+        if do_staff:
+            staff = (mask & _STAFF_BIT) != 0
+            if staff.any():
+                # Darkness of the line itself, so that faint staves stay faint
+                ink = float(np.percentile(out[staff], 25))
+                thick = staff.copy()
+                for k in range(1, extra + 1):
+                    # 1 px below, then 1 px above
+                    shift = (k + 1) // 2
+                    if k % 2:
+                        thick[shift:] |= staff[:-shift]
+                    else:
+                        thick[:-shift] |= staff[shift:]
+                added = thick & ((mask & ~_BG_BIT) == 0)
+                out[added] = np.minimum(out[added], ink)
+                mask[added] = _STAFF_BIT
+        return out, mask
 
     def _apply_geometric(
         self,
@@ -374,8 +450,12 @@ class ScanAugmentor:
 
         slur_list = [dict(s) for s in slurs] if slurs else []
 
+        src_img = img_arr.astype(np.float32)
+        if mask_arr is not None:
+            src_img, mask_arr = self._vary_engraving(src_img, mask_arr, gen)
+
         w_img, w_mask, w_aux, w_boxes, kept_idx, w_slurs, w_conf = self._apply_geometric(
-            img=img_arr.astype(np.float32),
+            img=src_img,
             mask_u32=mask_arr,
             aux_masks=[stem_up_mask, stem_down_mask],
             confidence=None if confidence is None else np.asarray(confidence, dtype=np.float32),

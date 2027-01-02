@@ -1418,7 +1418,10 @@ def test_validation_crops_cover_page_margins(tmp_path: pathlib.Path):
 def test_lowres_augmentation_softens_ink_but_keeps_labels() -> None:
     from dieza_unet_v7.data.augmentations import ScanAugmentor
 
-    off = dict.fromkeys(("p_rotate", "p_wave", "p_perspective", "p_morph", "p_blur", "p_jpeg", "p_vignette", "p_bleed"), 0.0)
+    off = dict.fromkeys(
+        ("p_rotate", "p_wave", "p_perspective", "p_morph", "p_blur", "p_jpeg", "p_vignette", "p_bleed",
+         "p_dot_size", "p_staff_thick"), 0.0
+    )
     img = np.full((97, 131), 255, dtype=np.uint8)
     img[40:44, 60:64] = 0  # augmentation dot
     mask = np.where(img == 0, np.uint32(1 << 18), np.uint32(1)).astype(np.uint32)
@@ -1431,3 +1434,38 @@ def test_lowres_augmentation_softens_ink_but_keeps_labels() -> None:
 
     same = ScanAugmentor(**off, p_lowres=0.0, seed=1)(img, mask_u32=mask)
     assert np.array_equal(same["image"], img)
+
+
+def test_dot_size_and_staff_thickness_vary_with_labels() -> None:
+    """U-34: dots are redrawn at another diameter and staff lines get thicker; labels follow the ink."""
+    off = dict.fromkeys(
+        ("p_rotate", "p_wave", "p_perspective", "p_morph", "p_blur", "p_jpeg", "p_vignette", "p_bleed", "p_lowres"), 0.0
+    )
+    dot, staff, head = np.uint32(1 << 18), np.uint32(1 << 1), np.uint32(1 << 3)
+    yy, xx = np.mgrid[:120, :160]
+    mask = np.ones((120, 160), dtype=np.uint32)
+    mask[[40, 41, 60, 61, 80, 81]] = staff
+    mask[45:57, 50:65] = head
+    mask[np.hypot(yy - 50.5, xx - 80.5) <= 5] = dot
+    mask[np.hypot(yy - 50.5, xx - 1.5) <= 5] = dot  # cut by the tile edge
+    img = np.where(mask == 1, 255, 0).astype(np.uint8)
+    edge = mask[:, :10].copy()
+
+    for scale in (0.6, 0.8, 1.1):
+        aug = ScanAugmentor(**off, p_dot_size=1.0, dot_scale_range=(scale, scale), p_staff_thick=0.0, seed=1)
+        out = aug(img, mask_u32=mask)
+        new = out["mask_u32"]
+        area = int((new[:, 10:] == dot).sum())
+        assert abs(area - np.pi * (5 * scale) ** 2) < 0.25 * np.pi * (5 * scale) ** 2
+        assert np.array_equal(new[:, :10], edge)
+        assert np.array_equal(new == staff, mask == staff) and np.array_equal(new == head, mask == head)
+        assert set(np.unique(new).tolist()) == {1, int(dot), int(staff), int(head)}
+        assert out["image"][new == dot].max() < 140 and out["image"][new == 1].min() > 120
+
+    out = ScanAugmentor(**off, p_dot_size=0.0, p_staff_thick=1.0, staff_extra_px=(2, 2), seed=1)(img, mask_u32=mask)
+    assert (out["mask_u32"][:, 120] == staff).sum() == 12
+    assert np.array_equal(out["mask_u32"] == head, mask == head) and np.array_equal(out["mask_u32"] == dot, mask == dot)
+    assert np.array_equal(out["image"] == 0, out["mask_u32"] != 1)
+
+    same = ScanAugmentor(**off, p_dot_size=0.0, p_staff_thick=0.0, seed=1)(img, mask_u32=mask)
+    assert np.array_equal(same["image"], img) and np.array_equal(same["mask_u32"], mask)
