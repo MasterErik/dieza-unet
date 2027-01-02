@@ -84,3 +84,34 @@ def test_profiler_counts_and_writes_configs(tmp_path: Path) -> None:
     written = yaml.safe_load((tmp_path / "out/base_c1_no_grn.yaml").read_text(encoding="utf-8"))
     assert written["model"]["use_grn"] is False
     assert written["experiment"] == "tiny_c1_no_grn"
+
+
+def test_c1c_variants_and_profiler_native_tile(tmp_path: Path) -> None:
+    import json
+
+    prof = _profile_module()
+    c1c = yaml.safe_load((ROOT / "configs/ablations/c1c.yaml").read_text(encoding="utf-8"))
+    assert c1c["variants"]["geom_head_1x1"] == {"geom_head_refine": False}
+    assert c1c["variants"]["bottleneck_attn_half_large"] == {"bottleneck_attention_layers": 2}
+    assert c1c["variants"]["bottleneck_attn_half_base"] == {"bottleneck_attention_layers": 1}
+
+    geom_model = build_model_from_config(prof.variant_config(_tiny_config(), c1c["variants"]["geom_head_1x1"]))
+    assert isinstance(geom_model.vision.geom_head.refine, nn.Identity)
+    out = geom_model(torch.rand(1, 1, 64, 64))
+    out["geom"].mean().backward()
+    assert export_vision_onnx(geom_model, tmp_path / "g.onnx")["max_abs_diff"] < 1e-4
+
+    large_cfg = {**_tiny_config(), "data": {"tile_size": 1024}}
+    large_cfg["model"]["bottleneck_attention_layers"] = 4
+    large_path = tmp_path / "large.yaml"
+    large_path.write_text(yaml.safe_dump(large_cfg), encoding="utf-8")
+    report_path = tmp_path / "rep.json"
+    assert prof.main([
+        "--config", str(large_path),
+        "--variants", str(ROOT / "configs/ablations/c1c.yaml"),
+        "--only", "bottleneck_attn_half_large",
+        "--no-onnx",
+        "--out", str(report_path),
+    ]) == 0
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rep["tile"] == 1024

@@ -125,11 +125,17 @@ def config_stem(config: str | Path) -> str:
 
 
 def preset_for(config: str | Path, profile: str) -> tuple[int, int]:
-    """Return (batch_size, grad_accum) for a config + memory profile."""
+    """Return (batch_size, grad_accum) for a config + memory profile.
+
+    Generated Stage C1 ablation configs (``<base_stem>_c1_<variant>.yaml``) inherit
+    the preset of ``<base_stem>``.
+    """
     if profile not in PROFILE_MIN_VRAM_GB:
         raise ValueError(f"Unknown profile {profile!r}; choose from {list(PROFILE_MIN_VRAM_GB)}")
     stem = config_stem(config)
     presets = CONFIG_PRESETS.get(stem)
+    if presets is None and "_c1_" in stem:
+        presets = CONFIG_PRESETS.get(stem.split("_c1_", 1)[0])
     if presets is None:
         raise KeyError(f"No presets for config {stem!r}; known: {sorted(CONFIG_PRESETS)}")
     return presets[profile]

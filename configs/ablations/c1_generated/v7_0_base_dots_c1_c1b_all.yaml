@@ -1,0 +1,50 @@
+experiment: dieza_unet_v7_0_base_dots_c1_c1b_all
+phase: 1
+profile: base
+model:
+  in_channels: 1
+  num_classes: 24
+  activation: softmax
+  encoder_channels:
+  - 48
+  - 96
+  - 192
+  - 384
+  use_strip_conv: true
+  strip_kernel: 15
+  use_rep_blocks: true
+  use_coord_att: true
+  bottleneck_attention_layers: 1
+  deep_supervision: true
+  geom_head: false
+  text_head: false
+  strip_rep_refine: false
+  decoder_coord_att: false
+  use_grn: false
+  mlp_ratio: 2.0
+data:
+  tile_size: 768
+  overlap: 128
+  rare_crop_prob: 0.65
+  target_interline: 20.0
+  verovio_fonts:
+  - Leipzig
+  - Bravura
+  cyrillic_injection_prob: 0.5
+train:
+  precision: bf16
+  epochs: 3
+  warmup_epochs: 1
+  batch_size: 8
+  grad_accum: 2
+  optimizer: adamw
+  lr: 0.0001
+  weight_decay: 0.01
+  ema_decay: 0.999
+  loss: focal_ce_plus_tversky
+  seed: 42
+export:
+  opset: 17
+  fuse_rep_blocks: true
+  strip_deep_supervision: true
+  ort_parity_tol: 0.0001

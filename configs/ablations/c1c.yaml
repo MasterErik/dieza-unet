@@ -1,0 +1,26 @@
+# Stage C1c candidates (docs/CLEANUP.md §4): short v7.5 (Base 768 / Large 1024) with geom_head.
+# Keep integer overrides so raw cfg["model"].update(variant) works cleanly.
+# Do NOT reuse c1.yaml's bottleneck_attn_half (1) on v7_5_multilabel_large.yaml (4 -> 2, not 4 -> 1).
+protocol:
+  train: {epochs: 3, warmup_epochs: 1, lr: 1.0e-4, seed: 42}
+  repeat_seed: 43
+  max_drop: # lock C1c tolerances explicitly before starting C1c runs
+    miou_rare: 0.005
+    staff_iou: 0.002
+    dot_iou: 0.020
+    slur_iou: null
+    geom_endpoint_f1: null
+    geom_pair_f1: null
+    overlap_pixel_f1: null
+  min_speedup_p50: 0.03 # relative to config native tile (768 Base / 1024 Large)
+  parity_max_abs_diff: 1.0e-4
+variants:
+  baseline: {}
+  d1_narrow: {narrow_d1: true}
+  omr_head_1x1: {omr_head_refine: false}
+  tail_both: {narrow_d1: true, omr_head_refine: false}
+  geom_head_1x1: {geom_head_refine: false}
+  tail_plus_geom_1x1: {narrow_d1: true, omr_head_refine: false, geom_head_refine: false}
+  bottleneck_attn_half_base: {bottleneck_attention_layers: 1} # 2 -> 1 (v7.5-Base only)
+  bottleneck_attn_half_large: {bottleneck_attention_layers: 2} # 4 -> 2 (v7.5-Large only)
+  mlp_ratio_2: {mlp_ratio: 2.0}

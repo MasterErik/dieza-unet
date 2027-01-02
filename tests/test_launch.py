@@ -42,8 +42,30 @@ def test_presets_cover_all_configs_and_keep_effective_batch():
                 assert bs * ga == 16, (stem, profile)
     assert launch.preset_for("configs/v7_0_base_dropin.yaml", "64gb") == (16, 1)
     assert launch.preset_for(Path("configs") / "v7_8_multitask_large.yaml", "80gb") == (16, 1)
+    assert launch.preset_for("configs/ablations/c1_generated/v7_0_base_dots_c1_d1_narrow.yaml", "64gb") == (16, 1)
+    assert launch.preset_for("configs/ablations/c1_generated/v7_5_multilabel_large_c1_tail_both.yaml", "64gb") == (8, 2)
+    with pytest.raises(KeyError):
+        launch.preset_for("configs/unknown_custom.yaml", "64gb")
     with pytest.raises(ValueError):
         launch.preset_for("configs/v7_0_base_dropin.yaml", "128gb")
+
+
+def test_train_local_dry_run_accepts_c1_and_explicit_batch_override(tmp_path):
+    train_local = _load_script("train_local")
+    assert train_local.main([
+        "--config", "configs/ablations/c1_generated/v7_0_base_dots_c1_d1_narrow.yaml",
+        "--profile", "24gb",
+        "--runs-dir", str(tmp_path),
+        "--dry-run",
+    ]) == 0
+    assert train_local.main([
+        "--config", "configs/unknown_custom.yaml",
+        "--profile", "24gb",
+        "--batch-size", "4",
+        "--grad-accum", "4",
+        "--runs-dir", str(tmp_path),
+        "--dry-run",
+    ]) == 0
 
 
 def test_gcs_to_fuse_and_resume(tmp_path):

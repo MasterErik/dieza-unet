@@ -150,9 +150,13 @@ def main(argv: list[str] | None = None) -> int:
 
     acc = detect_accelerator()
     profile = pick_profile(acc.vram_gb) if args.profile == "auto" else args.profile
-    preset_bs, preset_ga = preset_for(args.config, profile)
-    batch_size = args.batch_size or preset_bs
-    grad_accum = args.grad_accum or preset_ga
+    if args.batch_size is None or args.grad_accum is None:
+        preset_bs, preset_ga = preset_for(args.config, profile)
+        batch_size = args.batch_size if args.batch_size is not None else preset_bs
+        grad_accum = args.grad_accum if args.grad_accum is not None else preset_ga
+    else:
+        batch_size = args.batch_size
+        grad_accum = args.grad_accum
     num_workers = default_num_workers() if args.num_workers is None else args.num_workers
     device = args.device or acc.device
     run_name = args.run_name or f"{config_stem(args.config)}-local"

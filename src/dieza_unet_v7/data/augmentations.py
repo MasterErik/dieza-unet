@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import io
+import math
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -484,3 +486,120 @@ class ScanAugmentor:
             "stem_down_mask": w_aux[1],
             "confidence": w_conf,
         }
+
+
+_PROB_KEYS = frozenset(
+    {
+        "p_rotate",
+        "p_wave",
+        "p_perspective",
+        "p_morph",
+        "p_blur",
+        "p_jpeg",
+        "p_vignette",
+        "p_bleed",
+        "p_lowres",
+        "p_dot_size",
+        "p_staff_thick",
+    }
+)
+_NON_NEG_FLOAT_KEYS = frozenset({"max_rotate_deg", "perspective_scale"})
+_FLOAT_RANGE_BOUNDS: dict[str, tuple[float, float | None, bool]] = {
+    "wave_amp_range": (0.0, None, False),
+    "blur_sigma_range": (0.0, None, True),
+    "lowres_scale_range": (0.0, 1.0, True),
+    "dot_scale_range": (0.0, None, True),
+    "staccato_scale_range": (0.0, None, True),
+}
+_INT_RANGE_BOUNDS: dict[str, tuple[int, int | None]] = {
+    "jpeg_quality_range": (1, 100),
+    "staff_extra_px": (0, None),
+}
+_ALLOWED_AUGMENT_KEYS = (
+    _PROB_KEYS | _NON_NEG_FLOAT_KEYS | frozenset(_FLOAT_RANGE_BOUNDS) | frozenset(_INT_RANGE_BOUNDS)
+)
+
+
+def _validate_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"data.augment.{name} must be a finite number, got {value!r}")  # noqa: TRY004
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"data.augment.{name} must be a finite number, got {value!r}")
+    return out
+
+
+def _validate_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"data.augment.{name} must be an integer, got {value!r}")  # noqa: TRY004
+    return value
+
+
+def _validate_pair(name: str, value: Any) -> tuple[Any, Any]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"data.augment.{name} must be a 2-element list/tuple, got {value!r}")
+    return value[0], value[1]
+
+
+def build_scan_augmentor(data_cfg: Mapping[str, Any] | None = None) -> ScanAugmentor:
+    """Build a ScanAugmentor from a YAML `data` section (`data.augment`).
+
+    When `data_cfg`, `data_cfg["augment"]` is omitted, `None`, or empty, returns
+    `ScanAugmentor()` with its default parameters. `seed` is disallowed here
+    because `train.seed` owns dataset and augmentation RNG in `ChoralOmrDataset`.
+    """
+    if data_cfg is None:
+        return ScanAugmentor()
+    if not isinstance(data_cfg, Mapping):
+        raise ValueError(f"Expected 'data' config to be a mapping, got {type(data_cfg).__name__}")  # noqa: TRY004
+
+    raw = data_cfg.get("augment")
+    if raw is None:
+        return ScanAugmentor()
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"data.augment must be a mapping, got {type(raw).__name__}")  # noqa: TRY004
+
+    if "seed" in raw:
+        raise ValueError("data.augment does not accept 'seed'; configure train.seed instead")
+    unknown = sorted((k for k in raw if k not in _ALLOWED_AUGMENT_KEYS), key=str)
+    if unknown:
+        raise ValueError(f"Unknown data.augment parameter(s): {unknown}")
+
+    kwargs: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key in _PROB_KEYS:
+            f = _validate_float(key, val)
+            if not 0.0 <= f <= 1.0:
+                raise ValueError(f"data.augment.{key} must be in [0.0, 1.0], got {val!r}")
+            kwargs[key] = f
+        elif key in _NON_NEG_FLOAT_KEYS:
+            f = _validate_float(key, val)
+            if f < 0.0:
+                raise ValueError(f"data.augment.{key} must be >= 0.0, got {val!r}")
+            kwargs[key] = f
+        elif key in _FLOAT_RANGE_BOUNDS:
+            raw_lo, raw_hi = _validate_pair(key, val)
+            lo = _validate_float(key, raw_lo)
+            hi = _validate_float(key, raw_hi)
+            min_val, max_val, strict_min = _FLOAT_RANGE_BOUNDS[key]
+            too_low = lo <= min_val if strict_min else lo < min_val
+            if too_low or (max_val is not None and hi > max_val) or lo > hi:
+                op = "<" if strict_min else "<="
+                upper = f" <= {max_val}" if max_val is not None else ""
+                raise ValueError(
+                    f"data.augment.{key} must satisfy {min_val} {op} lo <= hi{upper}, got {val!r}"
+                )
+            kwargs[key] = (lo, hi)
+        else:
+            raw_lo, raw_hi = _validate_pair(key, val)
+            lo = _validate_int(key, raw_lo)
+            hi = _validate_int(key, raw_hi)
+            min_val, max_val = _INT_RANGE_BOUNDS[key]
+            if lo < min_val or (max_val is not None and hi > max_val) or lo > hi:
+                upper = f" <= {max_val}" if max_val is not None else ""
+                raise ValueError(
+                    f"data.augment.{key} must satisfy {min_val} <= lo <= hi{upper}, got {val!r}"
+                )
+            kwargs[key] = (lo, hi)
+
+    return ScanAugmentor(**kwargs)

@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--variants", type=Path, default=Path("configs/ablations/c1.yaml"))
     ap.add_argument("--only", nargs="*", help="variant names; all by default")
     ap.add_argument("--checkpoint", type=Path, help="baseline checkpoint, to report the transferable share")
-    ap.add_argument("--tile", type=int, default=768)
+    ap.add_argument("--tile", type=int, default=None, help="tile size (defaults to config data.tile_size, else 768)")
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--no-onnx", action="store_true", help="only parameters, MACs and weight transfer")
@@ -127,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     base = load_config(args.config)
+    tile = int(args.tile if args.tile is not None else base.get("data", {}).get("tile_size", 768))
     plan = yaml.safe_load(args.variants.read_text(encoding="utf-8"))
     variants: dict[str, dict[str, Any]] = plan["variants"]
     if args.only:
@@ -159,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                 row["not_transferred"] = missed
             model.fuse_for_export()
             row["params_fused"] = count_params(model)
-            row["gmacs"] = round(count_macs(model.vision, args.tile) / 1e9, 2)
+            row["gmacs"] = round(count_macs(model.vision, tile) / 1e9, 2)
             if not args.no_onnx:
                 path = Path(tmp) / f"{name}.onnx"
                 report = export_vision_onnx(model, path)
@@ -169,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             rows[name] = row
             print(name, {k: v for k, v in row.items() if k not in ("overrides", "not_transferred")}, flush=True)
         if onnx_paths and not args.no_latency:
-            for name, lat in measure_latency(onnx_paths, args.tile, args.runs, args.threads).items():
+            for name, lat in measure_latency(onnx_paths, tile, args.runs, args.threads).items():
                 rows[name].update(lat)
                 print(name, lat, flush=True)
 
@@ -177,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "kind": "c1_profile",
             "config": args.config.name,
-            "tile": args.tile,
+            "tile": tile,
             "ort_threads": args.threads,
             "runs": args.runs,
             "note": args.note,

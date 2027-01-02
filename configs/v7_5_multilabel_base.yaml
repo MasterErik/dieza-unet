@@ -26,6 +26,27 @@ data:
   target_interline: 20.0
   verovio_fonts: [Leipzig, Bravura]
   cyrillic_injection_prob: 0.50
+  augment:
+    max_rotate_deg: 2.5
+    p_rotate: 0.7
+    p_wave: 0.5
+    wave_amp_range: [0.5, 2.2]
+    p_perspective: 0.4
+    perspective_scale: 0.018
+    p_morph: 0.5
+    p_blur: 0.4
+    blur_sigma_range: [0.3, 1.1]
+    p_jpeg: 0.5
+    jpeg_quality_range: [38, 85]
+    p_vignette: 0.6
+    p_bleed: 0.4
+    p_lowres: 0.35
+    lowres_scale_range: [0.4, 0.8]
+    p_dot_size: 1.0
+    dot_scale_range: [0.6, 1.2]
+    staccato_scale_range: [0.7, 1.3]
+    p_staff_thick: 0.4
+    staff_extra_px: [1, 2]
 
 train:
   precision: bf16

@@ -235,6 +235,10 @@ def _build_dataloaders(
     with_text = bool(model_cfg.get("text_head", False))
     tile_size = int(tile_size_override or data_cfg.get("tile_size", 768))
     overlap_pixel_weight = float(data_cfg.get("overlap_pixel_weight", 3.0))
+    # train.seed fixes page order and train crop/augmentation RNG (stage C1 / repeat_seed)
+    seed = cfg.get("train", {}).get("seed")
+    generator = torch.Generator().manual_seed(int(seed)) if seed is not None else None
+    train_ds_seed = int(seed) if seed is not None else 42
 
     if smoke_synthetic:
         train_ds: Dataset = SyntheticOMRDataset(
@@ -263,6 +267,7 @@ def _build_dataloaders(
                 train_ds,
                 batch_size=batch_size,
                 shuffle=True,
+                generator=generator,
                 num_workers=num_workers,
                 pin_memory=pin,
                 collate_fn=_collate_omr_batch,
@@ -281,7 +286,12 @@ def _build_dataloaders(
         raise ValueError("--train-dir and --val-dir are required unless --smoke-synthetic is passed")
 
     # Fail-fast: TarShardOMRDataset fallback was removed (U-05) because it ignored V6_PRIORITY_ORDER/V7_TO_V6_FOLD
-    from dieza_unet_v7.data import ChoralOmrDataset, PageGroupedSampler, choral_collate_fn
+    from dieza_unet_v7.data import (
+        ChoralOmrDataset,
+        PageGroupedSampler,
+        build_scan_augmentor,
+        choral_collate_fn,
+    )
 
     train_tars = sorted(Path(train_dir).glob("*.tar"))
     val_tars = sorted(Path(val_dir).glob("*.tar"))
@@ -292,12 +302,15 @@ def _build_dataloaders(
 
     rare_crop_prob = float(data_cfg.get("rare_crop_prob", 0.65))
     text_top_pad_il = float(model_cfg.get("text_top_pad_il", 0.45))
+    train_augmentor = build_scan_augmentor(data_cfg)
     synth_train_ds = ChoralOmrDataset(
         tar_paths=train_tars,
         tile_size=tile_size,
         rare_crop_prob=rare_crop_prob,
         multilabel=multilabel,
         augment=True,
+        augmentor=train_augmentor,
+        seed=train_ds_seed,
         overlap_weight=overlap_pixel_weight,
         text_top_pad_il=text_top_pad_il,
         crops_per_page=max(1, int(crops_per_page)),
@@ -312,6 +325,8 @@ def _build_dataloaders(
             rare_crop_prob=rare_crop_prob,
             multilabel=multilabel,
             augment=True,
+            augmentor=build_scan_augmentor(data_cfg),
+            seed=train_ds_seed + 1,
             overlap_weight=overlap_pixel_weight,
             text_top_pad_il=text_top_pad_il,
             crops_per_page=max(1, int(crops_per_page)),
@@ -337,14 +352,11 @@ def _build_dataloaders(
         text_top_pad_il=text_top_pad_il,
     )
     sampler = (
-        PageGroupedSampler(train_ds)
+        PageGroupedSampler(train_ds, generator=generator)
         if isinstance(train_ds, ChoralOmrDataset) and train_ds.crops_per_page > 1
         else None
     )
     pin = torch.cuda.is_available()
-    # train.seed fixes the page order, so runs with different topologies see the same pages (stage C1)
-    seed = cfg.get("train", {}).get("seed")
-    generator = torch.Generator().manual_seed(int(seed)) if seed is not None else None
     return (
         DataLoader(
             train_ds,

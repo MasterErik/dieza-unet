@@ -624,15 +624,16 @@ class ChoralOmrDataset(Dataset):
 class PageGroupedSampler(Sampler[int]):
     """Shuffle pages, but keep all crops of a page next to each other so the page cache is hit."""
 
-    def __init__(self, dataset: ChoralOmrDataset) -> None:
+    def __init__(self, dataset: ChoralOmrDataset, generator: torch.Generator | None = None) -> None:
         self.crops_per_page = int(dataset.crops_per_page)
         self.num_pages = len(dataset) // self.crops_per_page
+        self.generator = generator
 
     def __len__(self) -> int:
         return self.num_pages * self.crops_per_page
 
     def __iter__(self) -> Iterator[int]:
-        for page in torch.randperm(self.num_pages).tolist():
+        for page in torch.randperm(self.num_pages, generator=self.generator).tolist():
             for slot in range(self.crops_per_page):
                 yield page * self.crops_per_page + slot
 

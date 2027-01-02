@@ -37,6 +37,7 @@ from dieza_unet_v7.data import (
     ChoralOmrDataset,
     ScanAugmentor,
     build_geom_targets,
+    build_scan_augmentor,
     choral_collate_fn,
     compress_u32_mask,
     compute_overlap_weights,
@@ -1384,9 +1385,64 @@ def test_page_cache_and_grouped_sampler(tmp_path: pathlib.Path):
     order = list(PageGroupedSampler(ds))
     assert sorted(order) == list(range(15))
     assert all(len({i // 3 for i in order[k : k + 3]}) == 1 for k in range(0, 15, 3))
+    gen_a = torch.Generator().manual_seed(42)
+    gen_b = torch.Generator().manual_seed(42)
+    gen_c = torch.Generator().manual_seed(43)
+    order_a = list(PageGroupedSampler(ds, generator=gen_a))
+    order_b = list(PageGroupedSampler(ds, generator=gen_b))
+    assert order_a == order_b
+    orders_43 = [list(PageGroupedSampler(ds, generator=torch.Generator().manual_seed(43 + k))) for k in range(3)]
+    assert any(o != order_a for o in orders_43)
+    assert list(PageGroupedSampler(ds, generator=gen_c)) == orders_43[0]
     _ = ds[0]
     assert len(ds._page_cache) == 1
     assert len(pickle.loads(pickle.dumps(ds))._page_cache) == 0
+
+
+def test_build_dataloaders_propagates_train_seed(tmp_path: pathlib.Path):
+    """Stage C1: train.seed drives train dataset RNG, PageGroupedSampler, and smoke_synthetic loader."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("train_script", pathlib.Path(__file__).resolve().parents[1] / "scripts" / "train.py")
+    assert spec is not None and spec.loader is not None
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+
+    samples = [
+        {
+            "key": f"p{i}",
+            "image": np.full((64, 64), 255, dtype=np.uint8),
+            "mask_u32": np.ones((64, 64), dtype=np.uint32),
+            "interline": 20.0,
+            "text_boxes": [],
+            "text_strings": [],
+            "slurs": [],
+        }
+        for i in range(6)
+    ]
+    train_dir = tmp_path / "train"
+    val_dir = tmp_path / "val"
+    train_dir.mkdir()
+    val_dir.mkdir()
+    write_webdataset_shard(train_dir / "t.tar", samples)
+    write_webdataset_shard(val_dir / "v.tar", samples[:2])
+
+    cfg43 = {"model": {"num_classes": 24}, "data": {"tile_size": 64}, "train": {"seed": 43}}
+    tr_loader, va_loader = train_mod._build_dataloaders(
+        cfg=cfg43, train_dir=train_dir, val_dir=val_dir, batch_size=2, num_workers=0, smoke_synthetic=False, crops_per_page=2
+    )
+    assert tr_loader.dataset.seed == 43
+    assert va_loader.dataset.seed == 42
+    assert tr_loader.sampler is not None and tr_loader.sampler.generator is not None
+    tr_loader2, _ = train_mod._build_dataloaders(
+        cfg=cfg43, train_dir=train_dir, val_dir=val_dir, batch_size=2, num_workers=0, smoke_synthetic=False, crops_per_page=2
+    )
+    assert list(tr_loader.sampler) == list(tr_loader2.sampler)
+
+    smoke_tr, _ = train_mod._build_dataloaders(
+        cfg=cfg43, train_dir=None, val_dir=None, batch_size=2, num_workers=0, smoke_synthetic=True
+    )
+    assert smoke_tr.generator is not None
 
 
 def test_out_of_alphabet_id_decodes_to_replacement_char():
@@ -1492,3 +1548,205 @@ def test_staccato_size_varies_apart_from_augmentation_dots() -> None:
     assert (new == dot).sum() < 50
     assert 60 < (new[:45] == accent).sum() < 110
     assert np.array_equal(new[50:], mask[50:])
+
+
+_AUGMENT_ATTRS = (
+    "max_rotate_deg",
+    "p_rotate",
+    "p_wave",
+    "wave_amp_range",
+    "p_perspective",
+    "perspective_scale",
+    "p_morph",
+    "p_blur",
+    "blur_sigma_range",
+    "p_jpeg",
+    "jpeg_quality_range",
+    "p_vignette",
+    "p_bleed",
+    "p_lowres",
+    "lowres_scale_range",
+    "p_dot_size",
+    "dot_scale_range",
+    "staccato_scale_range",
+    "p_staff_thick",
+    "staff_extra_px",
+)
+
+
+def _augmentor_snapshot(aug: ScanAugmentor) -> dict[str, object]:
+    return {name: getattr(aug, name) for name in _AUGMENT_ATTRS}
+
+
+def test_build_scan_augmentor_defaults_and_overrides() -> None:
+    expected = _augmentor_snapshot(ScanAugmentor())
+    assert _augmentor_snapshot(build_scan_augmentor()) == expected
+    assert _augmentor_snapshot(build_scan_augmentor({})) == expected
+    assert _augmentor_snapshot(build_scan_augmentor({"augment": None})) == expected
+    assert _augmentor_snapshot(build_scan_augmentor({"augment": {}})) == expected
+
+    aug = build_scan_augmentor(
+        {
+            "augment": {
+                "p_lowres": 0.2,
+                "dot_scale_range": [0.5, 1.1],
+                "staff_extra_px": [1, 3],
+                "jpeg_quality_range": [40, 80],
+                "p_dot_size": 1,
+                "wave_amp_range": [0, 0],
+            }
+        }
+    )
+    assert aug.p_lowres == 0.2 and isinstance(aug.p_lowres, float)
+    assert aug.p_dot_size == 1.0 and isinstance(aug.p_dot_size, float)
+    assert aug.dot_scale_range == (0.5, 1.1) and isinstance(aug.dot_scale_range, tuple)
+    assert all(isinstance(x, float) for x in aug.dot_scale_range)
+    assert aug.wave_amp_range == (0.0, 0.0) and all(isinstance(x, float) for x in aug.wave_amp_range)
+    assert aug.staff_extra_px == (1, 3) and isinstance(aug.staff_extra_px, tuple)
+    assert all(type(x) is int for x in aug.staff_extra_px)
+    assert aug.jpeg_quality_range == (40, 80) and isinstance(aug.jpeg_quality_range, tuple)
+    assert all(type(x) is int for x in aug.jpeg_quality_range)
+    for k, v in expected.items():
+        if k not in {
+            "p_lowres",
+            "dot_scale_range",
+            "staff_extra_px",
+            "jpeg_quality_range",
+            "p_dot_size",
+            "wave_amp_range",
+        }:
+            assert getattr(aug, k) == v
+
+
+@pytest.mark.parametrize(
+    "data_cfg",
+    [
+        "not-a-mapping",
+        {"augment": True},
+        {"augment": ["p_lowres"]},
+        {"augment": {"seed": 42}},
+        {"augment": {"p_lowress": 0.2}},
+        {"augment": {"p_blur": -0.1}},
+        {"augment": {"p_blur": 1.1}},
+        {"augment": {"p_blur": True}},
+        {"augment": {"p_blur": float("nan")}},
+        {"augment": {"max_rotate_deg": -1.0}},
+        {"augment": {"perspective_scale": True}},
+        {"augment": {"dot_scale_range": [0.5]}},
+        {"augment": {"dot_scale_range": [0.5, 1.0, 1.2]}},
+        {"augment": {"dot_scale_range": "0.5,1.0"}},
+        {"augment": {"dot_scale_range": [1.2, 0.5]}},
+        {"augment": {"dot_scale_range": [0.0, 1.0]}},
+        {"augment": {"dot_scale_range": [True, 1.0]}},
+        {"augment": {"lowres_scale_range": [0.0, 0.8]}},
+        {"augment": {"lowres_scale_range": [0.4, 1.1]}},
+        {"augment": {"blur_sigma_range": [0.0, 1.0]}},
+        {"augment": {"staccato_scale_range": [-0.1, 1.0]}},
+        {"augment": {"wave_amp_range": [-0.1, 1.0]}},
+        {"augment": {"jpeg_quality_range": [38.5, 85]}},
+        {"augment": {"jpeg_quality_range": [0, 85]}},
+        {"augment": {"jpeg_quality_range": [38, 101]}},
+        {"augment": {"staff_extra_px": [True, 2]}},
+        {"augment": {"staff_extra_px": [-1, 2]}},
+    ],
+)
+def test_build_scan_augmentor_rejects_invalid_config(data_cfg: object) -> None:
+    with pytest.raises(ValueError):
+        build_scan_augmentor(data_cfg)  # type: ignore[arg-type]
+
+
+def test_build_dataloaders_forwards_yaml_augment_config(tmp_path: pathlib.Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("train_script", _REPO_ROOT / "scripts" / "train.py")
+    assert spec is not None and spec.loader is not None
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+
+    samples = [
+        {
+            "key": f"p{i}",
+            "image": np.full((64, 64), 255, dtype=np.uint8),
+            "mask_u32": np.ones((64, 64), dtype=np.uint32),
+            "interline": 20.0,
+            "text_boxes": [],
+            "text_strings": [],
+            "slurs": [],
+        }
+        for i in range(4)
+    ]
+    train_dir = tmp_path / "train"
+    real_dir = tmp_path / "real"
+    val_dir = tmp_path / "val"
+    for d in (train_dir, real_dir, val_dir):
+        d.mkdir()
+    write_webdataset_shard(train_dir / "t.tar", samples)
+    write_webdataset_shard(real_dir / "r.tar", samples[:2])
+    write_webdataset_shard(val_dir / "v.tar", samples[:2])
+
+    cfg = {
+        "model": {"num_classes": 24},
+        "data": {
+            "tile_size": 64,
+            "augment": {
+                "p_lowres": 0.15,
+                "dot_scale_range": [0.5, 1.1],
+                "staccato_scale_range": [0.8, 1.25],
+                "staff_extra_px": [1, 3],
+            },
+        },
+        "train": {"seed": 7},
+    }
+    tr_loader, va_loader = train_mod._build_dataloaders(
+        cfg=cfg,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        real_train_dir=real_dir,
+        batch_size=2,
+        num_workers=0,
+        smoke_synthetic=False,
+    )
+    mixed = tr_loader.dataset
+    assert mixed.synthetic_ds.augment is True
+    assert mixed.real_ds.augment is True
+    assert mixed.synthetic_ds.augmentor is not mixed.real_ds.augmentor
+    for aug in (mixed.synthetic_ds.augmentor, mixed.real_ds.augmentor):
+        assert aug.p_lowres == 0.15
+        assert aug.dot_scale_range == (0.5, 1.1)
+        assert aug.staccato_scale_range == (0.8, 1.25)
+        assert aug.staff_extra_px == (1, 3)
+        assert aug.p_staff_thick == ScanAugmentor().p_staff_thick
+    assert va_loader.dataset.augment is False
+
+    bad_cfg = {"model": {"num_classes": 24}, "data": {"tile_size": 64, "augment": {"bad_key": 1}}}
+    with pytest.raises(ValueError, match="bad_key"):
+        train_mod._build_dataloaders(
+            cfg=bad_cfg,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            batch_size=2,
+            num_workers=0,
+            smoke_synthetic=False,
+        )
+
+
+def test_repo_yaml_configs_parse_with_build_scan_augmentor() -> None:
+    import yaml
+
+    cfg_dir = _REPO_ROOT / "configs"
+    expected_defaults = _augmentor_snapshot(ScanAugmentor())
+    explicit_configs = (
+        "v7_5_multilabel_base.yaml",
+        "v7_5_multilabel_large.yaml",
+        "v7_8_multitask_large.yaml",
+        "v8_0_realscan_large.yaml",
+    )
+    for name in explicit_configs:
+        cfg = yaml.safe_load((cfg_dir / name).read_text(encoding="utf-8"))
+        assert "augment" in cfg["data"], f"{name} missing data.augment"
+        assert _augmentor_snapshot(build_scan_augmentor(cfg["data"])) == expected_defaults
+
+    for name in ("v7_0_base_dropin.yaml", "v7_0_base_lowres.yaml", "v7_0_base_dots.yaml"):
+        cfg = yaml.safe_load((cfg_dir / name).read_text(encoding="utf-8"))
+        assert "augment" not in cfg["data"], f"historical {name} should stay untouched"
+        assert _augmentor_snapshot(build_scan_augmentor(cfg["data"])) == expected_defaults

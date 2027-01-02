@@ -1,6 +1,6 @@
 """Data pipeline for dieza-unet-v7+: PDMX curation, Cyrillic XML injection, Verovio SVG rendering, multi-label masks, scan augmentations, and WebDataset loading."""
 
-from dieza_unet_v7.data.augmentations import ScanAugmentor
+from dieza_unet_v7.data.augmentations import ScanAugmentor, build_scan_augmentor
 from dieza_unet_v7.data.dataset import (
     RARE_CLASS_BITMASK,
     ChoralOmrDataset,
@@ -86,6 +86,7 @@ __all__ = [
     "assert_valid_choral_text",
     "assign_pdmx_strata",
     "build_geom_targets",
+    "build_scan_augmentor",
     "choral_collate_fn",
     "compress_u32_mask",
     "compute_overlap_weights",
