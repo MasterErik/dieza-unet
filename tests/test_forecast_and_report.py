@@ -668,3 +668,129 @@ def test_monitor_report_onnx_baseline_eval_on_synthetic_val_shard(tmp_path: Path
 
     ep = json.loads((runs_dir / "baseline_tiny_v6" / "epochs.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert set(ep["phase_metrics"]["per_stratum_miou_rare"].keys()) == {"choral", "keyboard"}
+
+
+def test_monitor_report_finetune_epochs_planned_and_radar_selection() -> None:
+    mr = _load_monitor_report_module()
+    traj = load_expected_trajectories()
+
+    ft_epochs = _make_epoch_records([0.94] * 10)
+    ft_epochs[-1]["epochs_planned"] = 10
+    ft_bundle = {
+        "run_id": "v7_0_ft",
+        "run_dir": "runs/v7_0_ft",
+        "created_at_utc": "2027-01-02T01:00:00+00:00",
+        "manifest": {
+            "run_id": "v7_0_ft",
+            "phase": "v7.0",
+            "init_mode": "resume",
+            "parent_run_id": "runs",
+            "transfer_ratio": 1.0,
+            "epochs_planned": 10,
+        },
+        "epochs": ft_epochs,
+        "steps": [],
+        "alerts": [],
+        "watchdog": None,
+    }
+
+    nan_epochs = _make_epoch_records([0.94] * 3, val_losses=[0.01, 0.01, float("nan")])
+    nan_ft_bundle = {
+        "run_id": "v7_0_ft_nan",
+        "run_dir": "runs/v7_0_ft_nan",
+        "created_at_utc": "2027-01-02T00:30:00+00:00",
+        "manifest": {
+            "run_id": "v7_0_ft_nan",
+            "phase": "v7.0",
+            "init_mode": "resume",
+            "parent_run_id": "runs",
+            "transfer_ratio": 1.0,
+            "epochs_planned": 10,
+        },
+        "epochs": nan_epochs,
+        "steps": [],
+        "alerts": [],
+        "watchdog": None,
+    }
+
+    scratch_vals = eval_prior_curve(np.arange(1, 13, dtype=np.float64), traj["phases"]["v7.0"]["prior_curve"]).tolist()
+    scratch_bundle = {
+        "run_id": "v7_0_scratch",
+        "run_dir": "runs/v7_0_scratch",
+        "created_at_utc": "2027-01-01T00:00:00+00:00",
+        "manifest": {
+            "run_id": "v7_0_scratch",
+            "phase": "v7.0",
+            "init_mode": "resume",
+            "parent_run_id": None,
+            "transfer_ratio": None,
+            "epochs_planned": 12,
+        },
+        "epochs": _make_epoch_records(scratch_vals),
+        "steps": [],
+        "alerts": [],
+        "watchdog": None,
+    }
+
+    smoke_unknown = {
+        "run_id": "v7_8_smoke",
+        "run_dir": "runs/real_pdmx_smoke/v7_8",
+        "created_at_utc": "2027-01-03T00:00:00+00:00",
+        "manifest": {"run_id": "v7_8_smoke", "phase": "unknown"},
+        "epochs": _make_epoch_records([0.0]),
+        "steps": [],
+        "alerts": [],
+        "watchdog": None,
+    }
+
+    # Registry-reconstructed fine-tune should preserve epochs_planned & transfer_ratio
+    reg_entries = [
+        {
+            "kind": "training_run",
+            "run_id": "v7_0_dots_reg",
+            "phase": "v7.0",
+            "init_mode": "resume",
+            "parent_run_id": "runs",
+            "transfer_ratio": 1.0,
+            "epochs_planned": 10,
+            "created_at_utc": "2027-01-02T02:00:00+00:00",
+            "epoch_curve": [
+                {"epoch": i, "train_loss": 0.04, "val_loss": 0.01, "miou_v6_core5": 0.93, "score": 0.93}
+                for i in range(6)
+            ],
+        }
+    ]
+
+    report = mr.analyze_runs(
+        [ft_bundle, nan_ft_bundle, scratch_bundle, smoke_unknown],
+        traj,
+        registry_entries=reg_entries,
+        run_backtest=True,
+    )
+    by_id = {r["run_id"]: r for r in report["runs"]}
+
+    assert by_id["v7_0_ft"]["status"] == "FINETUNE"
+    assert by_id["v7_0_ft"]["forecast"] is None
+    assert by_id["v7_0_ft"]["total_epochs"] == 10
+    assert by_id["v7_0_ft"]["backtest"] is None
+
+    assert by_id["v7_0_dots_reg"]["status"] == "FINETUNE"
+    assert by_id["v7_0_dots_reg"]["forecast"] is None
+    assert by_id["v7_0_dots_reg"]["total_epochs"] == 10
+
+    assert by_id["v7_0_ft_nan"]["status"] == "RED_DIVERGENCE"
+
+    assert by_id["v7_0_scratch"]["is_finetune"] is False
+    assert by_id["v7_0_scratch"]["forecast"] is not None
+    assert by_id["v7_0_scratch"]["total_epochs"] == 12
+    assert report["backtest"]["num_runs"] == 1
+
+    # Readiness radar skips later unknown-phase smoke stub
+    assert report["readiness_radar"]["run_id"] == "v7_0_dots_reg"
+
+    # Transfer-prior phases (e.g. v7.5 weibull_transfer) keep forecasting enabled
+    assert mr._is_same_phase_warm_finetune(
+        {"parent_run_id": "v7_0", "transfer_ratio": 1.0, "init_mode": "init_from"},
+        traj["phases"]["v7.5"],
+    ) is False
+

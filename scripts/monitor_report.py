@@ -856,6 +856,41 @@ def _merge_go_eval_fields(
         latest_dst["provenance"] = dict(prov_merged)
 
 
+def _is_same_phase_warm_finetune(
+    manifest: Mapping[str, Any],
+    phase_cfg: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when a run warm-starts ~all weights onto a phase whose prior assumes training from scratch."""
+    if phase_cfg is None:
+        return False
+    parent_id = str(manifest.get("parent_run_id") or "").strip()
+    tr_raw = manifest.get("transfer_ratio")
+    try:
+        transfer_ratio = float(tr_raw) if tr_raw is not None and not isinstance(tr_raw, bool) else None
+    except (TypeError, ValueError):
+        transfer_ratio = None
+    init_mode = str(manifest.get("init_mode") or "").strip().lower()
+    is_warm_full_transfer = (
+        bool(parent_id)
+        and transfer_ratio is not None
+        and math.isfinite(transfer_ratio)
+        and transfer_ratio >= 0.99
+    ) or (
+        init_mode in ("init_from", "finetune")
+        and transfer_ratio is not None
+        and math.isfinite(transfer_ratio)
+        and transfer_ratio >= 0.99
+    )
+    if not is_warm_full_transfer:
+        return False
+    prior_cfg = phase_cfg.get("prior_curve") if isinstance(phase_cfg.get("prior_curve"), Mapping) else {}
+    family = str(prior_cfg.get("family") or "").lower().strip()
+    if family.endswith("_transfer"):
+        return False
+    m0_prior = float(prior_cfg.get("m0", 0.0))
+    return m0_prior < 0.70
+
+
 def analyze_runs(
     run_bundles: Sequence[Mapping[str, Any]],
     trajectories: Mapping[str, Any],
@@ -903,6 +938,8 @@ def analyze_runs(
             "notes": tr_rec.get("notes"),
             "parent_run_id": tr_rec.get("parent_run_id"),
             "init_mode": tr_rec.get("init_mode"),
+            "transfer_ratio": tr_rec.get("transfer_ratio"),
+            "epochs_planned": tr_rec.get("epochs_planned"),
             "git_sha": tr_rec.get("git_sha"),
             "num_params": tr_rec.get("num_params"),
             "num_train_samples": tr_rec.get("num_train_samples"),
@@ -943,16 +980,32 @@ def analyze_runs(
             text_weight=text_weight,
         )
 
+        raw_planned = (epochs[-1].get("epochs_planned") if epochs else None) or manifest.get("epochs_planned")
+        if isinstance(raw_planned, (int, float)) and not isinstance(raw_planned, bool) and int(raw_planned) > 0:
+            resolved_total_epochs = int(raw_planned)
+        else:
+            resolved_total_epochs = int((phase_cfg or {}).get("total_epochs", len(epochs) or 1))
+
         is_baseline = str(manifest.get("change_category") or "").lower() == "baseline" or phase_raw.lower() == "v6"
+        is_finetune = not is_baseline and _is_same_phase_warm_finetune(manifest, phase_cfg)
+        finetune_note: str | None = None
         forecast: dict[str, Any] | None = None
-        if epochs and phase_cfg is not None and not is_baseline:
+        if epochs and phase_cfg is not None and not is_baseline and not is_finetune:
             forecast = evaluate_run_forecast(
                 epochs,
                 phase_cfg,
                 thresholds=thresholds,
+                total_epochs=resolved_total_epochs,
                 is_transfer=(str(manifest.get("init_mode", "")) == "init_from"),
                 include_curves=True,
                 rare_classes_override=rare_classes_override,
+            )
+        elif is_finetune:
+            tr_pct = float(manifest.get("transfer_ratio") or 1.0) * 100.0
+            parent_lbl = str(manifest.get("parent_run_id") or "parent").strip()
+            finetune_note = (
+                f"Warm-start fine-tune (parent={parent_lbl}, transfer={tr_pct:.0f}%): "
+                "from-scratch phase prior skipped"
             )
 
         diagnostic_warnings: list[str] = []
@@ -963,13 +1016,38 @@ def analyze_runs(
             if isinstance(last_fc, Mapping) and isinstance(last_fc.get("diagnostic_warnings"), list):
                 diagnostic_warnings = [str(w) for w in last_fc["diagnostic_warnings"] if str(w).strip()]
 
+        ft_diverged = False
+        if is_finetune and epochs:
+            last_tl = extract_metric_value(epochs[-1], "train_loss")
+            last_vl = extract_metric_value(epochs[-1], "val_loss")
+            last_rec = epochs[-1]
+            nonfinite_abort = bool(last_rec.get("nonfinite_aborted")) or any(
+                isinstance(last_rec.get(sk), Mapping) and bool(last_rec[sk].get("nonfinite_aborted"))
+                for sk in ("train", "val")
+            )
+            ft_diverged = nonfinite_abort or any(
+                v is not None and not math.isfinite(v) for v in (last_tl, last_vl)
+            )
+            if ft_diverged:
+                finetune_note = "NaN/Inf or nonfinite_aborted detected in latest epoch"
+
+        if is_baseline:
+            run_status = "BASELINE"
+        elif forecast is not None:
+            run_status = str(forecast["status"])
+        elif is_finetune:
+            run_status = "RED_DIVERGENCE" if ft_diverged else "FINETUNE"
+        else:
+            run_status = "NO_PHASE"
+
         run_bt: dict[str, Any] | None = None
-        if run_backtest and not is_baseline and phase_cfg is not None and len(epochs) >= 4:
+        if run_backtest and not is_baseline and not is_finetune and phase_cfg is not None and len(epochs) >= 4:
             bt_res = backtest_run_forecast(
                 epochs,
                 phase_cfg,
                 horizons=backtest_horizons,
                 thresholds=thresholds,
+                total_epochs=resolved_total_epochs,
                 is_transfer=(str(manifest.get("init_mode", "")) == "init_from"),
             )
             if bt_res is not None:
@@ -1050,6 +1128,9 @@ def analyze_runs(
                 "phase": resolved_phase or phase_raw,
                 "phase_raw": phase_raw,
                 "is_baseline": is_baseline,
+                "is_finetune": is_finetune,
+                "status": run_status,
+                "status_note": finetune_note,
                 "experiment": manifest.get("experiment") or run_id,
                 "profile": manifest.get("profile") or "unknown",
                 "change_tag": manifest.get("change_tag"),
@@ -1061,7 +1142,7 @@ def analyze_runs(
                 "num_params": manifest.get("num_params"),
                 "num_train_samples": manifest.get("num_train_samples"),
                 "epochs_completed": len(epochs),
-                "total_epochs": int((phase_cfg or {}).get("total_epochs", len(epochs) or 1)),
+                "total_epochs": resolved_total_epochs,
                 "planned_err": (phase_cfg or {}).get("error_reduction_plan"),
                 "e_floor": float((phase_cfg or {}).get("e_floor", e_floor_default)),
                 "latest": latest_metrics,
@@ -1183,7 +1264,7 @@ def analyze_runs(
                 "score": lat.get("score"),
                 "planned_err": ar.get("planned_err"),
                 "e_floor": ar.get("e_floor", e_floor_default),
-                "status": "BASELINE" if ar["is_baseline"] else (fc["status"] if fc else "NO_PHASE"),
+                "status": str(ar.get("status") or ("BASELINE" if ar["is_baseline"] else (fc["status"] if fc else "NO_PHASE"))),
                 "source": "run",
                 "go_eval": dict(ar.get("go_eval") or {}),
                 "extra_metrics": lat,
@@ -1278,7 +1359,15 @@ def analyze_runs(
     radar_source_metrics: dict[str, Any] = {}
     radar_run_id: str | None = None
     non_base_runs = [ar for ar in analyzed_runs if not ar["is_baseline"] and ar["epochs_completed"] > 0]
-    if non_base_runs:
+    known_phase_runs = [
+        ar for ar in non_base_runs
+        if str(ar.get("phase") or "").strip().lower() not in ("", "unknown")
+    ]
+    if known_phase_runs:
+        target_ar = known_phase_runs[-1]
+        radar_run_id = target_ar["run_id"]
+        radar_source_metrics = dict(target_ar["latest"])
+    elif non_base_runs:
         target_ar = non_base_runs[-1]
         radar_run_id = target_ar["run_id"]
         radar_source_metrics = dict(target_ar["latest"])
@@ -1523,7 +1612,7 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
             pred_s = "-"
             z_s = "-"
             p_s = "-"
-            status_s = "BASELINE" if r.get("is_baseline") else "NO_PHASE"
+            status_s = str(r.get("status") or ("BASELINE" if r.get("is_baseline") else "NO_PHASE"))
 
         err_v = r.get("error_reduction_fact")
         err_s = f"{err_v * 100:+5.1f}%" if err_v is not None else "-"
@@ -1534,6 +1623,8 @@ def format_console_summary(report: Mapping[str, Any]) -> str:
         if fc and fc.get("reasons"):
             prefix = "[недостаточно данных] " if status_s == "WARMUP" else ""
             lines.append(f"    -> {prefix}{'; '.join(fc['reasons'])}")
+        elif r.get("status_note"):
+            lines.append(f"    -> {r['status_note']}")
         diag_warns = r.get("diagnostic_warnings") or (fc.get("diagnostic_warnings") if fc else None) or []
         if diag_warns:
             lines.append(f"    [diagnostic] {'; '.join(str(w) for w in diag_warns)}")
@@ -1639,12 +1730,14 @@ _STATUS_BADGE_STYLE: dict[str, tuple[str, str]] = {
     "RED_UNDERPERFORM": ("#fee2e2", "#991b1b"),
     "RED_DIVERGENCE": ("#fecaca", "#7f1d1d"),
     "BASELINE": ("#e2e8f0", "#334155"),
+    "FINETUNE": ("#ede9fe", "#5b21b6"),
     "GO_EVAL": ("#e0e7ff", "#3730a3"),
     "NO_PHASE": ("#f1f5f9", "#475569"),
 }
 
 _STATUS_BADGE_META: dict[str, tuple[str, str]] = {
     "WARMUP": ("WARMUP · недостаточно данных", "Стадия прогрева: недостаточно эпох для адаптивного прогноза"),
+    "FINETUNE": ("FINETUNE", "Дообучение с готовых весов: априорная кривая обучения с нуля пропущена"),
     "YELLOW_DIAGNOSTIC": ("YELLOW_DIAGNOSTIC", "Диагностическое предупреждение (требует проверки, не авария)"),
     "YELLOW_CHECK_GATE": ("YELLOW_CHECK_GATE", "Рекомендательный запрос на проверку (advisory gate check)"),
 }
@@ -2106,7 +2199,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     for r in runs:
         fc = r.get("forecast")
         lat = r.get("latest") or {}
-        status = "BASELINE" if r.get("is_baseline") else (fc["status"] if fc else "NO_PHASE")
+        status = str(r.get("status") or ("BASELINE" if r.get("is_baseline") else (fc["status"] if fc else "NO_PHASE")))
         ep_txt = "baseline" if r.get("is_baseline") else f"{r['epochs_completed']} / {r['total_epochs']}"
         target_name = html.escape(str(fc["target_metric"])) if fc else "miou_v6_core5"
         fact_txt = _fmt_opt(fc["fact_now"] if fc else lat.get("miou_v6_core5"))
@@ -2121,7 +2214,11 @@ def render_html_report(report: Mapping[str, Any]) -> str:
         roi_txt = _fmt_opt(fc.get("roi_per_gpu_hour"), digits=4, signed=True) if fc else "—"
         err_txt = _fmt_opt(r.get("error_reduction_fact"), pct=True, signed=True)
         ema_gap_txt = _fmt_opt(lat.get("ema_vs_raw_gap"), digits=4, signed=True)
-        reasons_txt = html.escape("; ".join(fc.get("reasons", []))) if fc else html.escape(str(r.get("notes") or "—"))
+        reasons_txt = (
+            html.escape("; ".join(fc.get("reasons", [])))
+            if fc
+            else html.escape(str(r.get("status_note") or r.get("notes") or "—"))
+        )
         change_txt = html.escape(str(r.get("change_tag") or "—"))
 
         summary_rows_html.append(
@@ -2188,7 +2285,7 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     for idx, r in enumerate(runs):
         lat = r.get("latest") or {}
         fc = r.get("forecast")
-        status = "BASELINE" if r.get("is_baseline") else (fc["status"] if fc else "NO_PHASE")
+        status = str(r.get("status") or ("BASELINE" if r.get("is_baseline") else (fc["status"] if fc else "NO_PHASE")))
         rid_esc = html.escape(str(r["run_id"]))
 
         # Per-stratum table if available
