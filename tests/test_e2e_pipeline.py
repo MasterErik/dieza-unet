@@ -377,3 +377,22 @@ def test_train_script_builds_choral_dataloader_from_tar_shards(
     assert batch["geom"].shape == (2, len(GEOM_CHANNELS), 128, 128)
     assert "text_boxes" in batch and "text_targets" in batch and "text_target_lengths" in batch
 
+
+def test_train_seed_fixes_page_order(synthetic_tar_shards: list[pathlib.Path]) -> None:
+    """Stage C1: runs with equal train.seed draw pages in the same order, whatever RNG the model init used."""
+    from scripts.train import _build_dataloaders
+
+    shard_dir = synthetic_tar_shards[0].parent
+
+    def order(seed: int | None) -> list[list[int]]:
+        cfg = _make_fast_cpu_cfg("v7_0_base_dropin.yaml", tile_size=128)
+        cfg.setdefault("train", {})["seed"] = seed
+        loader, _ = _build_dataloaders(
+            cfg=cfg, train_dir=shard_dir, val_dir=shard_dir, batch_size=2, num_workers=0, smoke_synthetic=False
+        )
+        torch.rand(3)  # a different topology consumes the global RNG differently
+        return [list(loader.sampler) for _ in range(8)]
+
+    assert order(42) == order(42)
+    assert order(42) != order(43)
+

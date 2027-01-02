@@ -30,10 +30,13 @@ from dieza_unet_v7.models.blocks import AxialAttentionBlock
 from dieza_unet_v7.models.unet_v7 import build_model_from_config, load_config
 
 
-def variant_config(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of ``base`` with ``overrides`` applied to its ``model`` section."""
+def variant_config(
+    base: dict[str, Any], overrides: dict[str, Any], train: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Return a copy of ``base`` with ``overrides`` applied to ``model`` and ``train`` to ``train``."""
     cfg = copy.deepcopy(base)
     cfg["model"].update(overrides)
+    cfg.setdefault("train", {}).update(train or {})
     return cfg
 
 
@@ -124,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     base = load_config(args.config)
-    variants: dict[str, dict[str, Any]] = yaml.safe_load(args.variants.read_text(encoding="utf-8"))["variants"]
+    plan = yaml.safe_load(args.variants.read_text(encoding="utf-8"))
+    variants: dict[str, dict[str, Any]] = plan["variants"]
     if args.only:
         unknown = sorted(set(args.only) - set(variants))
         if unknown:
@@ -134,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write_configs:
         args.write_configs.mkdir(parents=True, exist_ok=True)
         for name, overrides in variants.items():
-            cfg = variant_config(base, overrides)
+            cfg = variant_config(base, overrides, plan.get("protocol", {}).get("train"))
             cfg["experiment"] = f"{base['experiment']}_c1_{name}"
             path = args.write_configs / f"{args.config.stem}_c1_{name}.yaml"
             path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")

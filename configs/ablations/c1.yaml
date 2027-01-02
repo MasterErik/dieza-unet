@@ -1,5 +1,19 @@
 # Stage C1 candidates (docs/CLEANUP.md §4): one change at a time, overrides for the `model:` section.
 # Used by scripts/profile_c1.py; nothing here is applied unless a variant is chosen explicitly.
+# Fixed 2027-01-02, before the first ablation run. Every variant starts from the same v7.0 weights,
+# sees the same pages in the same order, and is compared with `baseline` trained the same way.
+protocol:
+  train: {epochs: 3, warmup_epochs: 1, lr: 1.0e-4, seed: 42} # written by --write-configs
+  repeat_seed: 43 # second pair of runs (baseline + variant) for borderline results
+  max_drop: # against the paired baseline, last epoch
+    miou_rare: 0.005 # same limit as the quantization gate
+    staff_iou: 0.002
+    dot_iou: 0.020
+  # Real scores through the Go engine, correct notes averaged over epochs 2-3. One epoch is too noisy:
+  # v7_0_base_dots gave 633 to 691 notes of ~745 on score 1 from epoch to epoch.
+  max_lost_notes: {score_1: 7, score_2: 0}
+  min_speedup_p50: 0.03 # share of ORT CPU time per 768 tile; a slower or equal variant is not trained
+  parity_max_abs_diff: 1.0e-4
 variants:
   baseline: {}
   # C1a (v7.0): full-resolution tail

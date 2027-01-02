@@ -342,12 +342,16 @@ def _build_dataloaders(
         else None
     )
     pin = torch.cuda.is_available()
+    # train.seed fixes the page order, so runs with different topologies see the same pages (stage C1)
+    seed = cfg.get("train", {}).get("seed")
+    generator = torch.Generator().manual_seed(int(seed)) if seed is not None else None
     return (
         DataLoader(
             train_ds,
             batch_size=batch_size,
             shuffle=sampler is None,
             sampler=sampler,
+            generator=generator,
             num_workers=num_workers,
             pin_memory=pin,
             collate_fn=choral_collate_fn,
@@ -730,6 +734,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.grad_accum is not None:
         cfg.setdefault("train", {})["grad_accum"] = max(1, int(args.grad_accum))
     batch_size = int(args.batch_size or cfg.get("train", {}).get("batch_size", 8))
+    if cfg.get("train", {}).get("seed") is not None:
+        torch.manual_seed(int(cfg["train"]["seed"]))
 
     train_loader, val_loader = _build_dataloaders(
         cfg=cfg,
