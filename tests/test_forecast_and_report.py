@@ -128,6 +128,10 @@ def test_map_ensemble_warmup_and_adaptive_extrapolation() -> None:
     traj = load_expected_trajectories()
     _, v70 = resolve_phase_config("v7.0", traj)
     assert v70 is not None
+    # Synthetic runs below follow this curve; the calibrated one in the YAML is checked separately (U-35)
+    v70 = {**v70, "prior_curve": {
+        "family": "weibull", "m0": 0.25, "m_max": 0.85, "m_max_prior_std": 0.06, "tau": 10.0, "gamma": 1.15,
+    }}
 
     # Warmup stage (<= 6 epochs for warmup_epochs=3)
     ep_warm = np.arange(1, 5, dtype=np.float64)
@@ -794,3 +798,22 @@ def test_monitor_report_finetune_epochs_planned_and_radar_selection() -> None:
         traj["phases"]["v7.5"],
     ) is False
 
+
+
+def test_v70_prior_matches_finished_run_and_still_flags_leak() -> None:
+    """U-35: the v7.0 prior follows the finished run, so only an implausibly good run raises the leak alarm."""
+    traj = load_expected_trajectories()
+    root = Path(__file__).resolve().parents[1]
+    curve = json.loads((root / "registry" / "v7_0_base.json").read_text(encoding="utf-8"))["epoch_curve"]
+    real = [float(e["miou_v6_core5"]) for e in curve]
+
+    def statuses(values: list[float]) -> set[str]:
+        return {
+            evaluate_run_forecast(
+                _make_epoch_records(values[:n]), traj["phases"]["v7.0"], thresholds=traj["thresholds"], total_epochs=40
+            )["status"]
+            for n in range(3, len(values) + 1)
+        }
+
+    assert "BLUE_CHECK_LEAK" not in statuses(real)
+    assert "BLUE_CHECK_LEAK" in statuses([*real[:2], *[0.995] * 10])

@@ -1486,6 +1486,10 @@ def test_point8_v80_warmup_advisory_gate_check_and_rolling_origin_backtest() -> 
     _, v80 = resolve_phase_config("v8.0", traj)
     _, v70 = resolve_phase_config("v7.0", traj)
     assert v80 is not None and v70 is not None
+    # Synthetic runs below follow this curve; the calibrated one in the YAML is checked separately (U-35)
+    v70 = {**v70, "prior_curve": {
+        "family": "weibull", "m0": 0.25, "m_max": 0.85, "m_max_prior_std": 0.06, "tau": 10.0, "gamma": 1.15,
+    }}
     thr = dict(traj["thresholds"])
 
     # 1. v8.0 (10 epochs, warmup_epochs=1 -> t_warm=max(5, 4)=5) at epoch 4 -> WARMUP (even with poor score)

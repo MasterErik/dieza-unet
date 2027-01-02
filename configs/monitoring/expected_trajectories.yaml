@@ -6,7 +6,7 @@
 # See docs/MONITORING.md §4 for full mathematical definitions and worked examples.
 
 schema_version: 1
-calibrated_from_runs: []
+calibrated_from_runs: [v7_0_base] # v7.0 prior_curve only
 
 thresholds:
   z_warn: 1.5
@@ -38,13 +38,13 @@ phases:
     gate_min: 0.78
     error_reduction_plan: 0.30
     e_floor: 0.05
-    prior_curve:
+    prior_curve: # fitted to epochs 3-40 of v7_0_base, rms 0.005 (U-35)
       family: weibull
       m0: 0.25
-      m_max: 0.85
+      m_max: 0.938
       m_max_prior_std: 0.06
-      tau: 10.0
-      gamma: 1.15
+      tau: 1.13
+      gamma: 0.60
     plateau_min_delta_per_5ep: 0.002
     min_roi_per_gpu_hour: 0.002
 
