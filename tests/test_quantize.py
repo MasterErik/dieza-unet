@@ -734,3 +734,36 @@ def test_export_model_cli_verify_shapes(tmp_path: pathlib.Path) -> None:
         )
         assert proc_bad.returncode == 2, f"Expected exit 2 for {bad_spec!r}, got {proc_bad.returncode}"
 
+
+def test_quantize_onnx_int8_static_uses_calib_feeds_shape(tmp_path: pathlib.Path) -> None:
+    torch.manual_seed(102)
+    cfg = _tiny_v7_config(text_head=False, geom_head=False)
+    model = build_model_from_config(cfg)
+
+    vision_fp32 = tmp_path / "tiny_fp32_96.onnx"
+    vision_int8 = tmp_path / "tiny_int8_96.onnx"
+    export_vision_onnx(
+        model,
+        vision_fp32,
+        opset=17,
+        fuse=True,
+        verify_shapes=((1, 1, 96, 96),),
+        atol=1e-4,
+    )
+
+    rng = np.random.default_rng(78)
+    calib_feeds = [
+        {"input": rng.uniform(0.0, 1.0, size=(1, 1, 96, 96)).astype(np.float32)}
+        for _ in range(2)
+    ]
+    q_res = quantize_onnx_int8_static(
+        vision_fp32,
+        vision_int8,
+        calib_feeds=calib_feeds,
+        tile_size=96,
+        sample_inputs=None,
+        check_speed=False,
+    )
+    assert q_res["outputs"]["logits"]["shape"][2:] == [96, 96]
+
+

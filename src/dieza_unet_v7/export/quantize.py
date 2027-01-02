@@ -1065,9 +1065,13 @@ def quantize_onnx_int8_static(
     shard_masks: list[np.ndarray] | None = None
     loaded_calib_feeds: list[dict[str, np.ndarray]] | None = None
     if calib_feeds is not None:
+        loaded_calib_feeds = [
+            {k: np.ascontiguousarray(v) for k, v in feed.items()}
+            for feed in list(calib_feeds)[:max_calib_samples]
+        ]
         reader = ShardCalibrationDataReader(
             input_name,
-            sample_feeds=calib_feeds,
+            sample_feeds=loaded_calib_feeds,
             tile_size=tile_size,
             max_samples=max_calib_samples,
         )
