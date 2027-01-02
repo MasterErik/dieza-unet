@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,60 @@ def _load_checkpoint_into_model(
     state_dict, source = _extract_state_dict(ckpt, prefer_ema=prefer_ema)
     model.load_state_dict(state_dict, strict=True)
     return source
+
+
+def _parse_verify_shapes(
+    raw: str | Sequence[tuple[int, int, int, int]] | None,
+    in_channels: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Parse ``--verify-shapes`` ('768x768,512x768' or 'BxCxHxW') into 4D NCHW tuples."""
+    if raw is None:
+        return (
+            (1, int(in_channels), 64, 64),
+            (1, int(in_channels), 128, 160),
+        )
+    if not isinstance(raw, str):
+        shapes: list[tuple[int, int, int, int]] = []
+        for shape in raw:
+            if len(shape) != 4:
+                raise ValueError(f"Expected 4D verify shape (B, C, H, W), got {shape!r}")
+            b, c, h, w = (int(v) for v in shape)
+            if b <= 0 or c <= 0 or h <= 0 or w <= 0:
+                raise ValueError(f"Verify shape dimensions must be > 0, got {shape!r}")
+            if c != int(in_channels):
+                raise ValueError(
+                    f"Verify shape channels ({c}) must match model in_channels ({in_channels}): {shape!r}"
+                )
+            shapes.append((b, c, h, w))
+        if not shapes:
+            raise ValueError("verify_shapes must not be empty")
+        return tuple(shapes)
+
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError("--verify-shapes must contain at least one shape (e.g. '768x768,512x768')")
+    parsed: list[tuple[int, int, int, int]] = []
+    for tok in tokens:
+        norm = tok.lower().replace("×", "x")
+        parts = norm.split("x")
+        try:
+            dims = [int(p.strip()) for p in parts]
+        except ValueError as exc:
+            raise ValueError(f"Invalid --verify-shapes token {tok!r} (expected HxW or BxCxHxW)") from exc
+        if len(dims) == 2:
+            b, c, h, w = 1, int(in_channels), dims[0], dims[1]
+        elif len(dims) == 4:
+            b, c, h, w = dims
+        else:
+            raise ValueError(f"Invalid --verify-shapes token {tok!r} (expected HxW or BxCxHxW)")
+        if b <= 0 or c <= 0 or h <= 0 or w <= 0:
+            raise ValueError(f"Verify shape dimensions must be > 0 in {tok!r}")
+        if c != int(in_channels):
+            raise ValueError(
+                f"Verify shape channels ({c}) must match model in_channels ({in_channels}) in {tok!r}"
+            )
+        parsed.append((b, c, h, w))
+    return tuple(parsed)
 
 
 def _make_vision_sample_inputs(
@@ -197,6 +252,7 @@ def export_pipeline(
     benchmark_warmup: int = 2,
     benchmark_runs: int = 5,
     benchmark_size: int | None = None,
+    verify_shapes: str | Sequence[tuple[int, int, int, int]] | None = None,
 ) -> dict[str, Any]:
     """Run full production ONNX export, parity check, optional FP16/INT8, and benchmarking."""
     cfg_path = Path(config_path)
@@ -256,10 +312,7 @@ def export_pipeline(
 
     # 1. Vision FP32 export + mandatory ORT parity check (< atol)
     vision_fp32_path = out_path / f"{name_prefix}-vision.onnx"
-    vision_verify_shapes = (
-        (1, in_channels, 64, 64),
-        (1, in_channels, 128, 160),
-    )
+    vision_verify_shapes = _parse_verify_shapes(verify_shapes, in_channels=in_channels)
     vision_export_info = export_vision_onnx(
         model,
         vision_fp32_path,
@@ -597,6 +650,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Spatial H=W size for vision ORT benchmark input (default: config data.tile_size)",
     )
     parser.add_argument(
+        "--verify-shapes",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated HxW (or BxCxHxW) shapes for mandatory PyTorch vs ORT FP32 parity check, "
+            "e.g. '768x768,512x768' (default: '64x64,128x160')"
+        ),
+    )
+    parser.add_argument(
         "--atol",
         type=float,
         default=1e-4,
@@ -629,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_warmup=args.benchmark_warmup,
             benchmark_runs=args.benchmark_runs,
             benchmark_size=args.benchmark_size,
+            verify_shapes=args.verify_shapes,
         )
     except ValueError as exc:
         print(f"[dieza-v7 export] ERROR: {exc}", file=sys.stderr)

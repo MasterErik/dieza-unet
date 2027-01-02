@@ -687,3 +687,50 @@ def test_quantize_gates_and_cli_fail_cleanly(tmp_path: pathlib.Path) -> None:
     assert "vision_fp16" in fail_report["failed_artifacts"]
     assert fail_report["artifacts"]["vision_fp16"]["accepted"] is False
     assert not (out_fail_gate / "gate-fail-vision_fp16.onnx").exists()
+
+
+def test_export_model_cli_verify_shapes(tmp_path: pathlib.Path) -> None:
+    cfg = _tiny_v7_config(text_head=False, geom_head=False)
+    cfg_path = tmp_path / "tiny_shapes.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    out_ok = tmp_path / "out_ok"
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "export_model.py"),
+            "--config",
+            str(cfg_path),
+            "--out-dir",
+            str(out_ok),
+            "--verify-shapes",
+            "96x128,1x1x64x96",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"STDERR:\n{proc_ok.stderr}"
+    report = json.loads((out_ok / "export_report.json").read_text(encoding="utf-8"))
+    by_shape = report["artifacts"]["vision_fp32"]["ort_parity"]["by_shape"]
+    assert set(by_shape.keys()) == {"1x1x96x128", "1x1x64x96"}
+    assert all(entry["passed"] for entry in by_shape.values())
+
+    for bad_spec in ("", "64x64x64", "1x3x64x64", "foo"):
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "export_model.py"),
+                "--config",
+                str(cfg_path),
+                "--out-dir",
+                str(tmp_path / "out_bad"),
+                "--verify-shapes",
+                bad_spec,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 2, f"Expected exit 2 for {bad_spec!r}, got {proc_bad.returncode}"
+
